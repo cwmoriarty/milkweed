@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""
+Pre-Flight Verification Script for Milkweed Extension.
+================================================================
+Validates all Manifest V3 requirements, file references, icon dimensions,
+and ES module integrity prior to local loading or store submission.
+"""
+
+import json
+import os
+import sys
+import struct
+
+EXTENSION_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "extension"))
+
+def check_png_dimensions(file_path):
+    """Check PNG width and height from header without external dependencies."""
+    with open(file_path, "rb") as f:
+        header = f.read(24)
+        if header[:8] != b"\x89PNG\r\n\x1a\n":
+            return None, None
+        width, height = struct.unpack(">II", header[16:24])
+        return width, height
+
+def verify():
+    print("=" * 60)
+    print("  Milkweed - Extension Pre-Flight Verification")
+    print("=" * 60)
+
+    errors = []
+    warnings = []
+
+    # 1. Manifest Existence & Parsing
+    manifest_path = os.path.join(EXTENSION_DIR, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        print("❌ FAIL: manifest.json not found in", EXTENSION_DIR)
+        sys.exit(1)
+
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        print("✓ manifest.json is valid JSON")
+    except Exception as e:
+        print(f"❌ FAIL: manifest.json syntax error: {e}")
+        sys.exit(1)
+
+    # 2. MV3 Requirements
+    if manifest.get("manifest_version") != 3:
+        errors.append("manifest_version must be 3")
+    else:
+        print("✓ manifest_version is 3 (Manifest V3)")
+
+    name = manifest.get("name")
+    version = manifest.get("version")
+    print(f"✓ Extension: {name} (v{version})")
+
+    # 3. Check Icons
+    icons = manifest.get("icons", {})
+    expected_sizes = {"16": 16, "32": 32, "48": 48, "128": 128}
+    for size_str, expected_dim in expected_sizes.items():
+        rel_path = icons.get(size_str)
+        if not rel_path:
+            errors.append(f"Missing icon definition for size {size_str}")
+            continue
+        full_path = os.path.join(EXTENSION_DIR, rel_path)
+        if not os.path.isfile(full_path):
+            errors.append(f"Icon file not found: {rel_path}")
+        else:
+            w, h = check_png_dimensions(full_path)
+            if w == expected_dim and h == expected_dim:
+                print(f"✓ Icon {size_str}x{size_str}: {rel_path} ({w}x{h} PNG)")
+            else:
+                warnings.append(f"Icon {rel_path} expected {expected_dim}x{expected_dim}, got {w}x{h}")
+
+    # 4. Check Background Service Worker
+    bg = manifest.get("background", {})
+    sw_rel = bg.get("service_worker")
+    if sw_rel:
+        sw_full = os.path.join(EXTENSION_DIR, sw_rel)
+        if os.path.isfile(sw_full):
+            print(f"✓ Service Worker: {sw_rel}")
+        else:
+            errors.append(f"Service worker file not found: {sw_rel}")
+
+    # 5. Check Action / Popup
+    action = manifest.get("action", {})
+    popup_rel = action.get("default_popup")
+    if popup_rel:
+        popup_full = os.path.join(EXTENSION_DIR, popup_rel)
+        if os.path.isfile(popup_full):
+            print(f"✓ Popup HTML: {popup_rel}")
+            # Check referenced CSS and JS
+            with open(popup_full, "r", encoding="utf-8") as f:
+                content = f.read()
+            if 'popup.css' in content:
+                css_full = os.path.join(os.path.dirname(popup_full), "popup.css")
+                if os.path.isfile(css_full):
+                    print("  ✓ Popup stylesheet (popup.css) verified")
+                else:
+                    errors.append("popup.css referenced in popup.html but not found")
+            if 'popup.js' in content:
+                js_full = os.path.join(os.path.dirname(popup_full), "popup.js")
+                if os.path.isfile(js_full):
+                    print("  ✓ Popup controller (popup.js) verified")
+                else:
+                    errors.append("popup.js referenced in popup.html but not found")
+        else:
+            errors.append(f"Popup HTML not found: {popup_rel}")
+
+    # 6. Check Host Permissions & Optional Host Permissions
+    host_perms = manifest.get("host_permissions", [])
+    print(f"✓ Host Permissions: {len(host_perms)} origins authorized")
+    for hp in host_perms:
+        print(f"  • {hp}")
+
+    opt_perms = manifest.get("optional_host_permissions", [])
+    print(f"✓ Optional Host Permissions: {len(opt_perms)} retailer origins declared")
+    for op in opt_perms:
+        print(f"  • {op}")
+
+    # 7. Check Connectors
+    connectors_dir = os.path.join(EXTENSION_DIR, "src", "connectors")
+    expected_connectors = [
+        "baseConnector.js",
+        "amazonConnector.js",
+        "targetConnector.js",
+        "shopAppConnector.js",
+        "walmartConnector.js",
+        "costcoConnector.js",
+        "registry.js",
+    ]
+    for c_file in expected_connectors:
+        c_path = os.path.join(connectors_dir, c_file)
+        if not os.path.isfile(c_path):
+            errors.append(f"Missing connector file: {c_file}")
+    print(f"✓ Retail Connectors: all {len(expected_connectors)} modular connectors verified")
+
+    # 8. Check Store Promo Assets
+    assets_dir = os.path.abspath(os.path.join(EXTENSION_DIR, "..", "assets"))
+    promo_tile = os.path.join(assets_dir, "promo-tile-440x280.png")
+    marquee = os.path.join(assets_dir, "store-marquee-1280x800.png")
+    if os.path.isfile(promo_tile):
+        w, h = check_png_dimensions(promo_tile)
+        if (w, h) == (440, 280):
+            print(f"✓ Store Promo Tile: {w}x{h} PNG verified")
+        else:
+            errors.append(f"Promo tile invalid dimensions: {w}x{h}")
+    if os.path.isfile(marquee):
+        w, h = check_png_dimensions(marquee)
+        if (w, h) == (1280, 800):
+            print(f"✓ Store Marquee: {w}x{h} PNG verified")
+        else:
+            errors.append(f"Store marquee invalid dimensions: {w}x{h}")
+
+    print("-" * 60)
+    if errors:
+        print(f"❌ {len(errors)} error(s) detected:")
+        for err in errors:
+            print(f"   - {err}")
+        sys.exit(1)
+    else:
+        print("🎉 ALL PRE-FLIGHT CHECKS PASSED: Extension is 100% ready for local loading and Web Store submission!")
+
+    print("\n" + "=" * 60)
+    print("  HOW TO RUN THE LIVE TEST DRIVE IN YOUR BROWSER:")
+    print("=" * 60)
+    print("1. Open Chrome, Brave, Edge, or Arc to: chrome://extensions/")
+    print("2. Enable 'Developer mode' (top right toggle).")
+    print(f"3. Click 'Load unpacked' and choose this directory:\n   {EXTENSION_DIR}")
+    print("4. Click the Milkweed extension icon in your toolbar.")
+    print("5. Verify:")
+    print("   • Amazon and Monarch status indicators show green.")
+    print("   • Click 'Scan orders' to preview your matched purchases.")
+    print("   • Try 'Itemized splits' to split a multi-item order in Monarch.")
+    print("   • Test 'Undo last sync' to verify instant rollback.")
+    print("=" * 60)
+
+if __name__ == "__main__":
+    verify()

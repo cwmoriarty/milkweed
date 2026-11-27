@@ -1,0 +1,44 @@
+{
+  "orders": [
+    {
+      "order_number": "9876543210123",
+      "placed_date": "2026-11-15T14:22:00Z",
+      "total_amount": 42.18,
+      "subtotal": 38.98,
+      "tax_amount": 3.20,
+      "shipping_amount": 0.00,
+      "payments": [
+        {
+          "card_type": "Visa",
+          "last4": "4242"
+        }
+      ],
+      "order_lines": [
+        {
+          "title": "Good & Gather Organic Whole Milk - 1gal",
+          "quantity": 1,
+          "unit_price": 4.29,
+          "dpci": "284-00-0123",
+          "tcin": "12345678",
+          "department": "Groceries"
+        },
+        {
+          "title": "Threshold Bath Towel 30x54",
+          "quantity": 2,
+          "unit_price": 12.00,
+          "dpci": "064-18-9999",
+          "tcin": "87654321",
+          "department": "Home"
+        },
+        {
+          "title": "Up & Up Cotton Swabs 500ct",
+          "quantity": 1,
+          "unit_price": 3.99,
+          "dpci": "049-01-4444",
+          "tcin": "55555555",
+          "department": "Personal Care"
+        }
+      ]
+    }
+  ]
+}

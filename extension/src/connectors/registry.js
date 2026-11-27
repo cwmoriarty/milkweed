@@ -1,0 +1,119 @@
+/**
+ * Connector Registry & Dispatcher.
+ * Manages active retail receipt connectors, permissions, and parallel ingestion.
+ */
+
+import { AmazonConnector } from "./amazonConnector.js";
+import { TargetConnector } from "./targetConnector.js";
+import { ShopAppConnector } from "./shopAppConnector.js";
+import { WalmartConnector } from "./walmartConnector.js";
+import { CostcoConnector } from "./costcoConnector.js";
+
+function getBrowserAPI() {
+  return globalThis.browser || globalThis.chrome;
+}
+
+export class ConnectorRegistry {
+  constructor() {
+    this.connectors = new Map();
+
+    // Register 90% coverage heavy-hitting retail platforms
+    this.register(new AmazonConnector());
+    this.register(new TargetConnector());
+    this.register(new ShopAppConnector());
+    this.register(new WalmartConnector());
+    this.register(new CostcoConnector());
+  }
+
+  register(connector) {
+    this.connectors.set(connector.id, connector);
+  }
+
+  get(id) {
+    return this.connectors.get(id);
+  }
+
+  getAll() {
+    return Array.from(this.connectors.values());
+  }
+
+  /**
+   * Find connector capable of handling a Monarch transaction merchant name.
+   */
+  findConnectorForMerchant(merchantName) {
+    if (!merchantName) return undefined;
+    const clean = merchantName.toLowerCase();
+    for (const connector of this.connectors.values()) {
+      if (connector.supportedMerchants.some(pattern => clean.includes(pattern.toLowerCase()))) {
+        return connector;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Get list of enabled connector IDs from browser storage.
+   * Default: Amazon enabled (other retailers use optional_host_permissions granted on toggle).
+   */
+  async getEnabledConnectorIds() {
+    try {
+      const api = getBrowserAPI();
+      const data = await api?.storage?.local?.get("enabled_connectors");
+      if (Array.isArray(data?.enabled_connectors)) {
+        return data.enabled_connectors;
+      }
+    } catch (_) {}
+    return ["amazon"];
+  }
+
+  /**
+   * Set enabled connector IDs.
+   */
+  async setEnabledConnectorIds(ids) {
+    const api = getBrowserAPI();
+    await api?.storage?.local?.set({ enabled_connectors: ids });
+  }
+
+  /**
+   * Return all active, enabled connectors.
+   */
+  async getActiveConnectors() {
+    const enabledIds = await this.getEnabledConnectorIds();
+    return this.getAll().filter(c => enabledIds.includes(c.id));
+  }
+
+  /**
+   * Collect all merchant search patterns supported by currently active connectors.
+   */
+  async getActiveMerchantPatterns() {
+    const active = await this.getActiveConnectors();
+    const patterns = new Set();
+    for (const c of active) {
+      for (const m of c.supportedMerchants) {
+        patterns.add(m.toLowerCase());
+      }
+    }
+    return Array.from(patterns);
+  }
+
+  /**
+   * Ingest recent receipts across all active connectors in parallel.
+   */
+  async fetchAllReceipts({ lookbackDays = 60 }) {
+    const active = await this.getActiveConnectors();
+    const results = await Promise.allSettled(
+      active.map(c => c.fetchRecentReceipts({ lookbackDays }))
+    );
+
+    const allReceipts = [];
+    results.forEach((res, index) => {
+      if (res.status === "fulfilled" && Array.isArray(res.value)) {
+        allReceipts.push(...res.value);
+      } else {
+        console.warn(`Connector ${active[index].id} failed:`, res.reason);
+      }
+    });
+
+    return allReceipts;
+  }
+}

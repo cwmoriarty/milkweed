@@ -1,0 +1,433 @@
+/**
+ * Multi-Tiered Retail-to-Monarch Reconciliation Matcher.
+ */
+
+import { MatchTier, MatchResult, TransactionUpdate } from "./models.js";
+import { mapItemToCategory } from "./categoryMapper.js";
+
+const PLATFORM_KEYWORDS = {
+  amazon: ["amazon", "amzn", "prime", "kindle", "audible", "whole foods", "aws"],
+  target: ["target", "tgt"],
+  walmart: ["walmart", "wal-mart", "wm supercenter"],
+  costco: ["costco"],
+  shop_app: ["shop pay", "shopify", "shop.app", "sp *"],
+};
+
+export function formatReceiptNote(order, items = [], shipmentNum = null, totalShipments = null) {
+  const parts = [];
+  if (shipmentNum !== null && totalShipments !== null) {
+    parts.push(`Shipment ${shipmentNum} of ${totalShipments}:`);
+  }
+
+  const effectiveItems = items.length > 0 ? items : (order.lineItems || order.items || []);
+  if (effectiveItems.length > 0) {
+    for (const item of effectiveItems) {
+      const priceVal = item.unitPrice !== null ? item.unitPrice : item.price;
+      const priceStr = priceVal !== null ? ` - $${Number(priceVal).toFixed(2)}` : "";
+      const title = item.name || item.title || "Item";
+      parts.push(`${item.quantity} x ${title}${priceStr}`);
+    }
+  } else {
+    const totalStr = order.totalAmount !== null ? ` - $${order.totalAmount.toFixed(2)}` : "";
+    const merchant = order.merchantName || "Retail";
+    parts.push(`1 x ${merchant} Order Item(s)${totalStr}`);
+  }
+
+  if (order.orderUrl) {
+    parts.push("");
+    parts.push(order.orderUrl);
+  }
+  return parts.join("\n");
+}
+
+/**
+ * Verify that a bank transaction's merchant/description is compatible with the receipt's retailer.
+ */
+export function isMerchantCompatible(tx, order) {
+  const txText = `${tx.merchant || ""} ${tx.description || ""}`.toLowerCase().trim();
+  if (!txText || txText === "retail") return true;
+
+  const platform = (order.sourcePlatform || "").toLowerCase();
+  const merchantName = (order.merchantName || "").toLowerCase().trim();
+
+  const keywords = new Set();
+  if (merchantName) {
+    keywords.add(merchantName);
+    const firstWord = merchantName.split(/\s+/)[0];
+    if (firstWord && firstWord.length >= 3) keywords.add(firstWord);
+  }
+  if (platform && PLATFORM_KEYWORDS[platform]) {
+    for (const kw of PLATFORM_KEYWORDS[platform]) {
+      keywords.add(kw);
+    }
+  }
+
+  if (keywords.size === 0) return true;
+  for (const kw of keywords) {
+    if (txText.includes(kw)) return true;
+  }
+  return false;
+}
+
+/**
+ * Check card last-4 compatibility when the receipt specifies paymentMethod.last4
+ * and the transaction's accountName explicitly contains a 4-digit card suffix.
+ */
+export function isCardCompatible(tx, order) {
+  const orderLast4 = order.paymentMethod?.last4;
+  if (!orderLast4) return true;
+
+  const accountText = `${tx.accountName || ""} ${tx.description || ""}`;
+  const cardDigits = accountText.match(/\b(\d{4})\b/g);
+  if (!cardDigits || cardDigits.length === 0) return true;
+
+  return cardDigits.includes(String(orderLast4));
+}
+
+function inferItemCategory(item) {
+  if (!item) return "Shopping";
+  if (item.inferredCategory) {
+    const mapped = mapItemToCategory(item.inferredCategory);
+    return mapped !== "Shopping" ? mapped : item.inferredCategory;
+  }
+  return mapItemToCategory(item.name || item.title);
+}
+
+/**
+ * Find the best matching category object from Monarch's categories list by exact or prefix match.
+ */
+export function findMatchingCategory(availableCategories = [], preferredNameOrId = "", fallbackCategoryId = null) {
+  if (!Array.isArray(availableCategories) || availableCategories.length === 0) {
+    return null;
+  }
+  const target = String(preferredNameOrId || "").trim().toLowerCase();
+  if (target) {
+    const byExact = availableCategories.find(
+      c => (c.name && c.name.toLowerCase() === target) || (c.id && String(c.id).toLowerCase() === target)
+    );
+    if (byExact) return byExact;
+
+    const byPrefix = availableCategories.find(c => {
+      const name = (c.name || "").toLowerCase();
+      return name && (name.startsWith(target) || target.startsWith(name));
+    });
+    if (byPrefix) return byPrefix;
+  }
+
+  if (fallbackCategoryId) {
+    const byFallback = availableCategories.find(c => c.id === fallbackCategoryId);
+    if (byFallback) return byFallback;
+  }
+
+  return null;
+}
+
+/**
+ * Build penny-balanced Monarch transaction splits for a multi-item order.
+ * Uses integer-cent arithmetic to prevent floating-point drift or negative remainder splits.
+ */
+export function buildSplitsForOrder(order, tx, availableCategories = [], fallbackCategoryId = null) {
+  const items = order.items || [];
+  if (items.length === 0) return [];
+
+  const totalItemSum = items.reduce((acc, i) => {
+    const p = i.unitPrice !== null ? i.unitPrice : i.price;
+    return acc + (p !== null ? p * (i.quantity || 1) : 0);
+  }, 0);
+
+  const totalCents = Math.round(tx.absAmount * 100);
+  const sign = tx.isCredit ? 1 : -1;
+  const resolvedFallbackId = fallbackCategoryId || tx.categoryId || null;
+
+  let allocatedCents = 0;
+  const splits = [];
+
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    const p = item.unitPrice !== null ? item.unitPrice : item.price;
+    const itemPrice = p !== null ? p * (item.quantity || 1) : 0;
+
+    let itemCents;
+    if (idx === items.length - 1) {
+      itemCents = Math.max(0, totalCents - allocatedCents);
+    } else {
+      const ratio = totalItemSum > 0 ? itemPrice / totalItemSum : 1 / items.length;
+      const rawCents = Math.round(totalCents * ratio);
+      const maxAllowable = Math.max(0, totalCents - allocatedCents);
+      itemCents = Math.min(rawCents, maxAllowable);
+      allocatedCents += itemCents;
+    }
+
+    const title = item.name || item.title || "Item";
+    const catName = item.inferredCategory ? inferItemCategory(item) : mapItemToCategory(title);
+    const matchedCat = findMatchingCategory(availableCategories, catName, resolvedFallbackId);
+    const catId = matchedCat ? matchedCat.id : resolvedFallbackId;
+
+    splits.push({
+      amount: sign * (itemCents / 100),
+      categoryId: catId,
+      notes: `${item.quantity || 1}× ${title}`,
+    });
+  }
+
+  return splits.filter(s => s.amount !== 0);
+}
+
+/**
+ * Check if a transaction date falls within the valid settlement window of an order date.
+ */
+export function isWithinWindow(tx, order, defaultDays = 14) {
+  if (!tx.date || !order.orderDate || isNaN(tx.date.getTime()) || isNaN(order.orderDate.getTime())) {
+    return false;
+  }
+  const windowDays = tx.isDelayedCard ? Math.max(defaultDays, 28) : defaultDays;
+  const diffTime = tx.date.getTime() - order.orderDate.getTime();
+  const diffDays = diffTime / (1000 * 60 * 60 * 24);
+  // Transaction should occur on or after order placement up to windowDays (with 2-day pre-auth margin)
+  return diffDays >= -2 && diffDays <= windowDays;
+}
+
+/**
+ * Tier 1: 1:1 Direct Matching Engine with tolerance threshold.
+ */
+export function matchDirect(orders, transactions, tolerance = 0.01, windowDays = 14) {
+  const matches = [];
+  const matchedOrderIds = new Set();
+  const matchedTxIds = new Set();
+
+  for (const order of orders) {
+    if (order.totalAmount === null || matchedOrderIds.has(order.orderId)) continue;
+
+    const candidates = [];
+    for (const tx of transactions) {
+      if (tx.isCredit || matchedTxIds.has(tx.id)) continue;
+      if (!isMerchantCompatible(tx, order)) continue;
+      if (!isCardCompatible(tx, order)) continue;
+      if (!isWithinWindow(tx, order, windowDays)) continue;
+
+      const delta = Math.abs(tx.absAmount - order.totalAmount);
+      if (delta <= tolerance + 1e-6) {
+        const dayDiff = Math.abs(tx.date.getTime() - order.orderDate.getTime()) / (1000 * 60 * 60 * 24);
+        const exactCardMatch =
+          order.paymentMethod?.last4 &&
+          `${tx.accountName || ""} ${tx.description || ""}`.includes(String(order.paymentMethod.last4))
+            ? 0
+            : 1;
+        candidates.push({ tx, delta, dayDiff, exactCardMatch });
+      }
+    }
+
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => a.exactCardMatch - b.exactCardMatch || a.delta - b.delta || a.dayDiff - b.dayDiff);
+      const { tx, delta } = candidates[0];
+
+      matchedOrderIds.add(order.orderId);
+      matchedTxIds.add(tx.id);
+
+      const category = order.items.length > 0 ? inferItemCategory(order.items[0]) : "Shopping";
+      const note = formatReceiptNote(order, order.items);
+
+      matches.push(
+        new MatchResult({
+          order,
+          transactions: [tx],
+          tier: MatchTier.DIRECT_MATCH,
+          delta,
+          notes: note,
+          categoryId: category,
+          updates: [
+            new TransactionUpdate({
+              transactionId: tx.id,
+              categoryId: category,
+              notes: note,
+              tagIds: ["Retail Sync", "Direct Match"],
+            }),
+          ],
+        })
+      );
+    }
+  }
+
+  return { matches, matchedOrderIds, matchedTxIds };
+}
+
+/**
+ * Tier 2: Multi-Package Split Shipment Matching (Subset-Sum).
+ */
+export function matchSplitShipments(orders, transactions, matchedOrderIds, matchedTxIds, tolerance = 0.01, windowDays = 28) {
+  const matches = [];
+  const availableTxs = transactions.filter(t => !t.isCredit && !matchedTxIds.has(t.id));
+
+  for (const order of orders) {
+    if (order.totalAmount === null || matchedOrderIds.has(order.orderId)) continue;
+
+    // Filter candidate transactions in the order window matching retailer & card
+    const candidates = availableTxs.filter(
+      t =>
+        !matchedTxIds.has(t.id) &&
+        isMerchantCompatible(t, order) &&
+        isCardCompatible(t, order) &&
+        isWithinWindow(t, order, windowDays)
+    );
+    if (candidates.length < 2) continue;
+
+    // Check combinations of 2 to 4 transactions summing to order.totalAmount
+    const combination = findSubsetSum(candidates, order.totalAmount, tolerance);
+    if (combination) {
+      matchedOrderIds.add(order.orderId);
+      const updates = [];
+      const totalParts = combination.length;
+
+      combination.forEach((tx, idx) => {
+        matchedTxIds.add(tx.id);
+        const item = order.items[idx] ? [order.items[idx]] : [];
+        const category = item.length > 0 ? inferItemCategory(item[0]) : "Shopping";
+        const note = formatReceiptNote(order, item, idx + 1, totalParts);
+
+        updates.push(
+          new TransactionUpdate({
+            transactionId: tx.id,
+            categoryId: category,
+            notes: note,
+            tagIds: ["Retail Sync", "Split Shipment"],
+          })
+        );
+      });
+
+      const sumAmts = combination.reduce((acc, t) => acc + t.absAmount, 0);
+      matches.push(
+        new MatchResult({
+          order,
+          transactions: combination,
+          tier: MatchTier.SPLIT_SHIPMENT,
+          delta: Math.abs(sumAmts - order.totalAmount),
+          notes: formatReceiptNote(order, order.items),
+          categoryId: updates[0]?.categoryId || "Shopping",
+          updates,
+        })
+      );
+    }
+  }
+
+  return { matches, matchedOrderIds, matchedTxIds };
+}
+
+/**
+ * Find subset of 2 to 4 transactions summing to target within tolerance.
+ */
+function findSubsetSum(candidates, target, tolerance) {
+  const sorted = [...candidates].sort((a, b) => b.absAmount - a.absAmount);
+  const eps = tolerance + 1e-6;
+
+  // Check 2-tuples
+  for (let i = 0; i < sorted.length; i++) {
+    for (let j = i + 1; j < sorted.length; j++) {
+      const sum2 = sorted[i].absAmount + sorted[j].absAmount;
+      if (Math.abs(sum2 - target) <= eps) {
+        return [sorted[i], sorted[j]];
+      }
+    }
+  }
+
+  // Check 3-tuples
+  for (let i = 0; i < sorted.length; i++) {
+    for (let j = i + 1; j < sorted.length; j++) {
+      for (let k = j + 1; k < sorted.length; k++) {
+        const sum3 = sorted[i].absAmount + sorted[j].absAmount + sorted[k].absAmount;
+        if (Math.abs(sum3 - target) <= eps) {
+          return [sorted[i], sorted[j], sorted[k]];
+        }
+      }
+    }
+  }
+
+  // Check 4-tuples
+  for (let i = 0; i < sorted.length; i++) {
+    for (let j = i + 1; j < sorted.length; j++) {
+      for (let k = j + 1; k < sorted.length; k++) {
+        for (let l = k + 1; l < sorted.length; l++) {
+          const sum4 = sorted[i].absAmount + sorted[j].absAmount + sorted[k].absAmount + sorted[l].absAmount;
+          if (Math.abs(sum4 - target) <= eps) {
+            return [sorted[i], sorted[j], sorted[k], sorted[l]];
+          }
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Tier 3: Refund & Return Credit Matching.
+ * Matches positive bank credits against returned orders or item refund values.
+ */
+export function matchRefunds(orders, transactions, matchedOrderIds = new Set(), matchedTxIds = new Set(), tolerance = 0.01) {
+  const matches = [];
+  const creditTxs = transactions.filter(t => t.isCredit && !matchedTxIds.has(t.id));
+  if (creditTxs.length === 0) return { matches, matchedOrderIds, matchedTxIds };
+
+  const eps = tolerance + 1e-6;
+
+  for (const tx of creditTxs) {
+    for (const order of orders) {
+      if (matchedTxIds.has(tx.id)) break;
+      if (!isMerchantCompatible(tx, order)) continue;
+      if (!tx.date || !order.orderDate || isNaN(tx.date.getTime()) || isNaN(order.orderDate.getTime())) continue;
+
+      // Refund must occur no earlier than 2 days before order placement and within 90 days
+      const diffDays = (tx.date.getTime() - order.orderDate.getTime()) / (1000 * 60 * 60 * 24);
+      if (diffDays < -2 || diffDays > 90) continue;
+
+      // Check explicit refund amount, order total, item total price, or item unit price
+      const candidateAmounts = [];
+      if (order.refundAmount !== null) candidateAmounts.push(order.refundAmount);
+      if (order.totalAmount !== null) candidateAmounts.push(order.totalAmount);
+      for (const item of order.items) {
+        if (item.totalPrice !== null) candidateAmounts.push(item.totalPrice);
+        if (item.price !== null) candidateAmounts.push(item.price);
+      }
+
+      for (const cand of candidateAmounts) {
+        if (Math.abs(tx.amount - cand) <= eps) {
+          matchedTxIds.add(tx.id);
+
+          const matchedItem =
+            order.items.find(
+              i =>
+                (i.totalPrice !== null && Math.abs(i.totalPrice - cand) <= eps) ||
+                (i.price !== null && Math.abs(i.price - cand) <= eps)
+            ) || order.items[0];
+          const category = matchedItem ? inferItemCategory(matchedItem) : "Shopping";
+          const merchant = order.merchantName || "Retail";
+          const itemTitle = matchedItem ? (matchedItem.name || matchedItem.title) : `Returned ${merchant} Item`;
+          const title = matchedItem ? `${matchedItem.quantity} x ${itemTitle}` : itemTitle;
+          const urlSuffix = order.orderUrl ? `\n\n${order.orderUrl}` : "";
+          const note = `Refund / Return: ${title} - $${tx.amount.toFixed(2)}${urlSuffix}`;
+
+          matches.push(
+            new MatchResult({
+              order,
+              transactions: [tx],
+              tier: MatchTier.REFUND_MATCH,
+              delta: Math.abs(tx.amount - cand),
+              notes: note,
+              categoryId: category,
+              updates: [
+                new TransactionUpdate({
+                  transactionId: tx.id,
+                  categoryId: category,
+                  notes: note,
+                  tagIds: ["Retail Sync", "Refund Match"],
+                }),
+              ],
+            })
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  return { matches, matchedOrderIds, matchedTxIds };
+}

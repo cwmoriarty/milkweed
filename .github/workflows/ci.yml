@@ -1,0 +1,74 @@
+name: CI & Extension Build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    name: Run Python Tests & Validate Extension
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+
+      - name: Run pytest
+        run: |
+          pytest -v
+
+      - name: Set up Node.js & Run Connector Tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run JS Connector & Matcher Tests
+        run: |
+          node --test tests/connectors/connectors.test.mjs
+
+      - name: Validate Extension Manifest & Assets
+        run: |
+          python scripts/verify_extension.py
+
+  package:
+    name: Build & Package Extension Zip
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Zip Package
+        run: |
+          cd extension
+          zip -r ../milkweed-extension.zip manifest.json icons/ src/ PRIVACY.md README.md
+          cd ..
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: milkweed-extension
+          path: milkweed-extension.zip
+
+      - name: Publish GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: milkweed-extension.zip
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

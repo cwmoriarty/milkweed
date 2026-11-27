@@ -1,0 +1,27 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Sync Engine (Dry Run)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/sync_engine.py",
+            "args": [
+                "--dry-run"
+            ],
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "Sync Engine (Execute)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/sync_engine.py",
+            "args": [
+                "--execute",
+                "--window-days",
+                "14"
+            ],
+            "console": "integratedTerminal"
+        }
+    ]
+}

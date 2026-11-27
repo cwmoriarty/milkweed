@@ -1,0 +1,143 @@
+/**
+ * Normalized domain models for multi-retailer receipt reconciliation.
+ * Supports Amazon, Target, Shop Pay (Shopify DTC), Walmart, Costco, etc.
+ */
+
+export const MatchTier = Object.freeze({
+  DIRECT_MATCH: "Direct Match",
+  SPLIT_SHIPMENT: "Split Shipment",
+  DELIVERY_TIP: "Delivery Tip",
+  SUBSCRIPTION: "Subscription",
+  REFUND_MATCH: "Refund Match",
+});
+
+export function parseValidDate(value) {
+  if (!value) return null;
+  const d = value instanceof Date ? value : new Date(value);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+export class Transaction {
+  constructor({ id, date, amount, merchant, description, accountName, categoryId, notes = "", tags = [], hasSplitTransactions = false }) {
+    this.id = id;
+    this.date = parseValidDate(date);
+    this.amount = Number(amount);
+    this.merchant = merchant || "Retail";
+    this.description = description || "";
+    this.accountName = accountName || "";
+    this.categoryId = categoryId || "";
+    this.notes = notes || "";
+    this.tags = Array.isArray(tags) ? [...tags] : [];
+    this.hasSplitTransactions = Boolean(hasSplitTransactions);
+  }
+
+  get absAmount() {
+    return Math.abs(this.amount);
+  }
+
+  get isCredit() {
+    return this.amount > 0;
+  }
+
+  get isDelayedCard() {
+    const desc = (this.accountName + " " + this.description).toLowerCase();
+    return desc.includes("discover") || desc.includes("amex") || desc.includes("american express") || desc.includes("7416");
+  }
+}
+
+export class NormalizedItem {
+  constructor({ name, title, price = null, unitPrice = null, quantity = 1, sku = null, asin = null, itemUrl = null, inferredCategory = null }) {
+    this.name = name || title || "";
+    this.title = this.name;
+    const p = price !== null ? price : unitPrice;
+    this.unitPrice = p !== null ? Number(p) : null;
+    this.price = this.unitPrice;
+    this.quantity = Number(quantity) || 1;
+    this.sku = sku || asin || null;
+    this.asin = this.sku;
+    this.itemUrl = itemUrl;
+    this.inferredCategory = inferredCategory;
+  }
+
+  get totalPrice() {
+    return this.unitPrice !== null ? this.unitPrice * this.quantity : null;
+  }
+}
+
+export class NormalizedReceipt {
+  constructor({
+    sourcePlatform = "amazon",
+    merchantName = "Amazon",
+    orderId,
+    orderDate,
+    settlementDates = [],
+    totalAmount = null,
+    subtotal = null,
+    tax = null,
+    shipping = null,
+    tip = null,
+    refundAmount = null,
+    paymentMethod = null, // e.g. { cardBrand: "Visa", last4: "7416" }
+    lineItems = [],
+    items = [],
+    shipments = [],
+    rawRef = "",
+    orderUrl = "",
+    status = "COMPLETED"
+  }) {
+    this.sourcePlatform = sourcePlatform;
+    this.merchantName = merchantName;
+    this.orderId = String(orderId || "");
+    this.orderDate = parseValidDate(orderDate);
+    this.settlementDates = settlementDates;
+    this.totalAmount = totalAmount !== null ? Number(totalAmount) : null;
+    this.subtotal = subtotal !== null ? Number(subtotal) : null;
+    this.tax = tax !== null ? Number(tax) : null;
+    this.shipping = shipping !== null ? Number(shipping) : null;
+    this.tip = tip !== null ? Number(tip) : null;
+    this.refundAmount = refundAmount !== null ? Number(refundAmount) : null;
+    this.paymentMethod = paymentMethod || null;
+
+    const rawItems = lineItems.length > 0 ? lineItems : items;
+    this.lineItems = rawItems.map(i => i instanceof NormalizedItem ? i : new NormalizedItem(i));
+    this.items = this.lineItems; // Backward compatibility alias
+    this.shipments = shipments || [];
+    const defaultAmazonUrl =
+      this.sourcePlatform === "amazon" && this.orderId
+        ? `https://www.amazon.com/gp/your-account/order-details?orderID=${this.orderId}`
+        : "";
+    this.rawRef = rawRef || orderUrl || defaultAmazonUrl;
+    this.orderUrl = this.rawRef; // Backward compatibility alias
+    this.status = status;
+  }
+
+  get isRefund() {
+    return this.refundAmount !== null && this.refundAmount > 0;
+  }
+}
+
+// Backward compatibility aliases for existing Amazon modules
+export const AmazonItem = NormalizedItem;
+export const AmazonOrder = NormalizedReceipt;
+
+export class TransactionUpdate {
+  constructor({ transactionId, categoryId = null, notes = null, tagIds = null, splits = null }) {
+    this.transactionId = transactionId;
+    this.categoryId = categoryId;
+    this.notes = notes;
+    this.tagIds = tagIds;
+    this.splits = splits;
+  }
+}
+
+export class MatchResult {
+  constructor({ order, transactions = [], tier, delta = 0.0, notes = "", categoryId = null, updates = [] }) {
+    this.order = order;
+    this.transactions = transactions;
+    this.tier = tier;
+    this.delta = Number(delta);
+    this.notes = notes;
+    this.categoryId = categoryId;
+    this.updates = updates;
+  }
+}

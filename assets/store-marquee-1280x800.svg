@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 800" width="1280" height="800">
+  <defs>
+    <style>
+      .bg { fill: #141416; }
+      .surface { fill: #1a1a1d; stroke: #2c2c30; stroke-width: 1; rx: 12px; }
+      .title-lg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 42px; font-weight: 600; fill: #f4f4f6; letter-spacing: -0.02em; }
+      .desc-lg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 17px; fill: #93939e; line-height: 1.5; }
+      .badge-ember { fill: rgba(224, 83, 60, 0.15); stroke: #e0533c; stroke-width: 1; rx: 6px; }
+      .badge-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 14px; font-weight: 500; fill: #e0533c; }
+      .mono-price { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace; font-size: 15px; font-weight: 500; fill: #f4f4f6; }
+      .table-header { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13px; font-weight: 500; fill: #71717a; }
+      .table-cell { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 14px; fill: #f4f4f6; }
+      .table-muted { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 12px; fill: #71717a; }
+      .divider { stroke: #2c2c30; stroke-width: 1; }
+      .dot { fill: #22c55e; }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1280" height="800" class="bg"/>
+
+  <!-- Left Hero Copy -->
+  <g transform="translate(100, 140)">
+    <rect width="48" height="48" rx="10" fill="#e0533c"/>
+    <path d="M14 24L21 31L34 17" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    
+    <text x="0" y="90" class="title-lg">Milkweed</text>
+    <text x="0" y="130" class="desc-lg">
+      Sync Amazon, Target, Shop Pay, Walmart &amp; Costco to Monarch.
+    </text>
+    <text x="0" y="158" class="desc-lg">
+      Itemizes receipts, splits charges, and maps categories.
+    </text>
+
+    <!-- Key Feature Bullets -->
+    <g transform="translate(0, 210)">
+      <circle cx="8" cy="8" r="4" fill="#e0533c"/>
+      <text x="24" y="13" class="table-cell">Zero-Copy Authentication: Auto-detects session cookies</text>
+
+      <circle cx="8" cy="48" r="4" fill="#e0533c"/>
+      <text x="24" y="53" class="table-cell">Native Line-Item Splits: Each item gets its own category</text>
+
+      <circle cx="8" cy="88" r="4" fill="#e0533c"/>
+      <text x="24" y="93" class="table-cell">Settlement Lag Resolution: Up to 28 days for Discover &amp; Amex</text>
+
+      <circle cx="8" cy="128" r="4" fill="#e0533c"/>
+      <text x="24" y="133" class="table-cell">1-Click Undo Rollback: Safe, reversible pre-mutation snapshots</text>
+    </g>
+  </g>
+
+  <!-- Right Side Interactive UI Mockup -->
+  <g transform="translate(680, 140)">
+    <rect width="500" height="520" class="surface"/>
+
+    <!-- App Header Bar -->
+    <g transform="translate(24, 24)">
+      <circle cx="6" cy="6" r="4" class="dot"/>
+      <text x="18" y="10" class="table-muted">5 Retailers &amp; Monarch Connected</text>
+      <rect x="360" y="-4" width="90" height="26" class="badge-ember"/>
+      <text x="386" y="14" class="badge-text">v2.1.0</text>
+    </g>
+
+    <line x1="0" y1="64" x2="500" y2="64" class="divider"/>
+
+    <!-- Table Header -->
+    <g transform="translate(24, 90)">
+      <text x="0" y="0" class="table-header">Charge</text>
+      <text x="120" y="0" class="table-header">Receipt / Order</text>
+      <text x="310" y="0" class="table-header">Category</text>
+      <text x="400" y="0" class="table-header">Status</text>
+    </g>
+
+    <line x1="24" y1="104" x2="476" y2="104" class="divider"/>
+
+    <!-- Row 1: Split Shipment -->
+    <g transform="translate(24, 130)">
+      <text x="0" y="0" class="mono-price">-$68.45</text>
+      <text x="0" y="16" class="table-muted">Oct 14</text>
+
+      <text x="120" y="0" class="table-cell">#112-9841029</text>
+      <text x="120" y="16" class="table-muted">3 items (Split)</text>
+
+      <text x="310" y="0" class="table-cell">Multi-item</text>
+
+      <rect x="400" y="-12" width="56" height="20" rx="4" fill="#22c55e" opacity="0.15"/>
+      <text x="412" y="2" font-family="-apple-system, sans-serif" font-size="11px" font-weight="500" fill="#22c55e">Split</text>
+    </g>
+
+    <!-- Drawer expansion for Row 1 -->
+    <g transform="translate(40, 175)">
+      <line x1="0" y1="0" x2="0" y2="70" stroke="#e0533c" stroke-width="2"/>
+      <text x="12" y="14" class="table-muted">1× Aeropress Coffee Filters</text>
+      <text x="360" y="14" class="mono-price">-$9.95</text>
+
+      <text x="12" y="38" class="table-muted">1× Ergonomic Vertical Mouse</text>
+      <text x="360" y="38" class="mono-price">-$34.50</text>
+
+      <text x="12" y="62" class="table-muted">1× Protein Energy Bars (12pk)</text>
+      <text x="360" y="62" class="mono-price">-$24.00</text>
+    </g>
+
+    <line x1="24" y1="264" x2="476" y2="264" class="divider"/>
+
+    <!-- Row 2: Direct Match -->
+    <g transform="translate(24, 296)">
+      <text x="0" y="0" class="mono-price">-$19.99</text>
+      <text x="0" y="16" class="table-muted">Oct 16</text>
+
+      <text x="120" y="0" class="table-cell">#114-0239105</text>
+      <text x="120" y="16" class="table-muted">1 item</text>
+
+      <text x="310" y="0" class="table-cell">Books</text>
+
+      <rect x="400" y="-12" width="56" height="20" rx="4" fill="#22c55e" opacity="0.15"/>
+      <text x="408" y="2" font-family="-apple-system, sans-serif" font-size="11px" font-weight="500" fill="#22c55e">Synced</text>
+    </g>
+
+    <line x1="24" y1="330" x2="476" y2="330" class="divider"/>
+
+    <!-- Row 3: Refund Match -->
+    <g transform="translate(24, 362)">
+      <text x="0" y="0" class="mono-price" fill="#22c55e">+$32.50</text>
+      <text x="0" y="16" class="table-muted">Oct 18</text>
+
+      <text x="120" y="0" class="table-cell">#111-4820194</text>
+      <text x="120" y="16" class="table-muted">Return Credit</text>
+
+      <text x="310" y="0" class="table-cell">Shopping</text>
+
+      <rect x="400" y="-12" width="56" height="20" rx="4" fill="#d97706" opacity="0.15"/>
+      <text x="406" y="2" font-family="-apple-system, sans-serif" font-size="11px" font-weight="500" fill="#d97706">Refund</text>
+    </g>
+
+    <!-- Bottom Actions -->
+    <g transform="translate(24, 460)">
+      <rect width="452" height="38" rx="6" fill="#e0533c"/>
+      <text x="160" y="24" font-family="-apple-system, sans-serif" font-size="14px" font-weight="500" fill="#ffffff">Apply 3 Matches to Monarch</text>
+    </g>
+  </g>
+</svg>

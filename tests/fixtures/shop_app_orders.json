@@ -1,0 +1,52 @@
+{
+  "orders": [
+    {
+      "id": "shop_order_1001",
+      "order_number": "Q-882910",
+      "created_at": "2026-11-14T18:05:00Z",
+      "total_price": "89.40",
+      "subtotal_price": "80.00",
+      "total_tax": "5.40",
+      "total_shipping": "4.00",
+      "shop": {
+        "name": "Quince"
+      },
+      "order_status_url": "https://www.quince.com/orders/Q-882910",
+      "line_items": [
+        {
+          "title": "Mongolian Cashmere Crewneck Sweater - Heather Grey",
+          "quantity": 1,
+          "price": "60.00",
+          "product_url": "https://www.quince.com/men/cashmere-crewneck"
+        },
+        {
+          "title": "Organic Turkish Cotton Hand Towel",
+          "quantity": 1,
+          "price": "20.00",
+          "product_url": "https://www.quince.com/home/towels"
+        }
+      ]
+    },
+    {
+      "id": "shop_order_1002",
+      "order_number": "VUORI-54321",
+      "created_at": "2026-11-10T12:00:00Z",
+      "total_price": "78.00",
+      "subtotal_price": "72.00",
+      "total_tax": "6.00",
+      "total_shipping": "0.00",
+      "shop": {
+        "name": "Vuori"
+      },
+      "order_status_url": "https://vuoriclothing.com/orders/VUORI-54321",
+      "line_items": [
+        {
+          "title": "Kore Short 7 inch - Charcoal",
+          "quantity": 1,
+          "price": "72.00",
+          "product_url": "https://vuoriclothing.com/products/kore-short"
+        }
+      ]
+    }
+  ]
+}

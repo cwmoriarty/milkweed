@@ -1,0 +1,25 @@
+{
+  "orders": [
+    {
+      "orderId": "WM-2026-991823",
+      "orderDate": "2026-11-12T16:30:00Z",
+      "totalAmount": "54.75",
+      "taxAmount": "4.25",
+      "shippingAmount": "0.00",
+      "items": [
+        {
+          "productName": "Great Value Purified Drinking Water, 16.9 fl oz, 40 Count",
+          "quantity": 2,
+          "price": "5.98",
+          "productUrl": "/ip/Great-Value-Purified-Drinking-Water/123456"
+        },
+        {
+          "productName": "Mainstays Super Soft Plush Throw Blanket",
+          "quantity": 1,
+          "price": "14.88",
+          "productUrl": "/ip/Mainstays-Throw-Blanket/789012"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+# Byte-compiled / optimized / cache files
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Packaging & Distribution
+build/
+dist/
+*.egg-info/
+*.zip
+
+# Operating System & IDE
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
+*.swo
+
+# Local runtime & credentials
+.env
+*.db
+reconciliation_state.db
+.mm/
+*.pickle
+
+# Local agent skills
+.agents/
