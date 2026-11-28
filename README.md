@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/milkweed.png" alt="Milkweed" width="280">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/milkweed-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/milkweed.png">
+    <img src="assets/milkweed.png" alt="Milkweed.app" width="320">
+  </picture>
 </p>
 
 ## Milkweed.app

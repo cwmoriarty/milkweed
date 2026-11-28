@@ -1,174 +1,321 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 760" width="760" height="760">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 700" width="760" height="700">
   <defs>
     <style>
-      .card { fill: #ffffff; stroke: #e2e2e6; stroke-width: 2; }
-      .wordmark {
-        font-family: "Trebuchet MS", "Gill Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        font-size: 64px;
-        font-weight: 500;
-        fill: #111113;
-        letter-spacing: -0.015em;
+      :root {
+        --ink: #18181b;
+        --ink-soft: #3f3f46;
+        --tld: #2d6a4f;
+        --stem: #2d6a4f;
+        --leaf-fill: #40916c;
+        --leaf-shade: #2d6a4f;
+        --vein: #d8f3dc;
+        --petal: #ea580c;
+        --hood: #f59e0b;
+        --center: #fef3c7;
+        --pod-fill: #74a878;
+        --pod-inner: #fefae0;
+        --seed: #78350f;
+        --silk: #52525b;
       }
-      .ink-bold { fill: none; stroke: #111113; stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; }
-      .ink-med  { fill: none; stroke: #111113; stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
-      .ink-fine { fill: none; stroke: #111113; stroke-width: 1.35; stroke-linecap: round; stroke-linejoin: round; }
-      .ink-fill { fill: #ffffff; stroke: #111113; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --ink: #f4f4f5;
+          --ink-soft: #d4d4d8;
+          --tld: #74c69d;
+          --stem: #52b788;
+          --leaf-fill: #2d6a4f;
+          --leaf-shade: #74c69d;
+          --vein: #b7e4c7;
+          --petal: #f97316;
+          --hood: #fbbf24;
+          --center: #fffbeb;
+          --pod-fill: #40916c;
+          --pod-inner: #fef3c7;
+          --seed: #d97706;
+          --silk: #e4e4e7;
+        }
+      }
+      svg[data-theme="light"] {
+        --ink: #18181b;
+        --ink-soft: #3f3f46;
+        --tld: #2d6a4f;
+        --stem: #2d6a4f;
+        --leaf-fill: #40916c;
+        --leaf-shade: #2d6a4f;
+        --vein: #d8f3dc;
+        --petal: #ea580c;
+        --hood: #f59e0b;
+        --center: #fef3c7;
+        --pod-fill: #52946b;
+        --pod-inner: #fefae0;
+        --seed: #78350f;
+        --silk: #52525b;
+      }
+      svg[data-theme="dark"] {
+        --ink: #f4f4f5;
+        --ink-soft: #d4d4d8;
+        --tld: #74c69d;
+        --stem: #52b788;
+        --leaf-fill: #2d6a4f;
+        --leaf-shade: #74c69d;
+        --vein: #b7e4c7;
+        --petal: #f97316;
+        --hood: #fbbf24;
+        --center: #fffbeb;
+        --pod-fill: #40916c;
+        --pod-inner: #fef3c7;
+        --seed: #d97706;
+        --silk: #e4e4e7;
+      }
+
+      .wordmark {
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, sans-serif;
+        font-size: 62px;
+        font-weight: 650;
+        fill: var(--ink);
+        letter-spacing: -0.025em;
+      }
+      .tld {
+        font-weight: 500;
+        fill: var(--tld);
+      }
+      .stem-main {
+        fill: none;
+        stroke: var(--stem);
+        stroke-width: 5.2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .stem-branch {
+        fill: none;
+        stroke: var(--stem);
+        stroke-width: 3.8;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .pedicel {
+        fill: none;
+        stroke: var(--stem);
+        stroke-width: 2;
+        stroke-linecap: round;
+      }
+      .leaf {
+        fill: var(--leaf-fill);
+        stroke: var(--ink);
+        stroke-width: 2;
+        stroke-linejoin: round;
+      }
+      .midrib {
+        fill: none;
+        stroke: var(--vein);
+        stroke-width: 1.5;
+        stroke-linecap: round;
+        opacity: 0.9;
+      }
+      .petal-ring {
+        fill: var(--petal);
+        stroke: var(--ink);
+        stroke-width: 1.5;
+        stroke-linejoin: round;
+      }
+      .hood-ring {
+        fill: var(--hood);
+        stroke: var(--ink);
+        stroke-width: 1.2;
+        stroke-linejoin: round;
+      }
+      .bud {
+        fill: var(--petal);
+        stroke: var(--ink);
+        stroke-width: 1.5;
+      }
+      .pod-outer {
+        fill: var(--pod-fill);
+        stroke: var(--ink);
+        stroke-width: 2.2;
+        stroke-linejoin: round;
+      }
+      .pod-cavity {
+        fill: var(--pod-inner);
+        stroke: var(--ink);
+        stroke-width: 1.6;
+        stroke-linejoin: round;
+      }
+      .silk-strand {
+        fill: none;
+        stroke: var(--silk);
+        stroke-width: 1.25;
+        stroke-linecap: round;
+        opacity: 0.88;
+      }
     </style>
 
-    <!-- Reusable 5-petal Milkweed floret -->
+    <!-- Butterfly Milkweed (Asclepias tuberosa) 5-hooded star floret -->
     <g id="floret">
-      <path d="M0,-8 C3,-8 4,-3 1,-1 C4,-2 8,0 7,3 C6,6 2,4 0,2 C2,5 1,9 -2,8 C-5,7 -3,3 -1,1 C-4,3 -8,2 -8,-1 C-8,-4 -3,-3 -1,-1 C-3,-4 -3,-8 0,-8 Z" class="ink-fill"/>
-      <circle cx="0" cy="0" r="1.8" fill="#111113"/>
+      <!-- 5 reflexed outer corolla lobes -->
+      <path d="M0,-12 C3,-10 3,-5 1,-2 C5,-4 10,-3 11,0 C11,3 6,4 2,2 C5,5 6,10 3,11 C0,12 -2,7 -1,3 C-3,7 -6,11 -9,9 C-11,7 -8,3 -3,1 C-8,2 -12,0 -11,-3 C-10,-6 -5,-4 -1,-2 C-3,-6 -3,-11 0,-12 Z" class="petal-ring"/>
+      <!-- 5 upright golden corona hoods (cuculli) -->
+      <path d="M0,-7 C2,-6 2,-2 0,-1 C3,-3 6,-2 6,1 C6,3 3,3 1,1 C3,3 4,6 2,7 C0,7 -1,4 0,2 C-2,4 -4,6 -6,5 C-7,3 -4,1 -1,0 C-5,1 -7,-1 -6,-3 C-5,-5 -2,-3 0,-1 C-2,-4 -2,-7 0,-7 Z" class="hood-ring"/>
+      <circle cx="0" cy="0" r="2.1" fill="var(--center)"/>
+    </g>
+
+    <!-- Narrow lanceolate leaf (signature of Butterfly/Swamp Milkweed), base at (0,0), tip at (0,-96) -->
+    <g id="lance-leaf">
+      <path d="M0,0 C-11,-18 -15,-48 -9,-74 C-6,-86 -2,-94 0,-98 C2,-94 6,-86 9,-74 C15,-48 11,-18 0,0 Z" class="leaf"/>
+      <path d="M0,-3 L0,-92" class="midrib"/>
+    </g>
+
+    <!-- Drifting silky Milkweed seed (coma) -->
+    <g id="silk-seed">
+      <path d="M0,0 C-6,-10 -14,-18 -22,-22 M0,0 C-3,-12 -8,-22 -14,-28 M0,0 C0,-13 -1,-24 -2,-31 M0,0 C4,-12 9,-22 14,-28 M0,0 C7,-10 15,-17 22,-20" class="silk-strand"/>
+      <ellipse cx="0" cy="3" rx="2.8" ry="4.5" fill="var(--seed)" stroke="var(--ink)" stroke-width="1"/>
     </g>
   </defs>
 
-  <!-- Rounded Card Frame (clean on both Light & Dark GitHub themes) -->
-  <rect x="2" y="2" width="756" height="756" rx="28" class="card"/>
+  <!-- Wordmark: Milkweed.app -->
+  <text x="380" y="92" text-anchor="middle" class="wordmark">Milkweed<tspan class="tld">.app</tspan></text>
 
-  <!-- Wordmark -->
-  <text x="380" y="96" text-anchor="middle" class="wordmark">Milkweed</text>
+  <!-- Botanical Specimen: Branching Butterfly Milkweed (Asclepias tuberosa) -->
+  <g transform="translate(0, 10)">
 
-  <!-- Botanical Illustration Group -->
-  <g transform="translate(18, 12)">
-    <!-- Main Central Stem -->
-    <path d="M336,690 C338,650 340,590 341,520 C342,450 343,395 340,350 C336,305 326,268 313,240" class="ink-bold"/>
-    <path d="M344,686 C345,645 347,588 348,520 C349,452 349,396 345,350" class="ink-fine"/>
-    <!-- Cut stem base detail -->
-    <ellipse cx="339" cy="692" rx="6" ry="3.5" transform="rotate(-18 339 692)" class="ink-fill"/>
+    <!-- Root crown subtle botanical base -->
+    <path d="M358,652 C372,646 388,646 402,652" fill="none" stroke="var(--stem)" stroke-width="3" stroke-linecap="round" opacity="0.65"/>
 
-    <!-- Umbel Pedicels (radiating flower stalks) -->
-    <g class="ink-med">
-      <path d="M313,240 L276,214"/>
-      <path d="M313,240 L286,196"/>
-      <path d="M313,240 L302,184"/>
-      <path d="M313,240 L318,180"/>
-      <path d="M313,240 L334,186"/>
-      <path d="M313,240 L348,198"/>
-      <path d="M313,240 L356,214"/>
-      <path d="M313,240 L268,226"/>
+    <!-- Left Branching Stem -->
+    <path d="M378,648 C372,588 342,516 302,438 C272,380 250,334 238,292" class="stem-branch"/>
+
+    <!-- Right Branching Stem -->
+    <path d="M382,648 C388,582 418,508 458,432 C486,378 506,332 516,288" class="stem-branch"/>
+    <!-- Secondary Twig for Slender Upright Seed Pod -->
+    <path d="M466,416 C504,398 538,376 560,348" class="stem-branch"/>
+
+    <!-- Central Tall Stem -->
+    <path d="M380,650 C380,565 376,472 378,382 C379,318 378,266 376,222" class="stem-main"/>
+
+    <!-- Alternating Narrow Lanceolate Leaves Along Central Stem -->
+    <use href="#lance-leaf" transform="translate(379, 594) rotate(-46) scale(1.12)"/>
+    <use href="#lance-leaf" transform="translate(381, 578) rotate(48) scale(1.10)"/>
+    <use href="#lance-leaf" transform="translate(378, 506) rotate(-40) scale(1.05)"/>
+    <use href="#lance-leaf" transform="translate(379, 486) rotate(42) scale(1.04)"/>
+    <use href="#lance-leaf" transform="translate(378, 418) rotate(-35) scale(0.96)"/>
+    <use href="#lance-leaf" transform="translate(379, 398) rotate(36) scale(0.95)"/>
+    <use href="#lance-leaf" transform="translate(377, 334) rotate(-28) scale(0.84)"/>
+    <use href="#lance-leaf" transform="translate(378, 318) rotate(30) scale(0.82)"/>
+
+    <!-- Narrow Lanceolate Leaves Along Left Stem -->
+    <use href="#lance-leaf" transform="translate(332, 494) rotate(-68) scale(0.96)"/>
+    <use href="#lance-leaf" transform="translate(314, 460) rotate(18) scale(0.90)"/>
+    <use href="#lance-leaf" transform="translate(284, 402) rotate(-64) scale(0.86)"/>
+    <use href="#lance-leaf" transform="translate(266, 364) rotate(22) scale(0.80)"/>
+    <use href="#lance-leaf" transform="translate(248, 324) rotate(-56) scale(0.72)"/>
+
+    <!-- Narrow Lanceolate Leaves Along Right Stem -->
+    <use href="#lance-leaf" transform="translate(428, 488) rotate(66) scale(0.96)"/>
+    <use href="#lance-leaf" transform="translate(446, 454) rotate(-18) scale(0.90)"/>
+    <use href="#lance-leaf" transform="translate(486, 376) rotate(-22) scale(0.82)"/>
+    <use href="#lance-leaf" transform="translate(502, 336) rotate(56) scale(0.76)"/>
+
+    <!-- Slender Upright Spindle Seed Pod (Asclepias tuberosa smooth pod splitting open) -->
+    <g transform="translate(560, 348) rotate(22)">
+      <!-- Outer smooth slender follicle -->
+      <path d="M0,0 C-14,-28 -16,-72 -8,-118 C-4,-138 -1,-152 0,-160 C4,-150 10,-134 14,-114 C22,-70 16,-26 0,0 Z" class="pod-outer"/>
+      <!-- Dehiscing split seam revealing silky seeds inside -->
+      <path d="M0,-14 C-6,-44 -6,-86 0,-142 C6,-88 7,-44 0,-14 Z" class="pod-cavity"/>
+      <!-- Overlapping chestnut seeds + silk inside pod -->
+      <path d="M0,-28 L0,-132" fill="none" stroke="var(--silk)" stroke-width="1.4" stroke-dasharray="6 4"/>
+      <ellipse cx="-1" cy="-46" rx="3" ry="5" fill="var(--seed)"/>
+      <ellipse cx="2" cy="-62" rx="3" ry="5" fill="var(--seed)"/>
+      <ellipse cx="-1" cy="-78" rx="2.8" ry="4.8" fill="var(--seed)"/>
+      <ellipse cx="1" cy="-94" rx="2.6" ry="4.5" fill="var(--seed)"/>
     </g>
 
-    <!-- Lower-Left Large Leaf -->
+    <!-- Drifting Silky Milkweed Seeds (Coma) -->
+    <use href="#silk-seed" transform="translate(626, 198) rotate(26) scale(0.95)"/>
+    <use href="#silk-seed" transform="translate(588, 156) rotate(-10) scale(0.84)"/>
+    <use href="#silk-seed" transform="translate(648, 144) rotate(36) scale(0.74)"/>
+
+    <!-- Central Cyme Pedicels -->
+    <g class="pedicel">
+      <path d="M376,222 L316,192"/>
+      <path d="M376,222 L332,172"/>
+      <path d="M376,222 L354,158"/>
+      <path d="M376,222 L376,152"/>
+      <path d="M376,222 L398,158"/>
+      <path d="M376,222 L420,172"/>
+      <path d="M376,222 L436,192"/>
+      <path d="M376,222 L306,210"/>
+      <path d="M376,222 L446,210"/>
+    </g>
+
+    <!-- Left Cyme Pedicels + Buds -->
+    <g class="pedicel">
+      <path d="M238,292 L190,268"/>
+      <path d="M238,292 L204,248"/>
+      <path d="M238,292 L226,238"/>
+      <path d="M238,292 L248,240"/>
+      <path d="M238,292 L268,252"/>
+      <path d="M238,292 L280,272"/>
+      <path d="M238,292 L182,288"/>
+      <!-- Unopened buds on left -->
+      <path d="M182,288 C172,292 166,298 164,304"/>
+      <circle cx="163" cy="306" r="4.5" class="bud"/>
+    </g>
+
+    <!-- Right Cyme Pedicels + Buds -->
+    <g class="pedicel">
+      <path d="M516,288 L474,264"/>
+      <path d="M516,288 L490,244"/>
+      <path d="M516,288 L512,236"/>
+      <path d="M516,288 L534,242"/>
+      <path d="M516,288 L552,258"/>
+      <path d="M516,288 L466,282"/>
+      <path d="M466,282 C456,286 452,292 450,298"/>
+      <circle cx="449" cy="300" r="4.5" class="bud"/>
+    </g>
+
+    <!-- Central Flat-Topped Cyme of Butterfly Milkweed Blossoms -->
     <g>
-      <path d="M339,642 C320,625 292,612 268,592 C228,558 194,492 184,432 C179,402 184,382 192,368 C210,386 244,412 274,454 C306,498 324,558 330,608 C332,624 336,634 339,642 Z" class="ink-fill"/>
-      <!-- Midrib -->
-      <path d="M338,640 C312,592 258,484 192,368" class="ink-med"/>
-      <!-- Lateral Herringbone Veins -->
-      <g class="ink-fine">
-        <path d="M316,598 C294,598 276,590 264,580"/>
-        <path d="M304,574 C278,574 256,564 242,550"/>
-        <path d="M291,548 C264,548 238,536 223,520"/>
-        <path d="M278,522 C248,520 222,506 208,490"/>
-        <path d="M264,496 C236,492 212,478 198,460"/>
-        <path d="M250,470 C224,466 204,452 191,434"/>
-        <path d="M234,442 C214,438 198,426 188,410"/>
-        <path d="M218,414 C204,410 194,402 188,390"/>
-
-        <path d="M318,596 C322,576 318,558 312,544"/>
-        <path d="M305,570 C310,548 306,526 298,510"/>
-        <path d="M292,544 C298,520 293,498 284,480"/>
-        <path d="M278,518 C284,494 278,472 268,454"/>
-        <path d="M263,490 C268,468 262,448 250,432"/>
-        <path d="M246,462 C250,442 244,424 232,410"/>
-        <path d="M228,432 C232,416 226,402 215,390"/>
-      </g>
+      <use href="#floret" transform="translate(304, 208) rotate(-28) scale(1.18)"/>
+      <use href="#floret" transform="translate(316, 188) rotate(-16) scale(1.24)"/>
+      <use href="#floret" transform="translate(334, 170) rotate(-8) scale(1.28)"/>
+      <use href="#floret" transform="translate(356, 158) rotate(4) scale(1.32)"/>
+      <use href="#floret" transform="translate(380, 154) rotate(14) scale(1.32)"/>
+      <use href="#floret" transform="translate(404, 160) rotate(22) scale(1.28)"/>
+      <use href="#floret" transform="translate(424, 172) rotate(32) scale(1.24)"/>
+      <use href="#floret" transform="translate(440, 190) rotate(42) scale(1.18)"/>
+      <use href="#floret" transform="translate(448, 210) rotate(54) scale(1.12)"/>
+      <!-- Inner blossoms -->
+      <use href="#floret" transform="translate(328, 204) rotate(12) scale(1.22)"/>
+      <use href="#floret" transform="translate(350, 186) rotate(-14) scale(1.30)"/>
+      <use href="#floret" transform="translate(376, 180) rotate(18) scale(1.34)"/>
+      <use href="#floret" transform="translate(402, 186) rotate(-10) scale(1.28)"/>
+      <use href="#floret" transform="translate(422, 204) rotate(20) scale(1.20)"/>
+      <use href="#floret" transform="translate(358, 208) rotate(26) scale(1.20)"/>
+      <use href="#floret" transform="translate(392, 208) rotate(-18) scale(1.20)"/>
     </g>
 
-    <!-- Lower-Right Large Leaf -->
+    <!-- Left Branch Cyme Blossoms -->
     <g>
-      <path d="M346,634 C362,616 384,606 414,590 C464,562 506,506 520,444 C526,418 525,398 522,384 C498,402 462,424 426,464 C390,504 366,560 354,606 C350,620 348,628 346,634 Z" class="ink-fill"/>
-      <!-- Midrib -->
-      <path d="M347,632 C382,580 448,484 522,384" class="ink-med"/>
-      <!-- Lateral Veins -->
-      <g class="ink-fine">
-        <path d="M372,594 C398,594 420,584 436,572"/>
-        <path d="M388,570 C418,568 444,556 460,540"/>
-        <path d="M406,544 C438,542 464,528 480,510"/>
-        <path d="M424,518 C456,514 482,498 496,480"/>
-        <path d="M444,492 C472,488 494,472 508,454"/>
-        <path d="M464,464 C488,460 506,446 516,428"/>
-        <path d="M484,436 C502,432 514,422 520,408"/>
-
-        <path d="M374,590 C372,570 378,550 386,534"/>
-        <path d="M392,564 C390,542 396,518 408,500"/>
-        <path d="M412,536 C410,512 418,488 430,470"/>
-        <path d="M432,508 C432,484 440,462 454,446"/>
-        <path d="M454,478 C454,458 462,438 476,424"/>
-        <path d="M476,448 C478,432 486,416 498,404"/>
-      </g>
+      <use href="#floret" transform="translate(188, 268) rotate(-30) scale(1.06)"/>
+      <use href="#floret" transform="translate(204, 248) rotate(-14) scale(1.14)"/>
+      <use href="#floret" transform="translate(226, 238) rotate(4) scale(1.18)"/>
+      <use href="#floret" transform="translate(250, 240) rotate(18) scale(1.16)"/>
+      <use href="#floret" transform="translate(270, 254) rotate(32) scale(1.10)"/>
+      <use href="#floret" transform="translate(282, 272) rotate(46) scale(1.02)"/>
+      <use href="#floret" transform="translate(216, 268) rotate(16) scale(1.12)"/>
+      <use href="#floret" transform="translate(242, 262) rotate(-12) scale(1.16)"/>
+      <use href="#floret" transform="translate(260, 274) rotate(22) scale(1.06)"/>
     </g>
 
-    <!-- Upper-Left Medium Leaf -->
+    <!-- Right Branch Cyme Blossoms -->
     <g>
-      <path d="M341,378 C322,374 298,364 276,344 C246,316 226,274 216,232 C240,248 272,268 298,298 C320,324 334,354 341,378 Z" class="ink-fill"/>
-      <path d="M340,376 C308,338 264,286 216,232" class="ink-med"/>
-      <g class="ink-fine">
-        <path d="M318,350 C296,350 278,342 266,330"/>
-        <path d="M300,328 C278,326 258,316 246,302"/>
-        <path d="M282,306 C260,302 244,292 232,278"/>
-        <path d="M262,284 C246,280 232,270 224,258"/>
-        <path d="M318,348 C320,332 314,316 306,304"/>
-        <path d="M298,324 C300,308 294,292 284,280"/>
-        <path d="M278,300 C280,284 274,270 264,260"/>
-        <path d="M256,276 C258,264 252,252 242,244"/>
-      </g>
-    </g>
-
-    <!-- Upper-Right Medium Leaf -->
-    <g>
-      <path d="M344,368 C358,350 374,342 396,324 C428,296 450,252 456,204 C428,218 396,234 372,268 C354,294 346,334 344,368 Z" class="ink-fill"/>
-      <path d="M345,366 C374,316 414,260 456,204" class="ink-med"/>
-      <g class="ink-fine">
-        <path d="M366,334 C388,330 406,320 418,308"/>
-        <path d="M382,310 C406,306 424,294 434,280"/>
-        <path d="M400,284 C420,280 436,268 444,254"/>
-        <path d="M418,258 C434,254 446,244 452,232"/>
-        <path d="M366,332 C364,314 368,296 376,282"/>
-        <path d="M384,306 C382,288 388,270 398,258"/>
-        <path d="M404,278 C402,262 408,246 418,236"/>
-        <path d="M424,250 C424,238 430,226 440,218"/>
-      </g>
-    </g>
-
-    <!-- Milkweed Umbel Flower Cluster (Rich Botanical Dome) -->
-    <g>
-      <!-- Outer ring of florets -->
-      <use href="#floret" transform="translate(260, 218) rotate(-30) scale(1.15)"/>
-      <use href="#floret" transform="translate(270, 198) rotate(-18) scale(1.2)"/>
-      <use href="#floret" transform="translate(286, 182) rotate(-8) scale(1.25)"/>
-      <use href="#floret" transform="translate(306, 174) rotate(5) scale(1.25)"/>
-      <use href="#floret" transform="translate(328, 174) rotate(16) scale(1.25)"/>
-      <use href="#floret" transform="translate(348, 184) rotate(28) scale(1.2)"/>
-      <use href="#floret" transform="translate(362, 200) rotate(40) scale(1.15)"/>
-      <use href="#floret" transform="translate(366, 218) rotate(55) scale(1.1)"/>
-      <use href="#floret" transform="translate(256, 232) rotate(-45) scale(1.05)"/>
-      <!-- Middle & inner dome florets -->
-      <use href="#floret" transform="translate(278, 214) rotate(12) scale(1.2)"/>
-      <use href="#floret" transform="translate(296, 198) rotate(-14) scale(1.3)"/>
-      <use href="#floret" transform="translate(318, 192) rotate(22) scale(1.3)"/>
-      <use href="#floret" transform="translate(338, 200) rotate(-10) scale(1.25)"/>
-      <use href="#floret" transform="translate(350, 216) rotate(18) scale(1.15)"/>
-      <use href="#floret" transform="translate(292, 218) rotate(32) scale(1.15)"/>
-      <use href="#floret" transform="translate(314, 212) rotate(-5) scale(1.25)"/>
-      <use href="#floret" transform="translate(332, 218) rotate(25) scale(1.15)"/>
-    </g>
-
-    <!-- Detached Textured Milkweed Seed Pod (Upper Right) -->
-    <g transform="translate(0, 4)">
-      <!-- Curved Pedicel / Stem of Pod -->
-      <path d="M466,356 C482,360 512,352 536,342 C539,340 541,344 538,346 C512,358 480,366 462,360 Z" class="ink-fill"/>
-      <!-- Warty/Textured Follicle Outline -->
-      <path d="M464,356 C458,334 466,298 480,264 C494,230 510,202 520,182 C528,198 544,218 548,242 C552,268 538,304 516,328 C498,346 478,356 464,356 Z" class="ink-fill"/>
-      <!-- Pod Seam & Longitudinal Ridges -->
-      <path d="M466,354 C484,306 504,244 520,184" class="ink-med"/>
-      <g class="ink-fine">
-        <path d="M472,340 C482,298 496,252 512,206" stroke-dasharray="10 5"/>
-        <path d="M482,344 C502,312 522,272 532,226" stroke-dasharray="12 5"/>
-        <path d="M496,338 C518,312 534,280 542,246" stroke-dasharray="9 6"/>
-        <!-- Soft botanical tubercles along pod margin -->
-        <path d="M472,282 L467,278 M480,262 L475,257 M490,240 L485,235 M500,220 L496,214 M510,200 L506,195"/>
-        <path d="M534,204 L539,200 M544,224 L550,221 M548,248 L554,246 M542,274 L548,274 M530,300 L536,302"/>
-      </g>
+      <use href="#floret" transform="translate(472, 264) rotate(-26) scale(1.06)"/>
+      <use href="#floret" transform="translate(488, 244) rotate(-10) scale(1.14)"/>
+      <use href="#floret" transform="translate(512, 236) rotate(8) scale(1.18)"/>
+      <use href="#floret" transform="translate(536, 242) rotate(24) scale(1.14)"/>
+      <use href="#floret" transform="translate(554, 258) rotate(38) scale(1.06)"/>
+      <use href="#floret" transform="translate(498, 264) rotate(18) scale(1.12)"/>
+      <use href="#floret" transform="translate(526, 262) rotate(-14) scale(1.12)"/>
     </g>
   </g>
 </svg>
