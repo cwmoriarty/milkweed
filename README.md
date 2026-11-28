@@ -2,17 +2,17 @@
   <img src="assets/milkweed.png" alt="Milkweed" width="280">
 </p>
 
-<p align="center">
-  <strong>Resolve `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` Monarch transactions to what you actually purchased.
-</p>
+## Milkweed
+
+Convert obscure ( `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` ) Monarch transactions to what you actually purchased.
+
 
 <p align="center">
   <img src="assets/milkweed-demo.gif" width="760">
 </p>
 
----
 
-## Milkweed 
+## Features
 
 * **Details of your purchase**: Adds item names, quantities, prices, and a clickable link to the original receipt right inside your Monarch transaction notes.
 * **Splits orders automatically**: Divides multi-item orders into separate categorized sub-transactions (for example, **Groceries**, **Home Supplies**, and **Electronics**) balanced down to the exact cent.
@@ -22,7 +22,7 @@
 
 ---
 
-## Features
+## Privacy
 
 1. **100% local on your computer (no cloud)**: Milkweed runs entirely inside your browser. Your receipts and transactions travel directly between your browser and your own retail and Monarch accounts—never through an external server, analytics tracker, or third-party APIs.
 2. **No passwords or card numbers touched**: Because you are already signed in to Monarch Money and your retail accounts in your browser, Milkweed reuses those active tabs automatically. You never enter passwords, 2FA codes, or credit card numbers.
