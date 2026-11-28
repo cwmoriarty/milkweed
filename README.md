@@ -3,45 +3,39 @@
 </p>
 
 <p align="center">
-  <strong>Turn mystery "Shopping" charges in <a href="https://www.monarchmoney.com/">Monarch Money</a> into itemized receipts and accurate budget categories.</strong>
+  <strong>Resolve `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` Monarch transactions to what you actually purchased.
 </p>
 
 <p align="center">
-  <img src="assets/milkweed-demo.gif" alt="Milkweed demo: scanning retail receipts and splitting a mixed Amazon charge into Groceries, Electronics, and Fitness in Monarch Money" width="760">
+  <img src="assets/milkweed-demo.gif" width="760">
 </p>
 
 ---
 
-## Why Milkweed Exists
+## Milkweed 
 
-When you buy coffee beans, dish soap, and a phone charger in the same order, your bank statement only shows one vague line—like `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18`—dumped into a generic **Shopping** category. Figuring out what you actually bought weeks later means opening extra tabs, hunting through order histories, and doing math by hand.
-
-**Milkweed fixes that in two clicks.** Just like real monarch butterflies live on milkweed, Milkweed feeds clean receipt details into Monarch Money:
-
-* **Fills in what you actually bought**: Adds item names, quantities, prices, and a clickable link to the original receipt right inside your Monarch transaction notes.
-* **Splits mixed orders automatically**: Divides multi-item orders into separate categorized sub-transactions (for example, **Groceries**, **Home Supplies**, and **Electronics**) balanced down to the exact cent.
-* **Covers ~90% of everyday shopping**: Works with **Amazon**, **Target** (online + Target Circle in-store), **Shop Pay** (hundreds of online brands like Quince, Vuori, Allbirds, and Brooklinen), **Walmart**, and **Costco Wholesale** (warehouse register slips + online orders).
+* **Details of your purchase **: Adds item names, quantities, prices, and a clickable link to the original receipt right inside your Monarch transaction notes.
+* **Splits orders automatically**: Divides multi-item orders into separate categorized sub-transactions (for example, **Groceries**, **Home Supplies**, and **Electronics**) balanced down to the exact cent.
+* **Covers most everyday shopping**: Works with **Amazon**, **Target**, **Walmart**, and **Costco Wholesale** and **Shop Pay** (hundreds of online brands like Quince, Vuori, Allbirds, and Brooklinen)
 * **Handles real-world card quirks**: Reconciles multi-box split shipments, delayed credit cards (like Discover and Amex posting 1–2 weeks later), gift-card deductions, separate delivery tips, and returns.
-* **Works in your browser**: Supports **Chrome, Firefox, Brave, Edge, Arc, and Safari**.
+   Supports **Chrome, Firefox, and Safari**.
 
 ---
 
-## Is My Financial Data Safe?
+## Features
 
-Connecting anything to your personal finances requires trust. Milkweed is built around four verifiable safeguards:
-
-1. **100% local on your computer (no middleman servers or AI cloud)**: Milkweed runs entirely inside your browser. Your receipts and transactions travel directly between your browser and your own retail and Monarch accounts—never through an external server, analytics tracker, or third-party AI API.
+1. **100% local on your computer (no cloud)**: Milkweed runs entirely inside your browser. Your receipts and transactions travel directly between your browser and your own retail and Monarch accounts—never through an external server, analytics tracker, or third-party APIs.
 2. **No passwords or card numbers touched**: Because you are already signed in to Monarch Money and your retail accounts in your browser, Milkweed reuses those active tabs automatically. You never enter passwords, 2FA codes, or credit card numbers.
-3. **Plain, readable source code**: The extension is written in standard, unminified JavaScript with zero build obfuscation—anyone can read the exact files running in their browser.
-4. **Ask-first permissions & 1-Click Undo**: Extra stores (Target, Shop Pay, Walmart, Costco) are off by default and only request browser access if you turn them on. Every scan shows a preview table before anything changes, and **Undo last sync** reverts notes, categories, and splits in a single click.
+3. **Plain, readable source code**: The extension is written in standard, unminified JavaScript. You can read the exact files running in your browser.
+4. **Ask-first permissions & 1-Click Undo**: Extra stores (Target, Shop Pay, Walmart, Costco) disabled by default and will only request browser access if needed. Every scan shows a preview table before anything changes, and **Undo last sync** reverts notes, categories, and splits in a single click.
 
 See [`privacy.md`](privacy.md) for the full privacy policy.
 
 ---
 
-## Get Started in 2 Minutes
+## Quick Start (2 Minutes)
 
-### Step 1: Install the Extension
+### 1: Install the Extension
 
 * **Chrome / Brave / Edge / Arc (from zip)**:
   1. Download `milkweed-extension.zip` from [Releases](https://github.com/cwmoriarty/milkweed/releases) and unzip it.
@@ -53,10 +47,10 @@ See [`privacy.md`](privacy.md) for the full privacy policy.
 * **Apple Safari (macOS)**:
   1. Run `./scripts/build_safari.sh` (requires Xcode) to create the native macOS Safari extension app, then enable **Milkweed** in **Safari → Settings → Extensions**.
 
-### Step 2: Sign In as Usual
+###  2: Sign In to Monarch
 Make sure you are signed in to [Monarch Money](https://app.monarchmoney.com/) and [Amazon](https://www.amazon.com/) in normal browser tabs. *(To include Target, Shop Pay, Walmart, or Costco, open **Settings & Retail Sources** inside Milkweed and check the stores you use.)*
 
-### Step 3: Preview & Apply
+###  3: Open Milkweed's Preview and Apply
 1. Click the **Milkweed** icon in your browser toolbar.
 2. Click **Scan receipts** to see which bank charges matched your recent orders.
 3. Click any row to expand the items inside that order, or adjust a category dropdown if you prefer a different budget bucket (Milkweed remembers your choice for next time).
