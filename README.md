@@ -2,7 +2,7 @@
   <img src="assets/milkweed.png" alt="Milkweed" width="280">
 </p>
 
-## Milkweed
+## Milkweed.app
 
 Convert obscure ( `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` ) Monarch transactions to what you actually purchased.
 
