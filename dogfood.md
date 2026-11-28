@@ -11,8 +11,8 @@ Everything runs **100% locally inside your browser**—nothing is sent to any ex
 ## 1. Install Milkweed (2 Minutes)
 
 ### Option A: One-Click Private Beta Link (Recommended)
-* **Chrome / Brave / Edge / Arc**: Install from the Unlisted Chrome Web Store link shared with you.
-* **Firefox**: Install from the Unlisted Firefox Add-ons link shared with you.
+* **Chrome / Brave / Edge / Arc**: [Install Milkweed (Unlisted Chrome Web Store)](https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm) *(goes live once Google's initial review finishes)*
+* **Firefox**: Install the signed `.xpi` file shared with you (drag into Firefox or open directly to install in one click).
 
 ### Option B: Install from the `.zip` File
 1. Download `milkweed-extension.zip` from the release link shared with you and **unzip** it to a folder (for example, `Downloads/milkweed-extension`).
