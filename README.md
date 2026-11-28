@@ -18,27 +18,24 @@ Convert obscure ( `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` ) Monarch tr
 
 ## Features
 
-* **Details of your purchase**: Adds item names, quantities, prices, and a clickable link to the original receipt right inside your Monarch transaction notes.
-* **Splits orders automatically**: Divides multi-item orders into separate categorized sub-transactions (for example, **Groceries**, **Home Supplies**, and **Electronics**) balanced down to the exact cent.
-* **Covers most everyday shopping**: Works with **Amazon**, **Target**, **Walmart**, and **Costco Wholesale** and **Shop Pay** (hundreds of online brands like Quince, Vuori, Allbirds, and Brooklinen)
-* **Handles real-world card quirks**: Reconciles multi-box split shipments, delayed credit cards (like Discover and Amex posting 1–2 weeks later), gift-card deductions, separate delivery tips, and returns.
-* Supports **Chrome, Firefox, and Safari**.
+* Adds item names, quantities, prices, and a clickable link to the original receipt right inside your Monarch transaction notes.
+* Divides multi-item orders into separate categorized sub-transactions (for example, **Groceries**, **Home Supplies**, and **Electronics**) balanced down to the exact cent.
+* Works with **Amazon**, **Target**, **Walmart**, and **Costco Wholesale** and **Shop Pay** (hundreds of online brands like Quince, Vuori, Allbirds, and Brooklinen)
+* Handles split shipments, delayed credit cards posting, gift-card deductions, delivery tips, and returns.
+* Works on Chrome, Firefox, and Safari.
 
 ---
 
 ## Privacy
 
-1. **100% local on your computer (no cloud)**: Milkweed runs entirely inside your browser. Your receipts and transactions travel directly between your browser and your own retail and Monarch accounts—never through an external server, analytics tracker, or third-party APIs.
-2. **No passwords or card numbers touched**: Because you are already signed in to Monarch Money and your retail accounts in your browser, Milkweed reuses those active tabs automatically. You never enter passwords, 2FA codes, or credit card numbers.
-3. **Plain, readable source code**: The extension is written in standard, unminified JavaScript. You can read the exact files running in your browser.
-4. **Ask-first permissions & 1-Click Undo**: Extra stores (Target, Shop Pay, Walmart, Costco) disabled by default and will only request browser access if needed. Every scan shows a preview table before anything changes, and **Undo last sync** reverts notes, categories, and splits in a single click.
-
-See [`privacy.md`](privacy.md) for the full privacy policy.
+1. Milkweed runs entirely inside your browser. No cloud, analytics trackers, or third-party APIs.
+2. No passwords or card information is used.nsion is written in standard, unminified JavaScript. You can read the exact files running in your browser.
+5. Ask-first permissions and 1-Click Undo.. Every scan shows a preview table before anything changes, and **Undo last sync** reverts any changes.
+6. Extra stores (Target, Shop Pay, Walmart, Costco) disabled by default and will only request browser access if needed.
 
 ---
 
-## Quick Start (2 Minutes)
-
+## Quick Start 
 ### 1: Install the Extension
 
 * **Chrome / Brave / Edge / Arc (from zip)**:
@@ -60,47 +57,4 @@ Make sure you are signed in to [Monarch Money](https://app.monarchmoney.com/) an
 3. Click any row to expand the items inside that order, or adjust a category dropdown if you prefer a different budget bucket (Milkweed remembers your choice for next time).
 4. Click **Apply matches** to update Monarch. Changed your mind? Click **Undo last sync** at the bottom of the window to put everything right back.
 
- Testing with friends? Share [`dogfood.md`](dogfood.md) for a step-by-step tester walkthrough.
-
----
-
-<details>
-<summary><strong>Advanced: Command-Line Usage &amp; Running Tests (Optional)</strong></summary>
-
-Milkweed also includes an optional Python CLI engine for local terminal runs and automated testing.
-
-### CLI Setup
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-### Dry-Run Preview & Apply
-
-```bash
-export MONARCH_TOKEN="your_monarch_token"
-./sync_engine.py --dry-run
-./sync_engine.py --execute --window-days 14
-```
-
-| Flag | Default | Description |
-| :--- | :--- | :--- |
-| `--dry-run` | `True` | Preview matches in a table without modifying Monarch Money. |
-| `--execute` | `False` | Apply matched notes, categories, and splits to Monarch Money. |
-| `--lookback-days` | `90` | How far back to search for orders and transactions. |
-| `--window-days` | `14` | Bank settlement lag window in days (auto-expands for Discover/Amex). |
-| `--tolerance` | `0.01` | Dollar tolerance for 1-cent sales tax or discount rounding. |
-| `--monarch-token` | Env var | Monarch API token (or sign in interactively). |
-| `--amazon-cookies` | `~/.milkweed/cookies.json` | Path to exported Amazon session cookies JSON file. |
-
-### Run Automated Tests
-
-```bash
-python3 scripts/verify_extension.py
-node --test tests/connectors/connectors.test.mjs
-pytest
-```
-
-</details>
+ Testing? [`dogfood.md`](dogfood.md) for a step-by-step tester walkthrough.
