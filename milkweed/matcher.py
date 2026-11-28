@@ -41,6 +41,8 @@ class ReconciliationMatcher:
         discover_extra_lag_days: int = 14,
         amex_extra_lag_days: int = 7,
         retail_sync_tag_id: str = "retail-sync-tag",
+        refund_tag_id: str = "Refund Match",
+        delivery_tip_tag_id: str = "Delivery Tip",
         classifier: Optional[CategoryClassifier] = None,
         merchant_keywords: Optional[List[str]] = None,
     ):
@@ -62,6 +64,8 @@ class ReconciliationMatcher:
         self.discover_extra_lag_days = discover_extra_lag_days
         self.amex_extra_lag_days = amex_extra_lag_days
         self.retail_sync_tag_id = retail_sync_tag_id
+        self.refund_tag_id = refund_tag_id
+        self.delivery_tip_tag_id = delivery_tip_tag_id
         self.classifier = classifier or CategoryClassifier()
         self.merchant_keywords = merchant_keywords
 
@@ -231,7 +235,7 @@ class ReconciliationMatcher:
                         item_title = f"{matched_item.quantity} x {matched_item.title}" if matched_item else f"Returned {order.merchant_name} Item"
                         url_suffix = f"\n\n{order.order_url}" if order.order_url else ""
                         note = f"Refund / Return: {item_title} - ${tx.amount:.2f}{url_suffix}"
-                        updated_tags = list(set(tx.tag_ids + [self.retail_sync_tag_id, "Refund Match"]))
+                        updated_tags = list(set(tx.tag_ids + [self.retail_sync_tag_id, self.refund_tag_id]))
 
                         res = MatchResult(
                             order=order,
@@ -250,6 +254,45 @@ class ReconciliationMatcher:
                         )
                         results.append(res)
                         break
+
+        # ----------------------------------------------------------------------
+        # Tier 5: Standalone Delivery Tip Matching
+        # ----------------------------------------------------------------------
+        for order in orders:
+            if order.tip_amount is None or order.tip_amount <= 0:
+                continue
+            available_txs = [tx for tx in eligible_charges if tx.id not in matched_tx_ids]
+            for tx in available_txs:
+                if not self._is_merchant_compatible(order, tx):
+                    continue
+                day_diff = (tx.date - order.order_date).days
+                if day_diff < -1 or day_diff > 7:
+                    continue
+                if abs(tx.abs_amount - order.tip_amount) <= self.tolerance + 1e-6:
+                    matched_tx_ids.add(tx.id)
+                    primary_cat = self._determine_category_name(order) or "Groceries"
+                    resolved_id = self.classifier.get_category_id(primary_cat) or tx.category_id
+                    url_suffix = f"\n\n{order.order_url}" if order.order_url else ""
+                    note = f"Delivery Tip for {order.merchant_name} Order #{order.order_id} - ${order.tip_amount:.2f}{url_suffix}"
+                    updated_tags = list(set(tx.tag_ids + [self.retail_sync_tag_id, self.delivery_tip_tag_id]))
+                    results.append(
+                        MatchResult(
+                            order=order,
+                            transactions=[tx],
+                            tier=MatchTier.TIER_5_DELIVERY_TIP,
+                            matched_amount=tx.abs_amount,
+                            delta=round(abs(tx.abs_amount - order.tip_amount), 2),
+                            updates=[
+                                TransactionUpdate(
+                                    transaction_id=tx.id,
+                                    tag_ids=updated_tags,
+                                    notes=note,
+                                    category_id=resolved_id,
+                                )
+                            ],
+                        )
+                    )
+                    break
 
         # Determine remaining unmatched
         unmatched_orders = [o for o in orders if o.status == OrderMatchStatus.UNMATCHED]
@@ -283,8 +326,11 @@ class ReconciliationMatcher:
     def _find_single_match(
         self, order: AmazonOrder, candidates: List[BankTransaction]
     ) -> Optional[BankTransaction]:
-        """Find single bank transaction matching order total within dynamic window & tolerance."""
+        """Find single bank transaction matching order total (or net charge after gift card) within dynamic window & tolerance."""
         matches: List[Tuple[float, int, BankTransaction]] = []
+        target_amounts = [order.effective_charge_amount]
+        if abs(order.total_amount - order.effective_charge_amount) > 1e-4:
+            target_amounts.append(order.total_amount)
 
         for tx in candidates:
             if not self._is_merchant_compatible(order, tx):
@@ -292,10 +338,11 @@ class ReconciliationMatcher:
             if not self.is_date_in_window(order.order_date, tx.date, tx):
                 continue
 
-            delta = abs(tx.abs_amount - order.total_amount)
-            if delta <= self.tolerance + 1e-6:
-                day_diff = abs((tx.date - order.order_date).days)
-                matches.append((delta, day_diff, tx))
+            for target_amt in target_amounts:
+                delta = abs(tx.abs_amount - target_amt)
+                if delta <= self.tolerance + 1e-6:
+                    day_diff = abs((tx.date - order.order_date).days)
+                    matches.append((delta, day_diff, tx))
 
         if not matches:
             return None
@@ -393,7 +440,7 @@ class ReconciliationMatcher:
     ) -> MatchResult:
         """Constructs a MatchResult and populates Monarch transaction update specifications."""
         matched_sum = round(sum(t.abs_amount for t in transactions), 2)
-        target = package.computed_subtotal if package else order.total_amount
+        target = package.computed_subtotal if package else order.effective_charge_amount
         delta = round(abs(matched_sum - target), 2)
 
         updates: List[TransactionUpdate] = []

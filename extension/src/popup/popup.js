@@ -1,20 +1,23 @@
 /**
  * Popup Controller for Milkweed Extension.
- * Handles multi-retailer authentication, order-to-transaction matching,
- * itemized splitting, inline categories, search filtering, undo history, and audit export.
+ * Handles multi-retailer authentication, background-resilient order matching,
+ * itemized splitting, learned category rules, search filtering, undo history, and audit export.
  */
 
 import { ConnectorRegistry } from "../connectors/registry.js";
 import { MonarchClient } from "../clients/monarchClient.js";
+import { MatchResult } from "../engine/models.js";
 import {
   matchDirect,
   matchSplitShipments,
+  matchDeliveryTips,
   matchRefunds,
   findMatchingCategory,
   buildSplitsForOrder,
 } from "../engine/matcher.js";
 
 const browserAPI = globalThis.browser || globalThis.chrome;
+const SCAN_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 
 const registry = new ConnectorRegistry();
 const monarchClient = new MonarchClient();
@@ -22,6 +25,7 @@ const monarchClient = new MonarchClient();
 let currentMatches = [];
 let availableCategories = [];
 let availableTags = [];
+let learnedCategoryRules = {};
 
 // DOM Elements
 const monarchStatusEl = document.getElementById("monarch-status");
@@ -41,6 +45,7 @@ const lookbackSelect = document.getElementById("lookback-days");
 const toleranceSelect = document.getElementById("tolerance-cents");
 const customTagSelect = document.getElementById("custom-tag-select");
 const splitModeSelect = document.getElementById("split-mode-select");
+const autoSyncToggle = document.getElementById("auto-sync-toggle");
 const undoBtn = document.getElementById("undo-btn");
 const settingsDrawer = document.getElementById("settings-drawer");
 
@@ -67,6 +72,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   await initSettings();
   await checkSessions();
   await checkUndoState();
+  await restoreCachedScanIfFresh();
   setupEventListeners();
 });
 
@@ -78,6 +84,8 @@ async function initSettings() {
     "split_mode",
     "custom_tag",
     "enabled_connectors",
+    "auto_sync_tier1",
+    "learned_category_rules",
   ]);
   if (data.monarch_token) {
     tokenInput.value = data.monarch_token;
@@ -92,6 +100,10 @@ async function initSettings() {
   if (data.lookback_days !== undefined) lookbackSelect.value = String(data.lookback_days);
   if (data.tolerance !== undefined) toleranceSelect.value = Number(data.tolerance).toFixed(2);
   if (data.split_mode) splitModeSelect.value = data.split_mode;
+  if (autoSyncToggle) autoSyncToggle.checked = Boolean(data.auto_sync_tier1);
+  if (data.learned_category_rules && typeof data.learned_category_rules === "object") {
+    learnedCategoryRules = data.learned_category_rules;
+  }
 
   // Initialize connector checkboxes and verify granted host permissions
   const storedIds = Array.isArray(data.enabled_connectors)
@@ -111,7 +123,7 @@ async function initSettings() {
   }
   await registry.setEnabledConnectorIds(verifiedIds);
 
-  const checkboxes = document.querySelectorAll(".retailer-checkbox input");
+  const checkboxes = document.querySelectorAll("#retailer-toggles .retailer-checkbox input");
   checkboxes.forEach(cb => {
     cb.checked = verifiedIds.includes(cb.value);
   });
@@ -125,10 +137,10 @@ async function checkSessions() {
 
   if (monarchClient.token) {
     monarchStatusEl.innerHTML = `<span class="status-dot dot-ready"></span> Monarch`;
-    loadMetadata();
+    await loadMetadata();
   } else {
     monarchStatusEl.innerHTML = `<span class="status-dot dot-alert"></span> Monarch`;
-    monarchStatusEl.title = "No active Monarch session token found";
+    monarchStatusEl.title = "Open app.monarchmoney.com or paste an API token in Settings";
     settingsDrawer.open = true;
   }
 
@@ -169,6 +181,48 @@ async function loadMetadata() {
   } catch (_) {
     // Non-fatal if metadata query fails
   }
+}
+
+async function restoreCachedScanIfFresh() {
+  try {
+    const data = await browserAPI.storage.local.get("last_scan_state");
+    const state = data?.last_scan_state;
+    if (!state) return;
+
+    if (state.inProgress) {
+      scanBtn.disabled = true;
+      scanBtn.textContent = "Scanning...";
+      statusMessageEl.textContent = "Background scan in progress...";
+      return;
+    }
+
+    if (
+      state.timestamp &&
+      Date.now() - state.timestamp < SCAN_CACHE_TTL_MS &&
+      Array.isArray(state.matches) &&
+      state.matches.length > 0
+    ) {
+      currentMatches = state.matches.map(m => MatchResult.fromJSON(m));
+      displayScanSummary(state.counts, currentMatches.length);
+      renderMatchesTable(currentMatches);
+      selectAllCheckbox.checked = true;
+      tableContainerEl.hidden = false;
+      filterBarEl.hidden = false;
+      exportCsvBtn.hidden = false;
+      updateApplyButton();
+    }
+  } catch (_) {}
+}
+
+function displayScanSummary(counts, total) {
+  if (!counts) {
+    statusMessageEl.textContent = `Matched ${total} orders.`;
+    return;
+  }
+  const parts = [`${counts.direct || 0} direct`, `${counts.split || 0} split`];
+  if (counts.tip) parts.push(`${counts.tip} tip`);
+  parts.push(`${counts.refund || 0} refund`);
+  statusMessageEl.textContent = `Matched ${total} orders (${parts.join(", ")}).`;
 }
 
 async function checkUndoState() {
@@ -223,11 +277,14 @@ function setupEventListeners() {
     await browserAPI.storage.local.set({ split_mode: e.target.value });
   });
 
+  autoSyncToggle?.addEventListener("change", async (e) => {
+    await browserAPI.storage.local.set({ auto_sync_tier1: Boolean(e.target.checked) });
+  });
+
   // Connector Checkbox Listeners
-  const connectorCheckboxes = document.querySelectorAll(".retailer-checkbox input");
+  const connectorCheckboxes = document.querySelectorAll("#retailer-toggles .retailer-checkbox input");
   connectorCheckboxes.forEach(cb => {
     cb.addEventListener("change", async () => {
-      // Request permissions first if enabling a connector with optional host permissions
       if (cb.checked) {
         const connector = registry.get(cb.value);
         if (connector) {
@@ -251,6 +308,44 @@ function setupEventListeners() {
   });
 }
 
+async function runInPopupFallbackScan(lookback, tolerance) {
+  const receipts = await registry.fetchAllReceipts({ lookbackDays: lookback });
+  const basePatterns = await registry.getActiveMerchantPatterns();
+  const discoveredMerchants = receipts
+    .map(r => (r.merchantName || "").toLowerCase().trim())
+    .filter(Boolean);
+  const patterns = Array.from(new Set([...basePatterns, ...discoveredMerchants]));
+
+  const transactions = await monarchClient.fetchUntaggedRetailTransactions({
+    daysBack: lookback,
+    merchantPatterns: patterns,
+  });
+
+  browserAPI.runtime.sendMessage?.({ type: "UPDATE_BADGE", count: transactions.length });
+
+  const tier1 = matchDirect(receipts, transactions, tolerance, 14, learnedCategoryRules);
+  const tier2 = matchSplitShipments(receipts, transactions, tier1.matchedOrderIds, tier1.matchedTxIds, tolerance, 28, learnedCategoryRules);
+  const tierTip = matchDeliveryTips(receipts, transactions, tier2.matchedOrderIds, tier2.matchedTxIds, tolerance, tier1.tipConsumedOrderIds, learnedCategoryRules);
+  const tierRefund = matchRefunds(receipts, transactions, tierTip.matchedOrderIds, tierTip.matchedTxIds, tolerance, learnedCategoryRules);
+
+  const matches = [...tier1.matches, ...tier2.matches, ...tierTip.matches, ...tierRefund.matches];
+  const state = {
+    inProgress: false,
+    timestamp: Date.now(),
+    receiptCount: receipts.length,
+    untaggedTxCount: transactions.length,
+    counts: {
+      direct: tier1.matches.length,
+      split: tier2.matches.length,
+      tip: tierTip.matches.length,
+      refund: tierRefund.matches.length,
+    },
+    matches: JSON.parse(JSON.stringify(matches)),
+  };
+  await browserAPI.storage.local.set({ last_scan_state: state });
+  return { state, matches };
+}
+
 async function handleScan() {
   scanBtn.disabled = true;
   scanBtn.textContent = "Scanning...";
@@ -265,40 +360,42 @@ async function handleScan() {
     const lookback = parseInt(lookbackSelect.value, 10);
     const tolerance = parseFloat(toleranceSelect.value);
 
-    // 1. Ingest receipts first so dynamic merchant names (e.g. Shop Pay DTC stores) inform pattern filtering
-    const receipts = await registry.fetchAllReceipts({ lookbackDays: lookback });
-    const basePatterns = await registry.getActiveMerchantPatterns();
-    const discoveredMerchants = receipts
-      .map(r => (r.merchantName || "").toLowerCase().trim())
-      .filter(Boolean);
-    const patterns = Array.from(new Set([...basePatterns, ...discoveredMerchants]));
+    let state = null;
+    if (browserAPI?.runtime?.sendMessage) {
+      try {
+        const bgRes = await browserAPI.runtime.sendMessage({
+          type: "RUN_SCAN",
+          lookbackDays: lookback,
+          tolerance,
+        });
+        if (bgRes?.ok && bgRes.state) {
+          state = bgRes.state;
+          currentMatches = (state.matches || []).map(m => MatchResult.fromJSON(m));
+        } else if (bgRes && bgRes.ok === false) {
+          throw new Error(bgRes.error || "Background scan error");
+        }
+      } catch (bgErr) {
+        if (bgErr?.message && !/Receiving end does not exist/i.test(bgErr.message)) {
+          throw bgErr;
+        }
+      }
+    }
 
-    // 2. Fetch relevant untagged retail transactions from Monarch
-    statusMessageEl.textContent = `Fetching untagged retail transactions (${lookback} days)...`;
-    const transactions = await monarchClient.fetchUntaggedRetailTransactions({
-      daysBack: lookback,
-      merchantPatterns: patterns,
-    });
+    if (!state) {
+      const fallback = await runInPopupFallbackScan(lookback, tolerance);
+      state = fallback.state;
+      currentMatches = fallback.matches;
+    }
 
-    browserAPI.runtime.sendMessage?.({ type: "UPDATE_BADGE", count: transactions.length });
-
-    if (transactions.length === 0) {
+    if (state.untaggedTxCount === 0) {
       statusMessageEl.textContent = "All supported retail transactions in Monarch are tagged.";
       return;
     }
 
-    // 3. Multi-tier Matching Engine
-    statusMessageEl.textContent = "Running reconciliation engine...";
-    const tier1 = matchDirect(receipts, transactions, tolerance, 14);
-    const tier2 = matchSplitShipments(receipts, transactions, tier1.matchedOrderIds, tier1.matchedTxIds, tolerance, 28);
-    const tier3 = matchRefunds(receipts, transactions, tier2.matchedOrderIds, tier2.matchedTxIds, tolerance);
-
-    currentMatches = [...tier1.matches, ...tier2.matches, ...tier3.matches];
-
     if (currentMatches.length === 0) {
-      statusMessageEl.textContent = `Found ${transactions.length} untagged charges across ${receipts.length} receipts, but none matched within tolerance.`;
+      statusMessageEl.textContent = `Found ${state.untaggedTxCount} untagged charges across ${state.receiptCount} receipts, but none matched within tolerance.`;
     } else {
-      statusMessageEl.textContent = `Matched ${currentMatches.length} orders (${tier1.matches.length} direct, ${tier2.matches.length} split, ${tier3.matches.length} refund).`;
+      displayScanSummary(state.counts, currentMatches.length);
       renderMatchesTable(currentMatches);
       selectAllCheckbox.checked = true;
       tableContainerEl.hidden = false;
@@ -314,13 +411,28 @@ async function handleScan() {
   }
 }
 
+async function persistLearnedCategoryOverride(match, categoryName) {
+  if (!categoryName || !match?.order) return;
+  try {
+    if (match.order.items.length === 1) {
+      const titleKey = (match.order.items[0].name || match.order.items[0].title || "").trim().toLowerCase();
+      if (titleKey.length >= 4) {
+        learnedCategoryRules[titleKey] = categoryName;
+      }
+    } else if (match.order.sourcePlatform === "shop_app" && match.order.merchantName) {
+      learnedCategoryRules[`merchant:${match.order.merchantName.toLowerCase()}`] = categoryName;
+    }
+    await browserAPI.storage.local.set({ learned_category_rules: learnedCategoryRules });
+  } catch (_) {}
+}
+
 function renderMatchesTable(matches) {
   matchesTbody.innerHTML = "";
 
   matches.forEach((match, index) => {
     let tierTagClass = "type-tag";
     if (match.tier === "Split Shipment") tierTagClass = "type-tag split";
-    else if (match.tier === "Refund Match") tierTagClass = "type-tag refund";
+    else if (match.tier === "Refund Match" || match.tier === "Delivery Tip") tierTagClass = "type-tag refund";
 
     const txDates = match.transactions
       .map(t => (t.date ? t.date.toISOString().split("T")[0] : ""))
@@ -398,6 +510,13 @@ function renderMatchesTable(matches) {
             <span class="item-price">${escapeHtml(priceStr)}</span>
           </div>`;
       });
+      if (match.order.giftCardAmount) {
+        itemsHtml += `
+          <div class="item-line">
+            <span>Gift Card / Loyalty Deduction</span>
+            <span class="item-price">-$${Number(match.order.giftCardAmount).toFixed(2)}</span>
+          </div>`;
+      }
     } else {
       const totalStr = match.order.totalAmount != null ? `$${match.order.totalAmount.toFixed(2)}` : "";
       itemsHtml += `<div class="item-line"><span>${escapeHtml(merchantName)} item</span><span class="item-price">${escapeHtml(totalStr)}</span></div>`;
@@ -411,6 +530,7 @@ function renderMatchesTable(matches) {
     tr.querySelector("select.category-select").addEventListener("change", (e) => {
       match.selectedCategoryId = e.target.value;
       match.selectedCategoryName = e.target.options[e.target.selectedIndex].text;
+      persistLearnedCategoryOverride(match, match.selectedCategoryName);
     });
 
     const toggleAccordion = () => {
@@ -520,13 +640,14 @@ async function handleApply() {
           match.order.items.length > 1 &&
           match.transactions.length === 1 &&
           match.tier !== "Split Shipment" &&
+          match.tier !== "Delivery Tip" &&
           tx &&
           !tx.hasSplitTransactions;
 
         let splits = [];
         if (canSplit) {
           const fallbackCatId = await monarchClient.resolveCategoryId(categoryIdToApply);
-          splits = buildSplitsForOrder(match.order, tx, availableCategories, fallbackCatId);
+          splits = buildSplitsForOrder(match.order, tx, availableCategories, fallbackCatId, learnedCategoryRules);
         }
 
         if (canSplit && splits.length > 1) {
@@ -597,6 +718,7 @@ async function handleApply() {
         items: backupItems,
       },
     });
+    await browserAPI.storage.local.remove("last_scan_state");
     await checkUndoState();
   }
 

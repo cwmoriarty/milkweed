@@ -158,18 +158,48 @@ export class MonarchClient {
   }
 
   /**
-   * Auto-detect Monarch session token from active browser cookies.
+   * Auto-detect Monarch session token from storage, open app.monarchmoney.com tabs
+   * (localStorage persist:root), or active browser cookies.
    */
   async autoDetectToken() {
     if (this.token) return this.token;
     const browserAPI = globalThis.browser || globalThis.chrome;
+
+    // 1. Check token synced into local extension storage by monarchTokenSync.js content script
+    try {
+      const stored = await browserAPI?.storage?.local?.get("monarch_token");
+      if (typeof stored?.monarch_token === "string" && stored.monarch_token.trim().length > 15) {
+        this.token = stored.monarch_token.trim();
+        return this.token;
+      }
+    } catch (_) {}
+
+    // 2. Query any open app.monarchmoney.com tab directly via content script message
+    try {
+      if (browserAPI?.tabs?.query && browserAPI?.tabs?.sendMessage) {
+        const tabs = await browserAPI.tabs.query({ url: "*://app.monarchmoney.com/*" });
+        for (const tab of tabs || []) {
+          if (!tab?.id) continue;
+          try {
+            const res = await browserAPI.tabs.sendMessage(tab.id, { type: "READ_MONARCH_TOKEN" });
+            if (typeof res?.token === "string" && res.token.trim().length > 15) {
+              this.token = res.token.trim();
+              await browserAPI.storage?.local?.set({ monarch_token: this.token });
+              return this.token;
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+
+    // 3. Fallback: inspect monarchmoney.com session cookies
     if (!browserAPI?.cookies?.getAll) return null;
     try {
       const cookies = await browserAPI.cookies.getAll({ domain: "monarchmoney.com" });
       for (const c of cookies) {
         if ((c.name.includes("token") || c.name.includes("auth") || c.name === "session") && c.value && c.value.length > 20) {
           this.token = c.value;
-          await browserAPI.storage.local.set({ monarch_token: c.value });
+          await browserAPI.storage?.local?.set({ monarch_token: c.value });
           return this.token;
         }
       }

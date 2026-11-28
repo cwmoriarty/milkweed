@@ -40,6 +40,9 @@ No Python environment or repository cloning is required to run the extension.
 2. Click **Load Temporary Add-on...**.
 3. Select the `manifest.json` file inside the extracted folder.
 
+#### Apple Safari (macOS)
+1. Run `./scripts/build_safari.sh` (requires Xcode) to generate the native Safari Web Extension wrapper in `build/safari/Milkweed`, then build & enable **Milkweed** in **Safari → Settings → Extensions**.
+
 ### 3. Run the Extension
 1. Ensure you are signed into your retail accounts and Monarch Money in your browser.
 2. Click the **Milkweed** icon in your browser toolbar.

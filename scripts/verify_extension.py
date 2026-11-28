@@ -82,6 +82,16 @@ def verify():
         else:
             errors.append(f"Service worker file not found: {sw_rel}")
 
+    # 4b. Check Content Scripts
+    content_scripts = manifest.get("content_scripts", [])
+    for cs in content_scripts:
+        for js_rel in cs.get("js", []):
+            js_full = os.path.join(EXTENSION_DIR, js_rel)
+            if os.path.isfile(js_full):
+                print(f"✓ Content Script: {js_rel}")
+            else:
+                errors.append(f"Content script file not found: {js_rel}")
+
     # 5. Check Action / Popup
     action = manifest.get("action", {})
     popup_rel = action.get("default_popup")
@@ -151,6 +161,16 @@ def verify():
             print(f"✓ Store Marquee: {w}x{h} PNG verified")
         else:
             errors.append(f"Store marquee invalid dimensions: {w}x{h}")
+
+    popup_shot = os.path.join(assets_dir, "screenshot-popup-1280x800.png")
+    if os.path.isfile(popup_shot):
+        w, h = check_png_dimensions(popup_shot)
+        if (w, h) == (1280, 800):
+            print(f"✓ Store Screenshot: {w}x{h} PNG verified")
+        else:
+            errors.append(f"Store screenshot invalid dimensions: {w}x{h}")
+    else:
+        errors.append("Missing store screenshot: assets/screenshot-popup-1280x800.png")
 
     print("-" * 60)
     if errors:

@@ -489,3 +489,42 @@ def test_costco_wholesale_matches_costco_whse_and_split_category_fallback(matche
     assert splits[1]["categoryId"] is not None  # Falls back cleanly instead of None
 
 
+def test_gift_card_net_charge_and_delivery_tip_and_resolved_refund_tag(classifier):
+    custom_matcher = ReconciliationMatcher(
+        window_days=14,
+        tolerance=0.01,
+        retail_sync_tag_id="uuid-tag-retail-sync",
+        refund_tag_id="uuid-tag-refund-match",
+        delivery_tip_tag_id="uuid-tag-delivery-tip",
+        classifier=classifier,
+    )
+
+    order = AmazonOrder(
+        order_id="WM-GC-TIP-1",
+        order_date=datetime.date(2026, 10, 10),
+        total_amount=85.00,
+        gift_card_amount=25.00,
+        tip_amount=8.00,
+        refund_amount=15.00,
+        merchant_name="Walmart",
+        items=[OrderItem(title="Organic Coffee Beans", price=85.00, quantity=1)],
+    )
+
+    tx_net = BankTransaction(id="tx-net-60", date=datetime.date(2026, 10, 11), amount=-60.00, merchant_name="Walmart")
+    tx_tip = BankTransaction(id="tx-tip-8", date=datetime.date(2026, 10, 12), amount=-8.00, merchant_name="Walmart")
+    tx_ref = BankTransaction(id="tx-ref-15", date=datetime.date(2026, 10, 14), amount=15.00, merchant_name="Walmart")
+
+    matches, unmatched_orders, unmatched_txs = custom_matcher.reconcile([order], [tx_net, tx_tip, tx_ref])
+    assert len(matches) == 3
+    assert len(unmatched_orders) == 0
+    assert len(unmatched_txs) == 0
+
+    refund_match = next(m for m in matches if m.tier == MatchTier.TIER_4_REFUND)
+    assert "uuid-tag-refund-match" in refund_match.updates[0].tag_ids
+    assert "Refund Match" not in refund_match.updates[0].tag_ids
+
+    tip_match = next(m for m in matches if m.tier == MatchTier.TIER_5_DELIVERY_TIP)
+    assert "uuid-tag-delivery-tip" in tip_match.updates[0].tag_ids
+    assert "Delivery Tip for Walmart Order #WM-GC-TIP-1 - $8.00" in tip_match.updates[0].notes
+
+

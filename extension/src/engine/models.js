@@ -43,14 +43,19 @@ export class Transaction {
     const desc = (this.accountName + " " + this.description).toLowerCase();
     return desc.includes("discover") || desc.includes("amex") || desc.includes("american express") || desc.includes("7416");
   }
+
+  static fromJSON(raw) {
+    if (raw instanceof Transaction) return raw;
+    return new Transaction(raw || {});
+  }
 }
 
 export class NormalizedItem {
   constructor({ name, title, price = null, unitPrice = null, quantity = 1, sku = null, asin = null, itemUrl = null, inferredCategory = null }) {
     this.name = name || title || "";
     this.title = this.name;
-    const p = price !== null ? price : unitPrice;
-    this.unitPrice = p !== null ? Number(p) : null;
+    const p = price !== null && price !== undefined ? price : unitPrice;
+    this.unitPrice = p !== null && p !== undefined ? Number(p) : null;
     this.price = this.unitPrice;
     this.quantity = Number(quantity) || 1;
     this.sku = sku || asin || null;
@@ -76,6 +81,8 @@ export class NormalizedReceipt {
     tax = null,
     shipping = null,
     tip = null,
+    giftCardAmount = null,
+    netChargedAmount = null,
     refundAmount = null,
     paymentMethod = null, // e.g. { cardBrand: "Visa", last4: "7416" }
     lineItems = [],
@@ -90,18 +97,41 @@ export class NormalizedReceipt {
     this.orderId = String(orderId || "");
     this.orderDate = parseValidDate(orderDate);
     this.settlementDates = settlementDates;
-    this.totalAmount = totalAmount !== null ? Number(totalAmount) : null;
-    this.subtotal = subtotal !== null ? Number(subtotal) : null;
-    this.tax = tax !== null ? Number(tax) : null;
-    this.shipping = shipping !== null ? Number(shipping) : null;
-    this.tip = tip !== null ? Number(tip) : null;
-    this.refundAmount = refundAmount !== null ? Number(refundAmount) : null;
+    this.totalAmount = totalAmount !== null && totalAmount !== undefined ? Number(totalAmount) : null;
+    this.subtotal = subtotal !== null && subtotal !== undefined ? Number(subtotal) : null;
+    this.tax = tax !== null && tax !== undefined ? Number(tax) : null;
+    this.shipping = shipping !== null && shipping !== undefined ? Number(shipping) : null;
+    this.tip = tip !== null && tip !== undefined ? Number(tip) : null;
+    this.giftCardAmount =
+      giftCardAmount !== null && giftCardAmount !== undefined ? Number(giftCardAmount) : null;
+
+    if (netChargedAmount !== null && netChargedAmount !== undefined) {
+      this.netChargedAmount = Number(netChargedAmount);
+    } else if (
+      this.totalAmount !== null &&
+      this.giftCardAmount !== null &&
+      this.giftCardAmount > 0 &&
+      this.totalAmount > this.giftCardAmount
+    ) {
+      this.netChargedAmount = Math.round((this.totalAmount - this.giftCardAmount) * 100) / 100;
+    } else {
+      this.netChargedAmount = null;
+    }
+
+    this.refundAmount = refundAmount !== null && refundAmount !== undefined ? Number(refundAmount) : null;
     this.paymentMethod = paymentMethod || null;
 
     const rawItems = lineItems.length > 0 ? lineItems : items;
-    this.lineItems = rawItems.map(i => i instanceof NormalizedItem ? i : new NormalizedItem(i));
+    this.lineItems = rawItems.map(i => (i instanceof NormalizedItem ? i : new NormalizedItem(i)));
     this.items = this.lineItems; // Backward compatibility alias
-    this.shipments = shipments || [];
+    this.shipments = Array.isArray(shipments)
+      ? shipments.map(s => ({
+          ...s,
+          amount: s.amount !== undefined && s.amount !== null ? Number(s.amount) : null,
+          date: s.date ? parseValidDate(s.date) : null,
+        }))
+      : [];
+
     const defaultAmazonUrl =
       this.sourcePlatform === "amazon" && this.orderId
         ? `https://www.amazon.com/gp/your-account/order-details?orderID=${this.orderId}`
@@ -113,6 +143,11 @@ export class NormalizedReceipt {
 
   get isRefund() {
     return this.refundAmount !== null && this.refundAmount > 0;
+  }
+
+  static fromJSON(raw) {
+    if (raw instanceof NormalizedReceipt) return raw;
+    return new NormalizedReceipt(raw || {});
   }
 }
 
@@ -132,12 +167,17 @@ export class TransactionUpdate {
 
 export class MatchResult {
   constructor({ order, transactions = [], tier, delta = 0.0, notes = "", categoryId = null, updates = [] }) {
-    this.order = order;
-    this.transactions = transactions;
+    this.order = order instanceof NormalizedReceipt ? order : NormalizedReceipt.fromJSON(order);
+    this.transactions = (transactions || []).map(t => Transaction.fromJSON(t));
     this.tier = tier;
     this.delta = Number(delta);
     this.notes = notes;
     this.categoryId = categoryId;
-    this.updates = updates;
+    this.updates = (updates || []).map(u => (u instanceof TransactionUpdate ? u : new TransactionUpdate(u)));
+  }
+
+  static fromJSON(raw) {
+    if (raw instanceof MatchResult) return raw;
+    return new MatchResult(raw || {});
   }
 }

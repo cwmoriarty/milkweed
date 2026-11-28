@@ -61,12 +61,16 @@ class ReconciliationEngine:
         today = datetime.date.today()
         start_date = today - datetime.timedelta(days=self.lookback_days)
 
-        # 1. Resolve Tag and Categories from Monarch
+        # 1. Resolve Tags and Categories from Monarch
         retail_sync_tag_id = "tag-retail-sync"
+        refund_tag_id = "Refund Match"
+        delivery_tip_tag_id = "Delivery Tip"
         categories = []
         if self.monarch_client.token:
             try:
                 retail_sync_tag_id = self.monarch_client.get_or_create_retail_sync_tag("Retail Sync")
+                refund_tag_id = self.monarch_client.get_or_create_retail_sync_tag("Refund Match")
+                delivery_tip_tag_id = self.monarch_client.get_or_create_retail_sync_tag("Delivery Tip")
                 categories = self.monarch_client.get_categories()
             except Exception as e:
                 logger.warning(f"Could not load tags/categories from Monarch: {e}")
@@ -76,6 +80,8 @@ class ReconciliationEngine:
             window_days=self.window_days,
             tolerance=self.tolerance,
             retail_sync_tag_id=retail_sync_tag_id,
+            refund_tag_id=refund_tag_id,
+            delivery_tip_tag_id=delivery_tip_tag_id,
             classifier=classifier,
         )
 

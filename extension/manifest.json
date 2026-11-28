@@ -36,12 +36,24 @@
     "*://*.costco.com/*"
   ],
   "background": {
-    "service_worker": "src/background/serviceWorker.js"
+    "service_worker": "src/background/serviceWorker.js",
+    "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://app.monarchmoney.com/*"
+      ],
+      "js": [
+        "src/content/monarchTokenSync.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
   "browser_specific_settings": {
     "gecko": {
       "id": "milkweed@cwmoriarty.com",
-      "strict_min_version": "109.0"
+      "strict_min_version": "112.0"
     }
   }
 }

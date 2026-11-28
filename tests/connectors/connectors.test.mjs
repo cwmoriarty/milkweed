@@ -14,12 +14,14 @@ import { NormalizedReceipt, NormalizedItem, Transaction } from "../../extension/
 import {
   matchDirect,
   matchSplitShipments,
+  matchDeliveryTips,
   matchRefunds,
   buildSplitsForOrder,
   findMatchingCategory,
 } from "../../extension/src/engine/matcher.js";
 import { mapItemToCategory } from "../../extension/src/engine/categoryMapper.js";
 import { MonarchClient } from "../../extension/src/clients/monarchClient.js";
+import { parseLightweightHtml } from "../../extension/src/utils/htmlParser.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(__dirname, "../fixtures");
@@ -526,6 +528,151 @@ test("MonarchClient: paginates untagged transactions, skips pending, and throws 
     () => client.updateTransaction({ transactionId: "tx-p2", notes: "test" }),
     /updateTransaction failed: categoryId: Invalid category/
   );
+});
+
+test("parseLightweightHtml: parses scripts, classes, attributes, and :last-child in worker environments without DOMParser", () => {
+  const html = `
+    <div class="order-card js-order-card">
+      <div class="yohtmlc-order-id"><span>Order #</span><span>114-2222222-3333333</span></div>
+      <div class="order-date-invoice-item"><span>Ordered</span><span>November 20, 2026</span></div>
+      <div class="yohtmlc-order-total"><span class="value">$68.45</span></div>
+      <div>Gift Card Amount: -$10.00</div>
+      <div class="yohtmlc-item">
+        <a class="a-link-normal" href="/dp/B001">Counter Culture Coffee</a>
+        <span class="yohtmlc-item-price">$28.45</span>
+      </div>
+      <div class="yohtmlc-item">
+        <a class="a-link-normal" href="/dp/B002">Anker USB-C Charger</a>
+        <span class="yohtmlc-item-price">$40.00</span>
+      </div>
+    </div>
+    <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"ok":true}}}</script>
+  `;
+  const doc = parseLightweightHtml(html);
+  const cards = doc.querySelectorAll(".js-order-card");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].querySelector(".yohtmlc-order-id span:last-child")?.textContent.trim(), "114-2222222-3333333");
+  assert.equal(cards[0].querySelectorAll("a.a-link-normal").length, 2);
+  const nextScript = doc.querySelector("script#__NEXT_DATA__");
+  assert.deepEqual(JSON.parse(nextScript.textContent), { props: { pageProps: { ok: true } } });
+});
+
+test("AmazonConnector: wires fetchPaymentsFeed to resolve gift-card net charges and deterministic split swipes", async () => {
+  const connector = new AmazonConnector();
+  const orderDate = new Date();
+  orderDate.setDate(orderDate.getDate() - 3);
+
+  connector.client.fetchRecentOrders = async () => [
+    new NormalizedReceipt({
+      orderId: "114-GC-ORDER",
+      orderDate,
+      totalAmount: 68.45,
+      lineItems: [
+        new NormalizedItem({ name: "Coffee Beans", unitPrice: 28.45 }),
+        new NormalizedItem({ name: "USB-C Cable", unitPrice: 40.00 }),
+      ],
+    }),
+    new NormalizedReceipt({
+      orderId: "114-SPLIT-SWIPE",
+      orderDate,
+      totalAmount: 95.00,
+      lineItems: [
+        new NormalizedItem({ name: "Kettlebell", unitPrice: 60.00 }),
+        new NormalizedItem({ name: "Yoga Strap", unitPrice: 35.00 }),
+      ],
+    }),
+  ];
+
+  connector.client.fetchPaymentsFeed = async () => [
+    // $10 gift card used -> card only charged $58.45
+    { orderId: "114-GC-ORDER", amount: 58.45, isRefund: false, date: orderDate, last4: "7416", cardBrand: "Discover" },
+    // 2 explicit shipment swipes on card 4242
+    { orderId: "114-SPLIT-SWIPE", amount: 60.00, isRefund: false, date: orderDate, last4: "4242", cardBrand: "Visa" },
+    { orderId: "114-SPLIT-SWIPE", amount: 35.00, isRefund: false, date: orderDate, last4: "4242", cardBrand: "Visa" },
+  ];
+
+  const receipts = await connector.fetchRecentReceipts({ lookbackDays: 30 });
+  assert.equal(receipts.length, 2);
+
+  const gcReceipt = receipts.find(r => r.orderId === "114-GC-ORDER");
+  assert.equal(gcReceipt.netChargedAmount, 58.45);
+  assert.equal(gcReceipt.giftCardAmount, 10.00);
+  assert.equal(gcReceipt.paymentMethod?.last4, "7416");
+
+  const splitReceipt = receipts.find(r => r.orderId === "114-SPLIT-SWIPE");
+  assert.equal(splitReceipt.shipments.length, 2);
+  assert.equal(splitReceipt.shipments[0].amount, 60.00);
+  assert.equal(splitReceipt.shipments[1].amount, 35.00);
+});
+
+test("Matcher: reconciles gift-card net charges, standalone delivery tips, and learned category overrides", () => {
+  const walmartOrder = new NormalizedReceipt({
+    sourcePlatform: "walmart",
+    merchantName: "Walmart",
+    orderId: "WM-TIP-100",
+    orderDate: "2026-11-20",
+    totalAmount: 75.00,
+    giftCardAmount: 15.00,
+    tip: 7.00,
+    lineItems: [
+      new NormalizedItem({ name: "Organic Spinach", unitPrice: 40.00 }),
+      new NormalizedItem({ name: "Dishwasher Pods", unitPrice: 35.00 }),
+    ],
+  });
+
+  const txs = [
+    new Transaction({ id: "tx-wm-net", date: "2026-11-21", amount: -60.00, merchant: "Walmart" }),
+    new Transaction({ id: "tx-wm-tip", date: "2026-11-22", amount: -7.00, merchant: "Walmart Grocery" }),
+  ];
+
+  const learnedRules = { "mystery gadget x99": "Electronics & Software" };
+  assert.equal(mapItemToCategory("Mystery Gadget X99", learnedRules), "Electronics & Software");
+  assert.equal(mapItemToCategory("Ibuprofen Tablets 200mg"), "Healthcare & Medical");
+  assert.equal(mapItemToCategory("Huggies Baby Wipes"), "Kids & Baby");
+
+  const tier1 = matchDirect([walmartOrder], txs, 0.01, 14, learnedRules);
+  assert.equal(tier1.matches.length, 1);
+  assert.equal(tier1.matches[0].transactions[0].id, "tx-wm-net");
+  assert.ok(tier1.matches[0].notes.includes("Gift card / rewards applied: -$15.00"));
+
+  const tierTip = matchDeliveryTips(
+    [walmartOrder],
+    txs,
+    tier1.matchedOrderIds,
+    tier1.matchedTxIds,
+    0.01,
+    tier1.tipConsumedOrderIds,
+    learnedRules
+  );
+  assert.equal(tierTip.matches.length, 1);
+  assert.equal(tierTip.matches[0].tier, "Delivery Tip");
+  assert.equal(tierTip.matches[0].transactions[0].id, "tx-wm-tip");
+  assert.ok(tierTip.matches[0].notes.includes("Delivery Tip for Walmart Order #WM-TIP-100 - $7.00"));
+});
+
+test("MonarchClient.autoDetectToken: detects token from active app.monarchmoney.com tab via READ_MONARCH_TOKEN", async () => {
+  const savedStorage = {};
+  globalThis.chrome = {
+    storage: {
+      local: {
+        get: async key => ({ [key]: savedStorage[key] }),
+        set: async obj => Object.assign(savedStorage, obj),
+      },
+    },
+    tabs: {
+      query: async () => [{ id: 42 }],
+      sendMessage: async (tabId, msg) => {
+        assert.equal(tabId, 42);
+        assert.equal(msg.type, "READ_MONARCH_TOKEN");
+        return { token: "live_localstorage_monarch_token_abcdef123456" };
+      },
+    },
+  };
+
+  const client = new MonarchClient();
+  const detected = await client.autoDetectToken();
+  assert.equal(detected, "live_localstorage_monarch_token_abcdef123456");
+  assert.equal(savedStorage.monarch_token, "live_localstorage_monarch_token_abcdef123456");
 });
 
 

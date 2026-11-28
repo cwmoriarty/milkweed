@@ -31,6 +31,7 @@ class MatchTier(str, Enum):
     TIER_2_SUBSET_SUM = "TIER_2_SUBSET_SUM"         # Multi-charge subset-sum temporal cluster match
     TIER_3_DIGITAL = "TIER_3_DIGITAL"               # Digital media / subscription rule match
     TIER_4_REFUND = "TIER_4_REFUND"                 # Refund / Return credit match
+    TIER_5_DELIVERY_TIP = "TIER_5_DELIVERY_TIP"     # Standalone delivery driver tip match
 
 
 @dataclass
@@ -67,11 +68,14 @@ class ShipmentPackage:
 
 @dataclass
 class AmazonOrder:
-    """An Amazon order, which may contain multiple shipments or be digital."""
+    """A retail order, which may contain multiple shipments, gift cards, or tips."""
     order_id: str
     order_date: datetime.date
     total_amount: float
     refund_amount: Optional[float] = None
+    gift_card_amount: Optional[float] = None
+    net_charged_amount: Optional[float] = None
+    tip_amount: Optional[float] = None
     order_type: OrderType = OrderType.PHYSICAL
     items: List[OrderItem] = field(default_factory=list)
     packages: List[ShipmentPackage] = field(default_factory=list)
@@ -80,6 +84,18 @@ class AmazonOrder:
     merchant_name: str = "Amazon"
     order_url_override: Optional[str] = None
     raw_data: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def effective_charge_amount(self) -> float:
+        if self.net_charged_amount is not None and self.net_charged_amount > 0:
+            return round(self.net_charged_amount, 2)
+        if (
+            self.gift_card_amount is not None
+            and self.gift_card_amount > 0
+            and self.total_amount > self.gift_card_amount
+        ):
+            return round(self.total_amount - self.gift_card_amount, 2)
+        return round(self.total_amount, 2)
 
     @property
     def order_url(self) -> str:

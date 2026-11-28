@@ -68,7 +68,7 @@ unzip -l ../milkweed.zip
 * **Store Promotional Assets**:
   * Small Promo Tile: `assets/promo-tile-440x280.png` (440×280 px)
   * Marquee Banner: `assets/store-marquee-1280x800.png` (1280×800 px)
-* **Screenshots**: Upload at least one screenshot (1280×800 or 640×400 px) showing the popup and the match preview table.
+* **Screenshots**: Upload `assets/screenshot-popup-1280x800.png` (1280×800 px) showing the live popup and itemized match preview table.
 
 ### Step 4: Permissions Justification (Required by Review Team)
 
