@@ -14,11 +14,11 @@
 
 ## Milkweed 
 
-* **Details of your purchase **: Adds item names, quantities, prices, and a clickable link to the original receipt right inside your Monarch transaction notes.
+* **Details of your purchase**: Adds item names, quantities, prices, and a clickable link to the original receipt right inside your Monarch transaction notes.
 * **Splits orders automatically**: Divides multi-item orders into separate categorized sub-transactions (for example, **Groceries**, **Home Supplies**, and **Electronics**) balanced down to the exact cent.
 * **Covers most everyday shopping**: Works with **Amazon**, **Target**, **Walmart**, and **Costco Wholesale** and **Shop Pay** (hundreds of online brands like Quince, Vuori, Allbirds, and Brooklinen)
 * **Handles real-world card quirks**: Reconciles multi-box split shipments, delayed credit cards (like Discover and Amex posting 1–2 weeks later), gift-card deductions, separate delivery tips, and returns.
-   Supports **Chrome, Firefox, and Safari**.
+* Supports **Chrome, Firefox, and Safari**.
 
 ---
 
