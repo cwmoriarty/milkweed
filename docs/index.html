@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="text-scale" content="scale">
+  <title>Milkweed.app — Receipt Sync &amp; Itemized Splits for Monarch Money</title>
+  <meta name="description" content="Convert obscure Amazon, Target, Walmart, Costco, and Shop Pay transactions in Monarch Money to what you actually purchased.">
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/icon-32.png">
+  <link rel="apple-touch-icon" href="assets/icon-128.png">
+  <style>
+    :root {
+      --bg-light: #fafaf7;
+      --bg-dark: #111315;
+      --surface-light: #ffffff;
+      --surface-dark: #181b1e;
+      --surface-subtle-light: #f2f2ed;
+      --surface-subtle-dark: #1f2327;
+      --text-light: #18181b;
+      --text-dark: #f1f3f5;
+      --muted-light: #52525b;
+      --muted-dark: #a1a1aa;
+      --border-light: #e4e4de;
+      --border-dark: #2a2e33;
+      --accent-light: #2d6a4f;
+      --accent-dark: #74c69d;
+      --accent-hover-light: #23533d;
+      --accent-hover-dark: #8fd4b2;
+      --btn-fg-light: #ffffff;
+      --btn-fg-dark: #0c1f17;
+      --code-bg-light: #efefea;
+      --code-bg-dark: #23272c;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-subtle: var(--surface-subtle-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --border: var(--border-light);
+      --accent: var(--accent-light);
+      --accent-hover: var(--accent-hover-light);
+      --btn-fg: var(--btn-fg-light);
+      --code-bg: var(--code-bg-light);
+
+      @media (prefers-color-scheme: dark) {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-subtle: var(--surface-subtle-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --border: var(--border-dark);
+        --accent: var(--accent-dark);
+        --accent-hover: var(--accent-hover-dark);
+        --btn-fg: var(--btn-fg-dark);
+        --code-bg: var(--code-bg-dark);
+      }
+
+      @supports (color: light-dark(white, black)) {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-subtle: light-dark(var(--surface-subtle-light), var(--surface-subtle-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-hover: light-dark(var(--accent-hover-light), var(--accent-hover-dark));
+        --btn-fg: light-dark(var(--btn-fg-light), var(--btn-fg-dark));
+        --code-bg: light-dark(var(--code-bg-light), var(--code-bg-dark));
+      }
+
+      color-scheme: light dark;
+      accent-color: var(--accent);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 48rem;
+      margin: 0 auto;
+      padding: clamp(2rem, 5vw, 3.75rem) 1.5rem 4rem;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 0.18em;
+    }
+
+    a:hover {
+      color: var(--accent-hover);
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.9em;
+      background: var(--code-bg);
+      padding: 0.15em 0.4em;
+      border-radius: 0.3rem;
+    }
+
+    /* Hero */
+    .hero {
+      text-align: center;
+      margin-bottom: 2.5rem;
+    }
+
+    .hero-art {
+      display: inline-block;
+      margin: 0 0 0.75rem;
+      font-size: 1rem;
+    }
+
+    .hero-art img {
+      width: min(17.5rem, 68vw);
+      height: auto;
+      display: block;
+    }
+
+    .tagline {
+      max-width: 42rem;
+      margin: 0.5rem auto 1.75rem;
+      font-size: clamp(1.05rem, 0.98rem + 0.35vw, 1.2rem);
+      color: var(--text);
+      text-wrap: balance;
+    }
+
+    /* Primary detected-browser CTA + all browsers bar */
+    .install-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.85rem;
+      padding: 1.35rem 1.25rem 1.15rem;
+      max-width: 36rem;
+      margin: 0 auto 2.25rem;
+    }
+
+    .primary-cta {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.55rem;
+      background: var(--accent);
+      color: var(--btn-fg);
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 1rem;
+      padding: 0.72rem 1.45rem;
+      border-radius: 0.55rem;
+      transition: background-color 0.15s ease;
+    }
+
+    .primary-cta:hover {
+      background: var(--accent-hover);
+      color: var(--btn-fg);
+    }
+
+    .detected-note {
+      margin: 0.55rem 0 0;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+
+    .other-browsers {
+      margin-top: 0.95rem;
+      padding-top: 0.85rem;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45rem 1rem;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    .other-browsers a {
+      font-weight: 500;
+    }
+
+    .other-browsers a.is-current {
+      color: var(--text);
+      text-decoration: none;
+      font-weight: 600;
+    }
+
+    /* Demo GIF frame */
+    .demo-frame {
+      margin: 0 0 2.75rem;
+      border-radius: 0.85rem;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .demo-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    /* Content sections */
+    section {
+      margin-bottom: 2.5rem;
+      padding-top: 0.25rem;
+    }
+
+    hr.divider {
+      border: 0;
+      border-top: 1px solid var(--border);
+      margin: 2.25rem 0;
+    }
+
+    h2 {
+      font-size: clamp(1.25rem, 1.15rem + 0.4vw, 1.45rem);
+      font-weight: 650;
+      letter-spacing: -0.015em;
+      margin: 0 0 0.9rem;
+    }
+
+    h3 {
+      font-size: 1.05rem;
+      font-weight: 600;
+      margin: 1.35rem 0 0.55rem;
+    }
+
+    ul, ol {
+      padding-left: 1.35rem;
+      margin: 0.5rem 0 1rem;
+    }
+
+    li {
+      margin-bottom: 0.55rem;
+    }
+
+    /* Browser install cards inside Quick Start */
+    .browser-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+      gap: 0.85rem;
+      margin: 0.75rem 0 1.25rem;
+    }
+
+    .browser-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.7rem;
+      padding: 1rem 1.05rem;
+      min-height: 8.5rem;
+    }
+
+    .browser-card.highlighted {
+      border-color: var(--accent);
+    }
+
+    .browser-card h4 {
+      margin: 0 0 0.45rem;
+      font-size: 0.96rem;
+      font-weight: 620;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .badge-you {
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 0.12rem 0.45rem;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      color: var(--accent);
+    }
+
+    .browser-card p {
+      margin: 0 0 0.6rem;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    .browser-card ol {
+      font-size: 0.86rem;
+      color: var(--muted);
+      padding-left: 1.15rem;
+      margin: 0.45rem 0 0;
+    }
+
+    .browser-card li {
+      margin-bottom: 0.3rem;
+    }
+
+    footer {
+      margin-top: 3rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.75rem 1.5rem;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    footer nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1.1rem;
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header class="hero">
+      <h1 class="hero-art">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/milkweed-dark.png">
+          <source media="(prefers-color-scheme: light)" srcset="assets/milkweed.png">
+          <img src="assets/milkweed.png" alt="Milkweed.app" width="280" height="258" fetchpriority="high">
+        </picture>
+      </h1>
+
+      <p class="tagline">
+        Convert obscure (<code>AMZN Mktp US -$58.45</code> or <code>Target T-1234 -$42.18</code>)
+        <a href="https://www.monarchmoney.com/">Monarch Money</a> transactions to what you actually purchased.
+      </p>
+
+      <div class="install-box">
+        <a id="primary-install-btn"
+           class="primary-cta"
+           href="https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm">
+          <span id="primary-install-label">Install for Chrome</span>
+        </a>
+        <p id="detected-browser-note" class="detected-note">
+          Free, local-only browser extension &middot;
+          <a href="https://github.com/cwmoriarty/milkweed/releases/latest">Release downloads (.zip)</a>
+        </p>
+        <div class="other-browsers" aria-label="All supported browsers">
+          <span>Also available for:</span>
+          <a id="link-chrome" href="https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm">Chrome / Brave / Edge / Arc</a>
+          <a id="link-firefox" href="#install-firefox">Firefox</a>
+          <a id="link-safari" href="#install-safari">Safari (macOS)</a>
+        </div>
+      </div>
+    </header>
+
+    <figure class="demo-frame">
+      <img src="assets/milkweed-demo.gif"
+           alt="Milkweed scanning retail receipts and splitting a mixed Amazon charge into itemized Monarch Money categories"
+           width="760"
+           height="484"
+           loading="lazy">
+    </figure>
+
+    <section aria-labelledby="features-heading">
+      <h2 id="features-heading">Features</h2>
+      <ul>
+        <li>Adds item names, quantities, prices, and a clickable link to the original receipt right inside your Monarch transaction notes.</li>
+        <li>Divides multi-item orders into separate categorized sub-transactions (for example, <strong>Groceries</strong>, <strong>Home Supplies</strong>, and <strong>Electronics</strong>) balanced down to the exact cent.</li>
+        <li>Works with <strong>Amazon</strong>, <strong>Target</strong>, <strong>Walmart</strong>, <strong>Costco Wholesale</strong>, and <strong>Shop Pay</strong> (hundreds of online brands like Quince, Vuori, Allbirds, and Brooklinen).</li>
+        <li>Handles split shipments, delayed credit cards posting, gift-card deductions, delivery tips, and returns.</li>
+        <li>Works on Chrome, Firefox, and Safari.</li>
+      </ul>
+    </section>
+
+    <hr class="divider">
+
+    <section aria-labelledby="privacy-heading">
+      <h2 id="privacy-heading">Privacy</h2>
+      <ol>
+        <li>Milkweed runs entirely inside your browser. No cloud, analytics trackers, or third-party APIs.</li>
+        <li>No passwords or card information is used.</li>
+        <li>The extension is written in standard, unminified JavaScript. You can read the exact files running in your browser.</li>
+        <li>Ask-first permissions and 1-Click Undo. Every scan shows a preview table before anything changes, and <strong>Undo last sync</strong> reverts any changes.</li>
+        <li>Extra stores (Target, Shop Pay, Walmart, Costco) are disabled by default and will only request browser access if needed.</li>
+      </ol>
+    </section>
+
+    <hr class="divider">
+
+    <section aria-labelledby="quickstart-heading">
+      <h2 id="quickstart-heading">Quick Start</h2>
+
+      <h3>1: Install the Extension</h3>
+      <div class="browser-grid">
+        <div id="install-chrome" class="browser-card">
+          <h4>
+            <span>Chrome, Brave, Edge &amp; Arc</span>
+            <span id="badge-chrome" class="badge-you" hidden>Your browser</span>
+          </h4>
+          <p>
+            <a href="https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm">Install from the Chrome Web Store</a>,
+            or load from zip:
+          </p>
+          <ol>
+            <li>Download <a href="https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-chrome.zip"><code>milkweed-chrome.zip</code></a> and unzip it.</li>
+            <li>Open <code>chrome://extensions</code> and turn on <strong>Developer mode</strong>.</li>
+            <li>Click <strong>Load unpacked</strong> and select the unzipped folder.</li>
+          </ol>
+        </div>
+
+        <div id="install-firefox" class="browser-card">
+          <h4>
+            <span>Mozilla Firefox</span>
+            <span id="badge-firefox" class="badge-you" hidden>Your browser</span>
+          </h4>
+          <p>Install the Firefox package from GitHub Releases:</p>
+          <ol>
+            <li>Download <a href="https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-firefox.zip"><code>milkweed-firefox.zip</code></a> and unzip it.</li>
+            <li>Open <code>about:debugging#/runtime/this-firefox</code>.</li>
+            <li>Click <strong>Load Temporary Add-on...</strong> and choose <code>manifest.json</code>.</li>
+          </ol>
+        </div>
+
+        <div id="install-safari" class="browser-card">
+          <h4>
+            <span>Apple Safari (macOS)</span>
+            <span id="badge-safari" class="badge-you" hidden>Your browser</span>
+          </h4>
+          <p>Build the native macOS Safari wrapper locally:</p>
+          <ol>
+            <li>Clone <a href="https://github.com/cwmoriarty/milkweed"><code>cwmoriarty/milkweed</code></a>.</li>
+            <li>Run <code>./scripts/build_safari.sh</code> (requires Xcode).</li>
+            <li>Enable <strong>Milkweed</strong> in <strong>Safari &rarr; Settings &rarr; Extensions</strong>.</li>
+          </ol>
+        </div>
+      </div>
+
+      <h3>2: Sign In to Monarch</h3>
+      <p>
+        Make sure you are signed in to <a href="https://app.monarchmoney.com/">Monarch Money</a> and
+        <a href="https://www.amazon.com/">Amazon</a> in normal browser tabs.
+        <em>(To include Target, Shop Pay, Walmart, or Costco, open <strong>Settings &amp; Retail Sources</strong> inside Milkweed and check the stores you use.)</em>
+      </p>
+
+      <h3>3: Open Milkweed's Preview and Apply</h3>
+      <ol>
+        <li>Click the <strong>Milkweed</strong> icon in your browser toolbar.</li>
+        <li>Click <strong>Scan receipts</strong> to see which bank charges matched your recent orders.</li>
+        <li>Click any row to expand the items inside that order, or adjust a category dropdown if you prefer a different budget bucket (Milkweed remembers your choice for next time).</li>
+        <li>Click <strong>Apply matches</strong> to update Monarch. Changed your mind? Click <strong>Undo last sync</strong> at the bottom of the window to put everything right back.</li>
+      </ol>
+    </section>
+
+    <footer>
+      <span>Milkweed.app &mdash; Open-source local receipt reconciliation</span>
+      <nav aria-label="Footer links">
+        <a href="privacy.html">Privacy Policy</a>
+        <a href="https://github.com/cwmoriarty/milkweed/blob/main/dogfood.md">Tester Guide</a>
+        <a href="https://github.com/cwmoriarty/milkweed">GitHub</a>
+      </nav>
+    </footer>
+  </main>
+
+  <script>
+    (function detectBrowserAndConfigureInstall() {
+      const ua = navigator.userAgent || "";
+      const btn = document.getElementById("primary-install-btn");
+      const label = document.getElementById("primary-install-label");
+      const note = document.getElementById("detected-browser-note");
+
+      const cwsUrl = "https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm";
+      const chromeZipUrl = "https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-chrome.zip";
+      const firefoxZipUrl = "https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-firefox.zip";
+
+      let family = "chrome";
+      let browserName = "Chrome";
+
+      if (/Firefox\/|FxiOS\//i.test(ua)) {
+        family = "firefox";
+        browserName = "Firefox";
+      } else if (/Edg\//i.test(ua)) {
+        family = "chrome";
+        browserName = "Edge";
+      } else if (navigator.brave && typeof navigator.brave.isBrave === "function") {
+        family = "chrome";
+        browserName = "Brave";
+      } else if (/OPR\/|Opera/i.test(ua)) {
+        family = "chrome";
+        browserName = "Opera";
+      } else if (/Chrome\/|Chromium\/|CriOS\//i.test(ua)) {
+        family = "chrome";
+        browserName = "Chrome";
+      } else if (/Safari\//i.test(ua)) {
+        family = "safari";
+        browserName = "Safari";
+      }
+
+      if (family === "firefox") {
+        btn.href = firefoxZipUrl;
+        label.textContent = "Download for Firefox";
+        note.innerHTML = 'Detected Mozilla Firefox &middot; <a href="#install-firefox">2-minute setup steps below</a>';
+        document.getElementById("install-firefox")?.classList.add("highlighted");
+        document.getElementById("badge-firefox")?.removeAttribute("hidden");
+        document.getElementById("link-firefox")?.classList.add("is-current");
+      } else if (family === "safari") {
+        btn.href = "#install-safari";
+        label.textContent = "Set Up for Safari (macOS)";
+        note.innerHTML = 'Detected Apple Safari &middot; <a href="https://github.com/cwmoriarty/milkweed">View source &amp; Safari build script</a>';
+        document.getElementById("install-safari")?.classList.add("highlighted");
+        document.getElementById("badge-safari")?.removeAttribute("hidden");
+        document.getElementById("link-safari")?.classList.add("is-current");
+      } else {
+        btn.href = cwsUrl;
+        label.textContent = "Install for " + browserName + " (Chrome Web Store)";
+        note.innerHTML = 'Detected ' + browserName + ' &middot; Or <a href="' + chromeZipUrl + '">download .zip directly</a>';
+        document.getElementById("install-chrome")?.classList.add("highlighted");
+        document.getElementById("badge-chrome")?.removeAttribute("hidden");
+        document.getElementById("link-chrome")?.classList.add("is-current");
+      }
+    })();
+  </script>
+</body>
+</html>

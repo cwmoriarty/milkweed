@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="text-scale" content="scale">
+  <title>Privacy Policy — Milkweed.app</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/icon-32.png">
+  <style>
+    :root {
+      --bg-light: #fafaf7;
+      --bg-dark: #111315;
+      --surface-light: #ffffff;
+      --surface-dark: #181b1e;
+      --text-light: #18181b;
+      --text-dark: #f1f3f5;
+      --muted-light: #52525b;
+      --muted-dark: #a1a1aa;
+      --border-light: #e4e4de;
+      --border-dark: #2a2e33;
+      --accent-light: #2d6a4f;
+      --accent-dark: #74c69d;
+      --code-bg-light: #efefea;
+      --code-bg-dark: #23272c;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --border: var(--border-light);
+      --accent: var(--accent-light);
+      --code-bg: var(--code-bg-light);
+
+      @media (prefers-color-scheme: dark) {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --border: var(--border-dark);
+        --accent: var(--accent-dark);
+        --code-bg: var(--code-bg-dark);
+      }
+
+      @supports (color: light-dark(white, black)) {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --code-bg: light-dark(var(--code-bg-light), var(--code-bg-dark));
+      }
+
+      color-scheme: light dark;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.65;
+    }
+    .container {
+      max-width: 44rem;
+      margin: 0 auto;
+      padding: clamp(2rem, 5vw, 3.5rem) 1.5rem 4rem;
+    }
+    a { color: var(--accent); text-underline-offset: 0.18em; }
+    h1 { font-size: clamp(1.6rem, 1.4rem + 0.8vw, 2rem); margin: 0.75rem 0 0.35rem; }
+    h2 { font-size: 1.2rem; margin: 1.85rem 0 0.6rem; }
+    .meta { color: var(--muted); font-size: 0.9rem; margin-bottom: 1.75rem; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9em;
+      background: var(--code-bg);
+      padding: 0.15em 0.4em;
+      border-radius: 0.3rem;
+    }
+    li { margin-bottom: 0.5rem; }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <p><a href="./">&larr; Back to Milkweed.app</a></p>
+    <h1>Milkweed Privacy Policy</h1>
+    <p class="meta">Effective date: November 28, 2026</p>
+
+    <h2>Summary</h2>
+    <p>
+      <strong>Milkweed collects zero personal or financial data.</strong> Milkweed operates exclusively inside your local web browser. There are no developer-operated servers, cloud databases, analytics scripts, crash reporters, or third-party AI APIs.
+    </p>
+
+    <h2>How Milkweed Processes Your Data</h2>
+    <ol>
+      <li><strong>Direct Browser-to-Account Requests Only:</strong> When you scan receipts or apply updates, your browser communicates directly with the retail websites you have enabled (Amazon, and optionally Target, Shop Pay, Walmart, or Costco) and your Monarch Money account (<code>app.monarchmoney.com</code> / <code>api.monarchmoney.com</code>) using your active browser sessions.</li>
+      <li><strong>No Credentials Collected:</strong> Milkweed never asks for, reads, or stores your passwords, two-factor authentication codes, bank account numbers, or full payment card numbers.</li>
+      <li><strong>Local Browser Storage Only:</strong> Settings, learned category overrides, and your most recent undo snapshot are saved strictly in <code>storage.local</code> on your own device so <strong>Undo last sync</strong> can restore your transactions.</li>
+      <li><strong>Optional Per-Store Permissions:</strong> Access to Target, Shop Pay, Walmart, and Costco is disabled by default and requested via your browser's permission prompt only if you turn those stores on.</li>
+    </ol>
+
+    <h2>Data Sharing &amp; Limited Use Disclosure</h2>
+    <ul>
+      <li>Milkweed does <strong>not</strong> collect, transmit, sell, or share any user data with the developer or any third party.</li>
+      <li>Milkweed does <strong>not</strong> use or transfer user data for purposes unrelated to reconciling retail receipts with Monarch Money.</li>
+      <li>Milkweed does <strong>not</strong> use or transfer user data to determine creditworthiness or for lending purposes.</li>
+    </ul>
+
+    <h2>Contact</h2>
+    <p>Questions about this policy can be sent to <a href="mailto:cwm@cwmoriarty.com">cwm@cwmoriarty.com</a> or filed on <a href="https://github.com/cwmoriarty/milkweed">GitHub</a>.</p>
+  </main>
+</body>
+</html>

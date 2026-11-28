@@ -29,9 +29,10 @@ Convert obscure ( `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` ) Monarch tr
 ## Privacy
 
 1. Milkweed runs entirely inside your browser. No cloud, analytics trackers, or third-party APIs.
-2. No passwords or card information is used.nsion is written in standard, unminified JavaScript. You can read the exact files running in your browser.
-5. Ask-first permissions and 1-Click Undo.. Every scan shows a preview table before anything changes, and **Undo last sync** reverts any changes.
-6. Extra stores (Target, Shop Pay, Walmart, Costco) disabled by default and will only request browser access if needed.
+2. No passwords or card information is used.
+3. The extension is written in standard, unminified JavaScript. You can read the exact files running in your browser.
+4. Ask-first permissions and 1-Click Undo. Every scan shows a preview table before anything changes, and **Undo last sync** reverts any changes.
+5. Extra stores (Target, Shop Pay, Walmart, Costco) are disabled by default and will only request browser access if needed.
 
 ---
 
