@@ -325,6 +325,18 @@
       flex-wrap: wrap;
       gap: 1.1rem;
     }
+
+    .libleft {
+      font-size: large;
+      position: fixed;
+      left: 10px;
+      bottom: 10px;
+      z-index: 20;
+    }
+
+    .libleft a {
+      color: var(--text);
+    }
   </style>
 </head>
 <body>
@@ -475,6 +487,10 @@
       </nav>
     </footer>
   </main>
+
+  <div class="libleft">
+    👨‍💻 <a href="https://cwmoriarty.com">cwmoriarty.com</a>
+  </div>
 
   <script>
     (function detectBrowserAndConfigureInstall() {
