@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Converts the Milkweed Manifest V3 extension into a native macOS Safari Web Extension Xcode project.
+# Converts the Milkweed Manifest V3 extension into a native macOS Safari Web Extension Xcode project
+# (and optionally compiles Milkweed.app locally via `--build`).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 EXT_DIR="${REPO_ROOT}/extension"
+STAGE_DIR="${REPO_ROOT}/build/safari-ext"
 OUT_DIR="${REPO_ROOT}/build/safari"
 
 if ! command -v xcrun >/dev/null 2>&1; then
@@ -12,12 +14,107 @@ if ! command -v xcrun >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "${OUT_DIR}"
-xcrun safari-web-extension-converter "${EXT_DIR}" \
+rm -rf "${STAGE_DIR}" "${OUT_DIR}/Milkweed"
+mkdir -p "${STAGE_DIR}" "${OUT_DIR}"
+cp -R "${EXT_DIR}/." "${STAGE_DIR}/"
+
+# Bundle src/background/serviceWorker.js into a single classic script and strip unsupported
+# Safari manifest keys (`background.type`, `browser_specific_settings`) so Safari runs cleanly
+# with zero converter warnings.
+python3 - "${STAGE_DIR}" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+stage = pathlib.Path(sys.argv[1]).resolve()
+
+# 1. Clean manifest.json for Safari MV3
+manifest_path = stage / "manifest.json"
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+manifest.pop("browser_specific_settings", None)
+manifest["background"] = {
+    "service_worker": "src/background/serviceWorker.js",
+}
+manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+# 2. Bundle ES module imports of serviceWorker.js into isolated IIFE scopes (readable, unminified)
+entry = (stage / "src/background/serviceWorker.js").resolve()
+visited = []
+visiting = set()
+
+import_re = re.compile(r'^\s*import\s*\{([^}]+)\}\s*from\s*["\']([^"\']+)["\']\s*;?\s*$', re.M)
+export_decl_re = re.compile(r'^export\s+(async\s+function|function|class|const|let)\s+([A-Za-z0-9_$]+)', re.M)
+
+def collect(mod_path: pathlib.Path):
+    if mod_path in visited or mod_path in visiting:
+        return
+    visiting.add(mod_path)
+    src = mod_path.read_text(encoding="utf-8")
+    for m in import_re.finditer(src):
+        dep = (mod_path.parent / m.group(2)).resolve()
+        collect(dep)
+    visiting.remove(mod_path)
+    visited.append(mod_path)
+
+collect(entry)
+
+chunks = [
+    "// Auto-assembled plain-JS Safari background worker (from extension/src ES modules)",
+    "const __milkweedModules = Object.create(null);",
+]
+
+for mod_path in visited:
+    rel = mod_path.relative_to(stage).as_posix()
+    src = mod_path.read_text(encoding="utf-8")
+
+    def repl_import(m):
+        specifiers = ",".join(
+            part.strip().replace(" as ", ": ")
+            for part in m.group(1).split(",")
+            if part.strip()
+        )
+        dep_rel = (mod_path.parent / m.group(2)).resolve().relative_to(stage).as_posix()
+        return f'const {{ {specifiers} }} = __milkweedModules["{dep_rel}"];'
+
+    src = import_re.sub(repl_import, src)
+    exported = []
+
+    def repl_export(m):
+        kind, name = m.group(1), m.group(2)
+        exported.append(name)
+        return f"{kind} {name}"
+
+    src = export_decl_re.sub(repl_export, src)
+    exports_str = ", ".join(exported)
+    chunks.append(
+        f'__milkweedModules["{rel}"] = (() => {{\n{src}\nreturn {{ {exports_str} }};\n}})();'
+    )
+
+entry.write_text("\n\n".join(chunks) + "\n", encoding="utf-8")
+PY
+
+xcrun safari-web-extension-converter "${STAGE_DIR}" \
   --project-location "${OUT_DIR}" \
   --app-name "Milkweed" \
-  --bundle-identifier "com.cwmoriarty.milkweed" \
+  --bundle-identifier "com.cwmoriarty.Milkweed" \
+  --macos-only \
+  --swift \
   --no-open \
   --force
 
-echo "✓ Safari Web Extension Xcode project generated at: ${OUT_DIR}/Milkweed"
+echo "✓ Safari Web Extension Xcode project generated at: ${OUT_DIR}/Milkweed/Milkweed.xcodeproj"
+
+if [[ "${1:-}" == "--build" ]]; then
+  echo "Building unsigned local Release Milkweed.app for Safari smoke testing..."
+  xcodebuild \
+    -project "${OUT_DIR}/Milkweed/Milkweed.xcodeproj" \
+    -scheme "Milkweed" \
+    -configuration Release \
+    -derivedDataPath "${OUT_DIR}/DerivedData" \
+    CODE_SIGNING_ALLOWED=NO \
+    CODE_SIGNING_REQUIRED=NO \
+    CODE_SIGN_IDENTITY="" \
+    -quiet build
+  echo "✓ Local Safari app built at: ${OUT_DIR}/DerivedData/Build/Products/Release/Milkweed.app"
+fi
