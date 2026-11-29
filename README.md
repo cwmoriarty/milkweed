@@ -10,6 +10,8 @@
 
 Convert obscure ( `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` ) Monarch transactions to what you actually purchased.
 
+**Install:** [Chrome / Brave / Edge / Arc (Chrome Web Store)](https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm) · [Safari for macOS (`.dmg`)](https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg) · [Firefox](https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-firefox.zip) · [Milkweed.app](https://milkweed.app)
+
 
 <p align="center">
   <img src="assets/milkweed-demo.gif" width="760">
@@ -39,15 +41,9 @@ Convert obscure ( `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` ) Monarch tr
 ## Quick Start 
 ### 1: Install the Extension
 
-* **Chrome / Brave / Edge / Arc (from zip)**:
-  1. Download `milkweed-extension.zip` from [Releases](https://github.com/cwmoriarty/milkweed/releases) and unzip it.
-  2. Open `chrome://extensions` in your address bar and flip on **Developer mode** (top-right corner).
-  3. Click **Load unpacked** and select the unzipped folder.
-* **Mozilla Firefox**:
-  1. Download `milkweed-extension.zip` from [Releases](https://github.com/cwmoriarty/milkweed/releases) and unzip it.
-  2. Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and choose `manifest.json` inside the folder.
-* **Apple Safari (macOS)**:
-  1. Download [`Milkweed-Safari.dmg`](https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg), drag **Milkweed** to **Applications**, open it once, and enable **Milkweed** in **Safari → Settings → Extensions**.
+* **Chrome / Brave / Edge / Arc**: Install directly from the **[Chrome Web Store](https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm)**.
+* **Apple Safari (macOS)**: Download **[`Milkweed-Safari.dmg`](https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg)**, drag **Milkweed** to **Applications**, open it once, and enable **Milkweed** in **Safari → Settings → Extensions**.
+* **Mozilla Firefox**: Download [`milkweed-firefox.zip`](https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-firefox.zip) from [Releases](https://github.com/cwmoriarty/milkweed/releases), unzip it, open `about:debugging#/runtime/this-firefox`, and click **Load Temporary Add-on...** → `manifest.json`.
 
 ###  2: Sign In to Monarch
 Make sure you are signed in to [Monarch Money](https://app.monarchmoney.com/) and [Amazon](https://www.amazon.com/) in normal browser tabs. *(To include Target, Shop Pay, Walmart, or Costco, open **Settings & Retail Sources** inside Milkweed and check the stores you use.)*
