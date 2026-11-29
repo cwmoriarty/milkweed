@@ -341,10 +341,6 @@
            href="https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm">
           <span id="primary-install-label">Install for Chrome</span>
         </a>
-        <p id="detected-browser-note" class="detected-note">
-          Free, local-only browser extension &middot;
-          <a href="https://github.com/cwmoriarty/milkweed/releases/latest">Release downloads (.zip)</a>
-        </p>
         <div class="other-browsers" aria-label="All supported browsers">
           <span>Also available for:</span>
           <a id="link-chrome" href="https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm">Chrome / Brave / Edge / Arc</a>
@@ -353,14 +349,6 @@
         </div>
       </div>
     </header>
-
-    <figure class="demo-frame">
-      <img src="assets/milkweed-demo.gif"
-           alt="Milkweed scanning retail receipts and splitting a mixed Amazon charge into itemized Monarch Money categories"
-           width="760"
-           height="484"
-           loading="lazy">
-    </figure>
 
     <section aria-labelledby="features-heading">
       <h2 id="features-heading">Features</h2>
@@ -452,6 +440,14 @@
       </ol>
     </section>
 
+    <figure class="demo-frame">
+      <img src="assets/milkweed-demo.gif"
+           alt="Milkweed scanning retail receipts and splitting a mixed Amazon charge into itemized Monarch Money categories"
+           width="760"
+           height="484"
+           loading="lazy">
+    </figure>
+
     <footer>
       <span>Milkweed.app &mdash; Open-source local receipt reconciliation</span>
       <nav aria-label="Footer links">
@@ -467,10 +463,8 @@
       const ua = navigator.userAgent || "";
       const btn = document.getElementById("primary-install-btn");
       const label = document.getElementById("primary-install-label");
-      const note = document.getElementById("detected-browser-note");
 
       const cwsUrl = "https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm";
-      const chromeZipUrl = "https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-chrome.zip";
       const firefoxZipUrl = "https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-firefox.zip";
 
       let family = "chrome";
@@ -498,22 +492,19 @@
 
       if (family === "firefox") {
         btn.href = firefoxZipUrl;
-        label.textContent = "Download for Firefox";
-        note.innerHTML = 'Detected Mozilla Firefox &middot; <a href="#install-firefox">2-minute setup steps below</a>';
+        label.textContent = "Install for Firefox";
         document.getElementById("install-firefox")?.classList.add("highlighted");
         document.getElementById("badge-firefox")?.removeAttribute("hidden");
         document.getElementById("link-firefox")?.classList.add("is-current");
       } else if (family === "safari") {
         btn.href = "#install-safari";
-        label.textContent = "Set Up for Safari (macOS)";
-        note.innerHTML = 'Detected Apple Safari &middot; <a href="https://github.com/cwmoriarty/milkweed">View source &amp; Safari build script</a>';
+        label.textContent = "Install for Safari (macOS)";
         document.getElementById("install-safari")?.classList.add("highlighted");
         document.getElementById("badge-safari")?.removeAttribute("hidden");
         document.getElementById("link-safari")?.classList.add("is-current");
       } else {
         btn.href = cwsUrl;
-        label.textContent = "Install for " + browserName + " (Chrome Web Store)";
-        note.innerHTML = 'Detected ' + browserName + ' &middot; Or <a href="' + chromeZipUrl + '">download .zip directly</a>';
+        label.textContent = "Install for " + browserName;
         document.getElementById("install-chrome")?.classList.add("highlighted");
         document.getElementById("badge-chrome")?.removeAttribute("hidden");
         document.getElementById("link-chrome")?.classList.add("is-current");
