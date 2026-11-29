@@ -189,10 +189,8 @@
       font-weight: 500;
     }
 
-    .other-browsers a.is-current {
-      color: var(--text);
-      text-decoration: none;
-      font-weight: 600;
+    .other-browsers a[hidden] {
+      display: none;
     }
 
     /* Demo GIF frame */
@@ -341,11 +339,10 @@
            href="https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm">
           <span id="primary-install-label">Install for Chrome</span>
         </a>
-        <div class="other-browsers" aria-label="All supported browsers">
-          <span>Also available for:</span>
-          <a id="link-chrome" href="https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm">Chrome / Brave / Edge / Arc</a>
+        <div class="other-browsers" aria-label="Other supported browsers">
+          <a id="link-chrome" href="https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm">Chrome/Brave</a>
           <a id="link-firefox" href="#install-firefox">Firefox</a>
-          <a id="link-safari" href="#install-safari">Safari (macOS)</a>
+          <a id="link-safari" href="#install-safari">Safari</a>
         </div>
       </div>
     </header>
@@ -495,19 +492,19 @@
         label.textContent = "Install for Firefox";
         document.getElementById("install-firefox")?.classList.add("highlighted");
         document.getElementById("badge-firefox")?.removeAttribute("hidden");
-        document.getElementById("link-firefox")?.classList.add("is-current");
+        document.getElementById("link-firefox")?.setAttribute("hidden", "");
       } else if (family === "safari") {
         btn.href = "#install-safari";
-        label.textContent = "Install for Safari (macOS)";
+        label.textContent = "Install for Safari";
         document.getElementById("install-safari")?.classList.add("highlighted");
         document.getElementById("badge-safari")?.removeAttribute("hidden");
-        document.getElementById("link-safari")?.classList.add("is-current");
+        document.getElementById("link-safari")?.setAttribute("hidden", "");
       } else {
         btn.href = cwsUrl;
         label.textContent = "Install for " + browserName;
         document.getElementById("install-chrome")?.classList.add("highlighted");
         document.getElementById("badge-chrome")?.removeAttribute("hidden");
-        document.getElementById("link-chrome")?.classList.add("is-current");
+        document.getElementById("link-chrome")?.setAttribute("hidden", "");
       }
     })();
   </script>
