@@ -47,7 +47,7 @@ Convert obscure ( `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` ) Monarch tr
   1. Download `milkweed-extension.zip` from [Releases](https://github.com/cwmoriarty/milkweed/releases) and unzip it.
   2. Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and choose `manifest.json` inside the folder.
 * **Apple Safari (macOS)**:
-  1. Run `./scripts/build_safari.sh` (requires Xcode) to create the native macOS Safari extension app, then enable **Milkweed** in **Safari → Settings → Extensions**.
+  1. Download [`Milkweed-Safari.dmg`](https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg), drag **Milkweed** to **Applications**, open it once, and enable **Milkweed** in **Safari → Settings → Extensions**.
 
 ###  2: Sign In to Monarch
 Make sure you are signed in to [Monarch Money](https://app.monarchmoney.com/) and [Amazon](https://www.amazon.com/) in normal browser tabs. *(To include Target, Shop Pay, Walmart, or Costco, open **Settings & Retail Sources** inside Milkweed and check the stores you use.)*

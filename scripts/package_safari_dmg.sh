@@ -38,7 +38,7 @@ echo "Using signing identity: ${APP_IDENTITY} (Team: ${TEAM_ID:-auto})"
 # 2. Generate fresh Safari Xcode project
 "${SCRIPT_DIR}/build_safari.sh"
 
-# 3. Compile Universal (arm64 + x86_64) Release build
+# 3. Compile Universal (arm64 + x86_64) Release build (signed explicitly in step 4)
 DERIVED_DIR="${OUT_DIR}/DerivedDataRelease"
 rm -rf "${DERIVED_DIR}"
 
@@ -49,17 +49,15 @@ xcodebuild \
   -derivedDataPath "${DERIVED_DIR}" \
   ARCHS="arm64 x86_64" \
   ONLY_ACTIVE_ARCH=NO \
-  DEVELOPMENT_TEAM="${TEAM_ID}" \
-  CODE_SIGN_STYLE=Manual \
-  CODE_SIGN_IDENTITY="${APP_IDENTITY}" \
-  OTHER_CODE_SIGN_FLAGS="--timestamp" \
-  ENABLE_HARDENED_RUNTIME=YES \
-  build
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGN_IDENTITY="" \
+  -quiet build
 
 APP_BUNDLE="${DERIVED_DIR}/Build/Products/Release/Milkweed.app"
 APPEX_BUNDLE="${APP_BUNDLE}/Contents/PlugIns/Milkweed Extension.appex"
 
-# 4. Re-sign inside-out (extension .appex first, then outer .app) with Hardened Runtime + timestamp
+# 4. Sign inside-out (extension .appex first, then outer .app) with Hardened Runtime + timestamp
 ENT_DIR="${OUT_DIR}/entitlements"
 mkdir -p "${ENT_DIR}"
 cat > "${ENT_DIR}/safari_ext.entitlements" <<'EOF'
@@ -75,6 +73,9 @@ cat > "${ENT_DIR}/safari_ext.entitlements" <<'EOF'
 </plist>
 EOF
 
+xattr -cr "${APP_BUNDLE}"
+find "${APP_BUNDLE}" -name '._*' -delete
+
 codesign --force --timestamp --options runtime \
   --entitlements "${ENT_DIR}/safari_ext.entitlements" \
   --sign "${APP_IDENTITY}" \
@@ -87,37 +88,12 @@ codesign --force --timestamp --options runtime \
 
 codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
 
-# 5. Submit for Apple Notarization
+# 5. Assemble & sign DMG (with /Applications drag-and-drop link)
 mkdir -p "${DIST_DIR}"
-NOTARIZE_ZIP="/tmp/MilkweedNotarize.zip"
 API_KEY_FILE="/tmp/milkweed-asc-key.p8"
-trap 'rm -f "${NOTARIZE_ZIP}" "${API_KEY_FILE}"' EXIT
-
-/usr/bin/ditto --norsrc -c -k --keepParent "${APP_BUNDLE}" "${NOTARIZE_ZIP}"
-
-if [[ -n "${NOTARY_PROFILE:-}" ]]; then
-  xcrun notarytool submit "${NOTARIZE_ZIP}" \
-    --keychain-profile "${NOTARY_PROFILE}" \
-    --wait
-elif [[ -n "${APP_STORE_CONNECT_API_KEY_P8:-}" && -n "${APP_STORE_CONNECT_KEY_ID:-}" && -n "${APP_STORE_CONNECT_ISSUER_ID:-}" ]]; then
-  printf "%b" "${APP_STORE_CONNECT_API_KEY_P8}" > "${API_KEY_FILE}"
-  xcrun notarytool submit "${NOTARIZE_ZIP}" \
-    --key "${API_KEY_FILE}" \
-    --key-id "${APP_STORE_CONNECT_KEY_ID}" \
-    --issuer "${APP_STORE_CONNECT_ISSUER_ID}" \
-    --wait
-else
-  echo "Error: Set NOTARY_PROFILE (created via 'xcrun notarytool store-credentials') or APP_STORE_CONNECT_API_KEY_P8 / KEY_ID / ISSUER_ID to notarize." >&2
-  exit 1
-fi
-
-# 6. Staple ticket & validate Gatekeeper
-xcrun stapler staple "${APP_BUNDLE}"
-xcrun stapler validate "${APP_BUNDLE}"
-spctl --assess --type execute --verbose "${APP_BUNDLE}"
-
-# 7. Package DMG (with /Applications drag-and-drop link) & ZIP
 DMG_STAGING="/tmp/milkweed-dmg-stage"
+trap 'rm -f "${API_KEY_FILE}"; rm -rf "${DMG_STAGING}"' EXIT
+
 rm -rf "${DMG_STAGING}" "${DIST_DIR}/Milkweed-Safari.dmg" "${DIST_DIR}/Milkweed-Safari.zip"
 mkdir -p "${DMG_STAGING}"
 cp -R "${APP_BUNDLE}" "${DMG_STAGING}/Milkweed.app"
@@ -131,8 +107,39 @@ hdiutil create \
   "${DIST_DIR}/Milkweed-Safari.dmg"
 
 rm -rf "${DMG_STAGING}"
-
 codesign --force --timestamp --sign "${APP_IDENTITY}" "${DIST_DIR}/Milkweed-Safari.dmg"
+
+# 6. Submit DMG for Apple Notarization (notarizes outer DMG + inner .app + .appex together)
+if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+  xcrun notarytool submit "${DIST_DIR}/Milkweed-Safari.dmg" \
+    --keychain-profile "${NOTARY_PROFILE}" \
+    --wait
+elif [[ -n "${APP_STORE_CONNECT_KEY_PATH:-}" && -n "${APP_STORE_CONNECT_KEY_ID:-}" && -n "${APP_STORE_CONNECT_ISSUER_ID:-}" ]]; then
+  xcrun notarytool submit "${DIST_DIR}/Milkweed-Safari.dmg" \
+    --key "${APP_STORE_CONNECT_KEY_PATH}" \
+    --key-id "${APP_STORE_CONNECT_KEY_ID}" \
+    --issuer "${APP_STORE_CONNECT_ISSUER_ID}" \
+    --wait
+elif [[ -n "${APP_STORE_CONNECT_API_KEY_P8:-}" && -n "${APP_STORE_CONNECT_KEY_ID:-}" && -n "${APP_STORE_CONNECT_ISSUER_ID:-}" ]]; then
+  printf "%b" "${APP_STORE_CONNECT_API_KEY_P8}" > "${API_KEY_FILE}"
+  xcrun notarytool submit "${DIST_DIR}/Milkweed-Safari.dmg" \
+    --key "${API_KEY_FILE}" \
+    --key-id "${APP_STORE_CONNECT_KEY_ID}" \
+    --issuer "${APP_STORE_CONNECT_ISSUER_ID}" \
+    --wait
+else
+  echo "Error: Set NOTARY_PROFILE or APP_STORE_CONNECT_KEY_PATH / KEY_ID / ISSUER_ID to notarize." >&2
+  exit 1
+fi
+
+# 7. Staple tickets to both DMG and .app, package ZIP, & validate Gatekeeper
+xcrun stapler staple "${DIST_DIR}/Milkweed-Safari.dmg"
+xcrun stapler validate "${DIST_DIR}/Milkweed-Safari.dmg"
+
+xcrun stapler staple "${APP_BUNDLE}"
+xcrun stapler validate "${APP_BUNDLE}"
+spctl --assess --type execute --verbose "${APP_BUNDLE}"
+
 /usr/bin/ditto --norsrc -c -k --keepParent "${APP_BUNDLE}" "${DIST_DIR}/Milkweed-Safari.zip"
 
 echo "✓ Notarized Safari DMG ready: ${DIST_DIR}/Milkweed-Safari.dmg"

@@ -364,7 +364,7 @@
         <div class="other-browsers" aria-label="Other supported browsers">
           <a id="link-chrome" href="https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm">Chrome/Brave</a>
           <a id="link-firefox" href="#install-firefox">Firefox</a>
-          <a id="link-safari" href="#install-safari">Safari</a>
+          <a id="link-safari" href="https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg">Safari</a>
         </div>
       </div>
     </header>
@@ -434,10 +434,10 @@
             <span>Apple Safari (macOS)</span>
             <span id="badge-safari" class="badge-you" hidden>Your browser</span>
           </h4>
-          <p>Build the native macOS Safari wrapper locally:</p>
+          <p>Signed &amp; Apple-notarized macOS installer:</p>
           <ol>
-            <li>Clone <a href="https://github.com/cwmoriarty/milkweed"><code>cwmoriarty/milkweed</code></a>.</li>
-            <li>Run <code>./scripts/build_safari.sh</code> (requires Xcode).</li>
+            <li>Download <a href="https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg"><code>Milkweed-Safari.dmg</code></a> and drag <strong>Milkweed</strong> to <strong>Applications</strong>.</li>
+            <li>Open <strong>Milkweed</strong> once from Applications.</li>
             <li>Enable <strong>Milkweed</strong> in <strong>Safari &rarr; Settings &rarr; Extensions</strong>.</li>
           </ol>
         </div>
@@ -500,6 +500,7 @@
 
       const cwsUrl = "https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm";
       const firefoxZipUrl = "https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-firefox.zip";
+      const safariDmgUrl = "https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg";
 
       let family = "chrome";
       let browserName = "Chrome";
@@ -531,7 +532,7 @@
         document.getElementById("badge-firefox")?.removeAttribute("hidden");
         document.getElementById("link-firefox")?.setAttribute("hidden", "");
       } else if (family === "safari") {
-        btn.href = "#install-safari";
+        btn.href = safariDmgUrl;
         label.textContent = "Install for Safari";
         document.getElementById("install-safari")?.classList.add("highlighted");
         document.getElementById("badge-safari")?.removeAttribute("hidden");

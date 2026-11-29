@@ -13,6 +13,7 @@ Everything runs **100% locally inside your browser**—nothing is sent to any ex
 ### Option A: One-Click Private Beta Link (Recommended)
 * **Chrome / Brave / Edge / Arc**: [Install Milkweed (Unlisted Chrome Web Store)](https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm) *(goes live once Google's initial review finishes)*
 * **Firefox**: Install the signed `.xpi` file shared with you (drag into Firefox or open directly to install in one click).
+* **Safari (macOS)**: [Download `Milkweed-Safari.dmg`](https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg), drag **Milkweed** to **Applications**, open it once, and turn it on in **Safari → Settings → Extensions**.
 
 ### Option B: Install from the `.zip` File
 1. Download `milkweed-extension.zip` from the release link shared with you and **unzip** it to a folder (for example, `Downloads/milkweed-extension`).
