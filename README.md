@@ -52,6 +52,14 @@ Convert obscure ( `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` ) Monarch tr
 ###  2: Sign In to Monarch
 Make sure you are signed in to [Monarch Money](https://app.monarchmoney.com/) and [Amazon](https://www.amazon.com/) in normal browser tabs. *(To include Target, Shop Pay, Walmart, or Costco, open **Settings & Retail Sources** inside Milkweed and check the stores you use.)*
 
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/settings-retail-sources-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/settings-retail-sources.png">
+    <img src="assets/settings-retail-sources.png" alt="Settings & Retail Sources drawer in Milkweed" width="440">
+  </picture>
+</p>
+
 ###  3: Open Milkweed's Preview and Apply
 1. Click the **Milkweed** icon in your browser toolbar.
 2. Click **Scan receipts** to see which bank charges matched your recent orders.
