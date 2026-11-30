@@ -33,6 +33,8 @@ stage = pathlib.Path(sys.argv[1]).resolve()
 manifest_path = stage / "manifest.json"
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 manifest.pop("browser_specific_settings", None)
+if (stage / "icons/icon-512.png").exists():
+    manifest.setdefault("icons", {})["512"] = "icons/icon-512.png"
 manifest["background"] = {
     "service_worker": "src/background/serviceWorker.js",
 }

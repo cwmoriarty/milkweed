@@ -363,7 +363,7 @@
         </a>
         <div class="other-browsers" aria-label="Other supported browsers">
           <a id="link-chrome" href="https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm">Chrome/Brave</a>
-          <a id="link-firefox" href="#install-firefox">Firefox</a>
+          <a id="link-firefox" href="https://addons.mozilla.org/en-US/firefox/addon/milkweed/">Firefox</a>
           <a id="link-safari" href="https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg">Safari</a>
         </div>
       </div>
@@ -417,11 +417,10 @@
             <span>Mozilla Firefox</span>
             <span id="badge-firefox" class="badge-you" hidden>Your browser</span>
           </h4>
-          <p>Install the Firefox package from GitHub Releases:</p>
+          <p>One-click install from Firefox Add-ons:</p>
           <ol>
-            <li>Download <a href="https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-firefox.zip"><code>milkweed-firefox.zip</code></a> and unzip it.</li>
-            <li>Open <code>about:debugging#/runtime/this-firefox</code>.</li>
-            <li>Click <strong>Load Temporary Add-on...</strong> and choose <code>manifest.json</code>.</li>
+            <li>Open <a href="https://addons.mozilla.org/en-US/firefox/addon/milkweed/">Milkweed on Firefox Add-ons</a>.</li>
+            <li>Click <strong>Add to Firefox</strong> and pin Milkweed to your toolbar.</li>
           </ol>
         </div>
 
@@ -495,7 +494,7 @@
       const label = document.getElementById("primary-install-label");
 
       const cwsUrl = "https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm";
-      const firefoxZipUrl = "https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-firefox.zip";
+      const firefoxAmoUrl = "https://addons.mozilla.org/en-US/firefox/addon/milkweed/";
       const safariDmgUrl = "https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg";
 
       let family = "chrome";
@@ -522,7 +521,7 @@
       }
 
       if (family === "firefox") {
-        btn.href = firefoxZipUrl;
+        btn.href = firefoxAmoUrl;
         label.textContent = "Install for Firefox";
         document.getElementById("install-firefox")?.classList.add("highlighted");
         document.getElementById("badge-firefox")?.removeAttribute("hidden");

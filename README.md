@@ -10,7 +10,7 @@
 
 Convert obscure ( `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` ) Monarch transactions to what you actually purchased.
 
-**Install:** [Chrome / Brave / Edge / Arc (Chrome Web Store)](https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm) · [Safari for macOS (`.dmg`)](https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg) · [Firefox](https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-firefox.zip) · [Milkweed.app](https://milkweed.app)
+**Install:** [Chrome / Brave / Edge / Arc (Chrome Web Store)](https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm) · [Firefox (Firefox Add-ons)](https://addons.mozilla.org/en-US/firefox/addon/milkweed/) · [Safari for macOS (`.dmg`)](https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg) · [Milkweed.app](https://milkweed.app)
 
 
 <p align="center">
@@ -43,7 +43,7 @@ Convert obscure ( `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` ) Monarch tr
 
 * **Chrome / Brave / Edge / Arc**: Install directly from the **[Chrome Web Store](https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm)**.
 * **Apple Safari (macOS)**: Download **[`Milkweed-Safari.dmg`](https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg)**, drag **Milkweed** to **Applications**, open it once, and enable **Milkweed** in **Safari → Settings → Extensions**.
-* **Mozilla Firefox**: Download [`milkweed-firefox.zip`](https://github.com/cwmoriarty/milkweed/releases/latest/download/milkweed-firefox.zip) from [Releases](https://github.com/cwmoriarty/milkweed/releases), unzip it, open `about:debugging#/runtime/this-firefox`, and click **Load Temporary Add-on...** → `manifest.json`.
+* **Mozilla Firefox**: Install directly from **[Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/milkweed/)**.
 
 ###  2: Sign In to Monarch
 Make sure you are signed in to [Monarch Money](https://app.monarchmoney.com/) and [Amazon](https://www.amazon.com/) in normal browser tabs. *(To include Target, Shop Pay, Walmart, or Costco, open **Settings & Retail Sources** inside Milkweed and check the stores you use.)*
