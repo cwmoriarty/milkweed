@@ -17,6 +17,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/build/safari"
 DIST_DIR="${REPO_ROOT}/dist"
+VERSION="$(python3 -c 'import json; print(json.load(open("'"${REPO_ROOT}/extension/manifest.json"'"))["version"])')"
+VERSIONED_DMG="${DIST_DIR}/Milkweed-Safari-v${VERSION}.dmg"
+VERSIONED_ZIP="${DIST_DIR}/Milkweed-Safari-v${VERSION}.zip"
 
 # 1. Discover Developer ID Application identity & Team ID if not explicitly passed
 if [[ -z "${APP_IDENTITY:-}" ]]; then
@@ -94,35 +97,35 @@ API_KEY_FILE="/tmp/milkweed-asc-key.p8"
 DMG_STAGING="/tmp/milkweed-dmg-stage"
 trap 'rm -f "${API_KEY_FILE}"; rm -rf "${DMG_STAGING}"' EXIT
 
-rm -rf "${DMG_STAGING}" "${DIST_DIR}/Milkweed-Safari.dmg" "${DIST_DIR}/Milkweed-Safari.zip"
+rm -rf "${DMG_STAGING}" "${VERSIONED_DMG}" "${VERSIONED_ZIP}" "${DIST_DIR}/Milkweed-Safari.dmg" "${DIST_DIR}/Milkweed-Safari.zip"
 mkdir -p "${DMG_STAGING}"
 cp -R "${APP_BUNDLE}" "${DMG_STAGING}/Milkweed.app"
 ln -s /Applications "${DMG_STAGING}/Applications"
 
 hdiutil create \
-  -volname "Milkweed for Safari" \
+  -volname "Milkweed v${VERSION} for Safari" \
   -srcfolder "${DMG_STAGING}" \
   -ov \
   -format UDZO \
-  "${DIST_DIR}/Milkweed-Safari.dmg"
+  "${VERSIONED_DMG}"
 
 rm -rf "${DMG_STAGING}"
-codesign --force --timestamp --sign "${APP_IDENTITY}" "${DIST_DIR}/Milkweed-Safari.dmg"
+codesign --force --timestamp --sign "${APP_IDENTITY}" "${VERSIONED_DMG}"
 
 # 6. Submit DMG for Apple Notarization (notarizes outer DMG + inner .app + .appex together)
 if [[ -n "${NOTARY_PROFILE:-}" ]]; then
-  xcrun notarytool submit "${DIST_DIR}/Milkweed-Safari.dmg" \
+  xcrun notarytool submit "${VERSIONED_DMG}" \
     --keychain-profile "${NOTARY_PROFILE}" \
     --wait
 elif [[ -n "${APP_STORE_CONNECT_KEY_PATH:-}" && -n "${APP_STORE_CONNECT_KEY_ID:-}" && -n "${APP_STORE_CONNECT_ISSUER_ID:-}" ]]; then
-  xcrun notarytool submit "${DIST_DIR}/Milkweed-Safari.dmg" \
+  xcrun notarytool submit "${VERSIONED_DMG}" \
     --key "${APP_STORE_CONNECT_KEY_PATH}" \
     --key-id "${APP_STORE_CONNECT_KEY_ID}" \
     --issuer "${APP_STORE_CONNECT_ISSUER_ID}" \
     --wait
 elif [[ -n "${APP_STORE_CONNECT_API_KEY_P8:-}" && -n "${APP_STORE_CONNECT_KEY_ID:-}" && -n "${APP_STORE_CONNECT_ISSUER_ID:-}" ]]; then
   printf "%b" "${APP_STORE_CONNECT_API_KEY_P8}" > "${API_KEY_FILE}"
-  xcrun notarytool submit "${DIST_DIR}/Milkweed-Safari.dmg" \
+  xcrun notarytool submit "${VERSIONED_DMG}" \
     --key "${API_KEY_FILE}" \
     --key-id "${APP_STORE_CONNECT_KEY_ID}" \
     --issuer "${APP_STORE_CONNECT_ISSUER_ID}" \
@@ -133,14 +136,16 @@ else
 fi
 
 # 7. Staple tickets to both DMG and .app, package ZIP, & validate Gatekeeper
-xcrun stapler staple "${DIST_DIR}/Milkweed-Safari.dmg"
-xcrun stapler validate "${DIST_DIR}/Milkweed-Safari.dmg"
+xcrun stapler staple "${VERSIONED_DMG}"
+xcrun stapler validate "${VERSIONED_DMG}"
 
 xcrun stapler staple "${APP_BUNDLE}"
 xcrun stapler validate "${APP_BUNDLE}"
 spctl --assess --type execute --verbose "${APP_BUNDLE}"
 
-/usr/bin/ditto --norsrc -c -k --keepParent "${APP_BUNDLE}" "${DIST_DIR}/Milkweed-Safari.zip"
+/usr/bin/ditto --norsrc -c -k --keepParent "${APP_BUNDLE}" "${VERSIONED_ZIP}"
+cp "${VERSIONED_DMG}" "${DIST_DIR}/Milkweed-Safari.dmg"
+cp "${VERSIONED_ZIP}" "${DIST_DIR}/Milkweed-Safari.zip"
 
-echo "✓ Notarized Safari DMG ready: ${DIST_DIR}/Milkweed-Safari.dmg"
-echo "✓ Notarized Safari ZIP ready: ${DIST_DIR}/Milkweed-Safari.zip"
+echo "✓ Notarized Safari DMG ready: ${VERSIONED_DMG}"
+echo "✓ Notarized Safari ZIP ready: ${VERSIONED_ZIP}"

@@ -213,19 +213,32 @@ export class MonarchClient {
 
   async _gql(query, variables = {}) {
     if (!this.token) {
-      throw new Error(
-        "Could not detect your Monarch session. Refresh your open app.monarch.com tab (and in Safari, allow Milkweed on app.monarch.com under Safari → Settings → Extensions)."
-      );
+      await this.autoDetectToken();
     }
 
-    const resp = await fetch(GRAPHQL_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Token ${this.token}`,
-      },
-      body: JSON.stringify({ query, variables }),
-    });
+    const doFetch = async (authHeader) => {
+      const headers = { "Content-Type": "application/json" };
+      if (authHeader) {
+        headers["Authorization"] = authHeader;
+      }
+      return fetch(GRAPHQL_URL, {
+        method: "POST",
+        credentials: "include",
+        headers,
+        body: JSON.stringify({ query, variables }),
+      });
+    };
+
+    let resp = await doFetch(this.token ? `Token ${this.token}` : null);
+    if (resp.status === 401 && this.token && this.token.startsWith("eyJ")) {
+      resp = await doFetch(`Bearer ${this.token}`);
+    }
+
+    if (resp.status === 401 || resp.status === 403) {
+      throw new Error(
+        "Could not authenticate with Monarch. Refresh your open app.monarch.com tab (and in Safari, allow Milkweed on app.monarch.com under Safari → Settings → Extensions)."
+      );
+    }
 
     if (!resp.ok) {
       throw new Error(`Monarch API error: ${resp.status} ${resp.statusText}`);

@@ -8,35 +8,71 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   if (!browserAPI?.storage?.local) return;
 
-  function extractTokenFromStore(store) {
-    try {
-      const persistRoot = store.getItem("persist:root");
-      if (persistRoot) {
-        const rootObj = JSON.parse(persistRoot);
-        const preferred = ["user", "auth", "session", ...Object.keys(rootObj)];
-        const seen = new Set();
-        for (const sliceKey of preferred) {
-          if (seen.has(sliceKey) || !rootObj[sliceKey]) continue;
-          seen.add(sliceKey);
-          try {
-            const slice =
-              typeof rootObj[sliceKey] === "string"
-                ? JSON.parse(rootObj[sliceKey])
-                : rootObj[sliceKey];
-            const cand = slice?.token || slice?.authToken || slice?.accessToken;
-            if (typeof cand === "string" && cand.trim().length > 15) {
-              return cand.trim();
-            }
-          } catch (_) {}
+  const TOKEN_KEYS = new Set([
+    "token",
+    "authtoken",
+    "accesstoken",
+    "access_token",
+    "idtoken",
+    "id_token",
+    "sessiontoken",
+    "jwt",
+  ]);
+
+  function findTokenDeep(obj, depth = 0) {
+    if (!obj || depth > 5) return null;
+    if (typeof obj === "string") {
+      const trimmed = obj.trim();
+      if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+        try {
+          return findTokenDeep(JSON.parse(trimmed), depth + 1);
+        } catch (_) {
+          return null;
         }
       }
+      return null;
+    }
+    if (typeof obj !== "object") return null;
 
-      for (const key of ["monarch_token", "token", "authToken", "accessToken", "mm_token"]) {
+    for (const [k, v] of Object.entries(obj)) {
+      if (TOKEN_KEYS.has(k.toLowerCase()) && typeof v === "string") {
+        const cand = v.trim();
+        if (cand.length >= 20 && !cand.startsWith("http") && cand !== "null" && cand !== "undefined") {
+          return cand;
+        }
+      }
+    }
+    for (const v of Object.values(obj)) {
+      if (v && (typeof v === "object" || typeof v === "string")) {
+        const found = findTokenDeep(v, depth + 1);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  function extractTokenFromStore(store) {
+    try {
+      if (!store) return null;
+      const persistRoot = store.getItem("persist:root");
+      if (persistRoot) {
+        const found = findTokenDeep(persistRoot, 0);
+        if (found) return found;
+      }
+
+      for (let i = 0; i < store.length; i++) {
+        const key = store.key(i);
+        if (!key) continue;
         const raw = store.getItem(key);
         if (!raw) continue;
-        const cleaned = raw.replace(/^"|"$/g, "").trim();
-        if (cleaned.length > 15 && !cleaned.startsWith("{")) {
-          return cleaned;
+        const lowerKey = key.toLowerCase();
+        if (lowerKey.includes("token") || lowerKey.includes("auth") || lowerKey.includes("session") || lowerKey.startsWith("persist:")) {
+          const cleaned = raw.replace(/^"|"$/g, "").trim();
+          if (cleaned.length >= 20 && !cleaned.startsWith("{") && !cleaned.startsWith("[") && !cleaned.startsWith("http")) {
+            return cleaned;
+          }
+          const deep = findTokenDeep(raw, 0);
+          if (deep) return deep;
         }
       }
     } catch (_) {
