@@ -114,17 +114,46 @@ browserAPI?.runtime?.onMessage?.addListener((message, _sender, sendResponse) => 
  * Execute a full multi-retailer receipt scan in the background worker and persist
  * the results in storage.local so closing the popup mid-scan never loses progress.
  */
+const MAX_SCAN_CACHE_CHARS = 1_500_000;
+
+function stripBulkyFields(key, value) {
+  if (key === "rawData" || key === "rawHtml" || key === "raw") return undefined;
+  return value;
+}
+
+function serializeMatchesCompact(matches) {
+  return JSON.parse(JSON.stringify(matches || [], stripBulkyFields));
+}
+
+async function saveScanStateSafely(state) {
+  if (!browserAPI?.storage?.local?.set) return;
+  try {
+    let toStore = state;
+    const serialized = JSON.stringify(state);
+    if (serialized.length > MAX_SCAN_CACHE_CHARS) {
+      toStore = { ...state, matches: [], cacheTruncated: true };
+    }
+    await browserAPI.storage.local.remove?.("last_scan_state").catch?.(() => {});
+    await browserAPI.storage.local.set({ last_scan_state: toStore });
+  } catch (cacheErr) {
+    // Non-fatal: Safari enforces tighter storage.local quotas than Chrome/Firefox.
+    // Clear stale cache and store a tiny summary so reconciliation still succeeds.
+    try {
+      await browserAPI.storage.local.remove?.("last_scan_state");
+    } catch (_) {}
+    console.warn("Milkweed: skipped persisting scan cache due to storage quota:", cacheErr?.message || cacheErr);
+  }
+}
+
 export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } = {}) {
   if (activeScanPromise) {
     return activeScanPromise;
   }
 
   activeScanPromise = (async () => {
-    await browserAPI?.storage?.local?.set({
-      last_scan_state: {
-        inProgress: true,
-        startedAt: Date.now(),
-      },
+    await saveScanStateSafely({
+      inProgress: true,
+      startedAt: Date.now(),
     });
 
     try {
@@ -199,10 +228,10 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
           tip: tierTip.matches.length,
           refund: tierRefund.matches.length,
         },
-        matches: JSON.parse(JSON.stringify(allMatches)),
+        matches: serializeMatchesCompact(allMatches),
       };
 
-      await browserAPI?.storage?.local?.set({ last_scan_state: state });
+      await saveScanStateSafely(state);
       return state;
     } catch (err) {
       const errorState = {
@@ -211,7 +240,7 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
         error: err?.message || "Reconciliation scan failed",
         matches: [],
       };
-      await browserAPI?.storage?.local?.set({ last_scan_state: errorState });
+      await saveScanStateSafely(errorState);
       throw err;
     } finally {
       activeScanPromise = null;

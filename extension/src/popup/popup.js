@@ -340,9 +340,19 @@ async function runInPopupFallbackScan(lookback, tolerance) {
       tip: tierTip.matches.length,
       refund: tierRefund.matches.length,
     },
-    matches: JSON.parse(JSON.stringify(matches)),
+    matches: JSON.parse(JSON.stringify(matches, (k, v) => (k === "rawData" || k === "rawHtml" || k === "raw" ? undefined : v))),
   };
-  await browserAPI.storage.local.set({ last_scan_state: state });
+  try {
+    const serialized = JSON.stringify(state);
+    const toStore = serialized.length > 1_500_000 ? { ...state, matches: [], cacheTruncated: true } : state;
+    await browserAPI.storage.local.remove?.("last_scan_state").catch?.(() => {});
+    await browserAPI.storage.local.set({ last_scan_state: toStore });
+  } catch (cacheErr) {
+    try {
+      await browserAPI.storage.local.remove?.("last_scan_state");
+    } catch (_) {}
+    console.warn("Milkweed: skipped persisting scan cache due to storage quota:", cacheErr?.message || cacheErr);
+  }
   return { state, matches };
 }
 
@@ -712,13 +722,17 @@ async function handleApply() {
   }
 
   if (backupItems.length > 0) {
-    await browserAPI.storage.local.set({
-      last_sync_backup: {
-        timestamp: Date.now(),
-        items: backupItems,
-      },
-    });
-    await browserAPI.storage.local.remove("last_scan_state");
+    try {
+      await browserAPI.storage.local.remove("last_scan_state").catch?.(() => {});
+      await browserAPI.storage.local.set({
+        last_sync_backup: {
+          timestamp: Date.now(),
+          items: backupItems,
+        },
+      });
+    } catch (backupErr) {
+      console.warn("Milkweed: could not persist undo backup:", backupErr?.message || backupErr);
+    }
     await checkUndoState();
   }
 
