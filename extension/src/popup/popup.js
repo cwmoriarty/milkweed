@@ -64,7 +64,7 @@ async function refreshDebugPanel() {
       "monarch_token",
     ]);
     const report = {
-      version: "2.1.5",
+      version: "2.1.6",
       ua: navigator.userAgent,
       hasStoredToken: Boolean(data.monarch_token),
       storedTokenLen: data.monarch_token ? String(data.monarch_token).length : 0,
@@ -165,12 +165,22 @@ async function initSettings() {
 }
 
 async function checkSessions() {
-  // 1. Monarch Session
+  // 1. Monarch Session (supports both token auth and Sign-in-with-Apple HttpOnly cookie sessions)
   if (!monarchClient.token) {
     await monarchClient.autoDetectToken();
   }
 
-  if (monarchClient.token) {
+  let monarchAuthed = Boolean(monarchClient.token);
+  if (!monarchAuthed) {
+    try {
+      const cats = await monarchClient.loadCategoriesList();
+      if (Array.isArray(cats) && cats.length > 0) {
+        monarchAuthed = true;
+      }
+    } catch (_) {}
+  }
+
+  if (monarchAuthed) {
     monarchStatusEl.innerHTML = `<span class="status-dot dot-ready"></span> Monarch`;
     await loadMetadata();
   } else {

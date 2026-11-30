@@ -161,13 +161,35 @@ export class MonarchClient {
    * Auto-detect Monarch session token from storage, open app.monarchmoney.com tabs
    * (localStorage persist:root), or active browser cookies.
    */
-  async autoDetectToken() {
-    if (this.token) return this.token;
+  async getCsrfToken() {
     const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!browserAPI?.cookies?.getAll) return null;
+    for (const domain of ["monarch.com", "monarchmoney.com"]) {
+      try {
+        const cookies = await browserAPI.cookies.getAll({ domain });
+        const csrf = (cookies || []).find(c => c.name.toLowerCase() === "csrftoken" && c.value);
+        if (csrf?.value) return csrf.value;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  async autoDetectToken() {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    const csrfValue = await this.getCsrfToken();
+
+    // Purge any previously poisoned csrftoken saved as monarch_token
+    if (this.token && csrfValue && this.token === csrfValue) {
+      this.token = null;
+      await browserAPI?.storage?.local?.remove?.("monarch_token").catch?.(() => {});
+    }
+    if (this.token) return this.token;
 
     const diag = {
       checkedAt: new Date().toISOString(),
       storedTokenFound: false,
+      purgedPoisonedCsrf: false,
+      hasCsrfCookie: Boolean(csrfValue),
       tabsFound: 0,
       tabMessageResults: [],
       cookiesSeen: [],
@@ -176,9 +198,13 @@ export class MonarchClient {
     // 1. Check token synced into local extension storage by monarchTokenSync.js content script
     try {
       const stored = await browserAPI?.storage?.local?.get("monarch_token");
-      if (typeof stored?.monarch_token === "string" && stored.monarch_token.trim().length > 15) {
+      const raw = typeof stored?.monarch_token === "string" ? stored.monarch_token.trim() : "";
+      if (raw && csrfValue && raw === csrfValue) {
+        diag.purgedPoisonedCsrf = true;
+        await browserAPI?.storage?.local?.remove?.("monarch_token").catch?.(() => {});
+      } else if (raw.length > 15) {
         diag.storedTokenFound = true;
-        this.token = stored.monarch_token.trim();
+        this.token = raw;
         await browserAPI?.storage?.local?.set({ monarch_client_diag: diag }).catch?.(() => {});
         return this.token;
       }
@@ -210,12 +236,13 @@ export class MonarchClient {
       diag.tabMessageResults.push({ ok: false, err: e?.message || String(e) });
     }
 
-    // 3. Fallback: inspect monarch.com / monarchmoney.com session cookies
+    // 3. Fallback: inspect monarch.com / monarchmoney.com session cookies (NEVER treat csrftoken as auth token!)
     if (browserAPI?.cookies?.getAll) {
       for (const domain of ["monarch.com", "monarchmoney.com"]) {
         try {
           const cookies = await browserAPI.cookies.getAll({ domain });
           for (const c of cookies || []) {
+            const lower = (c.name || "").toLowerCase();
             diag.cookiesSeen.push({
               domain: c.domain,
               name: c.name,
@@ -223,7 +250,8 @@ export class MonarchClient {
               sameSite: c.sameSite || null,
               len: (c.value || "").length,
             });
-            if ((c.name.includes("token") || c.name.includes("auth") || c.name === "session") && c.value && c.value.length > 20) {
+            if (lower.includes("csrf") || lower.includes("xsrf")) continue;
+            if ((lower.includes("token") || lower.includes("auth")) && c.value && c.value.length > 20) {
               this.token = c.value;
               await browserAPI.storage?.local?.set({ monarch_token: c.value, monarch_client_diag: diag }).catch?.(() => {});
               return this.token;
@@ -244,11 +272,15 @@ export class MonarchClient {
     if (!this.token) {
       await this.autoDetectToken();
     }
+    const csrfToken = await this.getCsrfToken();
 
     const doFetch = async (authHeader) => {
       const headers = { "Content-Type": "application/json" };
       if (authHeader) {
         headers["Authorization"] = authHeader;
+      }
+      if (csrfToken) {
+        headers["X-CSRFToken"] = csrfToken;
       }
       return fetch(GRAPHQL_URL, {
         method: "POST",
@@ -258,11 +290,20 @@ export class MonarchClient {
       });
     };
 
-    let schemeTried = this.token ? "Token" : "CookieOnly";
+    let schemeTried = this.token ? "Token" : "Cookie+CSRF";
     let resp = await doFetch(this.token ? `Token ${this.token}` : null);
+
     if (resp.status === 401 && this.token && this.token.startsWith("eyJ")) {
       schemeTried = "Bearer";
       resp = await doFetch(`Bearer ${this.token}`);
+    }
+
+    // If a stale/invalid token failed with 401, clear it and fall back to Cookie + X-CSRFToken session auth
+    if ((resp.status === 401 || resp.status === 403) && this.token) {
+      this.token = null;
+      await browserAPI?.storage?.local?.remove?.("monarch_token").catch?.(() => {});
+      schemeTried = "Cookie+CSRF-Fallback";
+      resp = await doFetch(null);
     }
 
     if (resp.status === 401 || resp.status === 403) {
@@ -275,7 +316,7 @@ export class MonarchClient {
           at: new Date().toISOString(),
           url: GRAPHQL_URL,
           hadToken: Boolean(this.token),
-          tokenLen: this.token ? this.token.length : 0,
+          hasCsrf: Boolean(csrfToken),
           schemeTried,
           status: resp.status,
           bodySnippet,
