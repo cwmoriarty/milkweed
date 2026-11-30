@@ -16,7 +16,7 @@ import {
 
 const browserAPI = globalThis.browser || globalThis.chrome;
 
-const GRAPHQL_URL = "https://api.monarchmoney.com/graphql";
+const GRAPHQL_URL = "https://api.monarch.com/graphql";
 const MAX_BADGE_SCAN = 2000;
 const AUTO_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
 

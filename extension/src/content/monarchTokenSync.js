@@ -1,33 +1,38 @@
 /**
- * Content Script for app.monarchmoney.com.
- * Automatically detects the active Monarch Money session token from localStorage
- * (Redux persist:root) and syncs it to local extension storage for zero-copy auth.
+ * Content Script for app.monarch.com and app.monarchmoney.com.
+ * Automatically detects the active Monarch session token from localStorage
+ * (Redux persist:root or auth keys) and syncs it to extension storage.
  */
 
 (function initMonarchTokenSync() {
   const browserAPI = globalThis.browser || globalThis.chrome;
   if (!browserAPI?.storage?.local) return;
 
-  function extractTokenFromLocalStorage() {
+  function extractTokenFromStore(store) {
     try {
-      const persistRoot = window.localStorage.getItem("persist:root");
+      const persistRoot = store.getItem("persist:root");
       if (persistRoot) {
         const rootObj = JSON.parse(persistRoot);
-        for (const sliceKey of ["user", "auth", "session"]) {
-          if (!rootObj[sliceKey]) continue;
-          const slice =
-            typeof rootObj[sliceKey] === "string"
-              ? JSON.parse(rootObj[sliceKey])
-              : rootObj[sliceKey];
-          const cand = slice?.token || slice?.authToken || slice?.accessToken;
-          if (typeof cand === "string" && cand.trim().length > 15) {
-            return cand.trim();
-          }
+        const preferred = ["user", "auth", "session", ...Object.keys(rootObj)];
+        const seen = new Set();
+        for (const sliceKey of preferred) {
+          if (seen.has(sliceKey) || !rootObj[sliceKey]) continue;
+          seen.add(sliceKey);
+          try {
+            const slice =
+              typeof rootObj[sliceKey] === "string"
+                ? JSON.parse(rootObj[sliceKey])
+                : rootObj[sliceKey];
+            const cand = slice?.token || slice?.authToken || slice?.accessToken;
+            if (typeof cand === "string" && cand.trim().length > 15) {
+              return cand.trim();
+            }
+          } catch (_) {}
         }
       }
 
-      for (const key of ["monarch_token", "token", "authToken", "mm_token"]) {
-        const raw = window.localStorage.getItem(key);
+      for (const key of ["monarch_token", "token", "authToken", "accessToken", "mm_token"]) {
+        const raw = store.getItem(key);
         if (!raw) continue;
         const cleaned = raw.replace(/^"|"$/g, "").trim();
         if (cleaned.length > 15 && !cleaned.startsWith("{")) {
@@ -38,6 +43,13 @@
       // Ignore storage access or JSON parse errors
     }
     return null;
+  }
+
+  function extractTokenFromLocalStorage() {
+    return (
+      extractTokenFromStore(window.localStorage) ||
+      extractTokenFromStore(window.sessionStorage)
+    );
   }
 
   async function syncTokenIfPresent() {
@@ -54,6 +66,7 @@
   }
 
   syncTokenIfPresent();
+  setTimeout(syncTokenIfPresent, 1500);
 
   browserAPI.runtime?.onMessage?.addListener((message, _sender, sendResponse) => {
     if (message?.type === "READ_MONARCH_TOKEN") {

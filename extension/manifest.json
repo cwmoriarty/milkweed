@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Milkweed",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "Reconcile Amazon, Target, Shop Pay, Walmart, and Costco receipts with Monarch Money.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -26,6 +26,8 @@
   ],
   "host_permissions": [
     "*://*.amazon.com/*",
+    "*://*.monarch.com/*",
+    "https://api.monarch.com/*",
     "*://*.monarchmoney.com/*",
     "https://api.monarchmoney.com/*"
   ],
@@ -42,6 +44,7 @@
   "content_scripts": [
     {
       "matches": [
+        "https://app.monarch.com/*",
         "https://app.monarchmoney.com/*"
       ],
       "js": [

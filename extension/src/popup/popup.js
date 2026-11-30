@@ -140,7 +140,7 @@ async function checkSessions() {
     await loadMetadata();
   } else {
     monarchStatusEl.innerHTML = `<span class="status-dot dot-alert"></span> Monarch`;
-    monarchStatusEl.title = "Open app.monarchmoney.com or paste an API token in Settings";
+    monarchStatusEl.title = "Refresh your open app.monarch.com tab (in Safari, allow Milkweed on app.monarch.com under Safari → Settings → Extensions)";
     settingsDrawer.open = true;
   }
 
@@ -694,7 +694,7 @@ async function handleApply() {
       const statusCell = document.getElementById(`status-cell-${idx}`);
       if (statusCell && match.transactions[0]) {
         const splitLabel = rowSplitApplied ? "Split" : "Synced";
-        const txUrl = `https://app.monarchmoney.com/transactions?transactionId=${encodeURIComponent(match.transactions[0].id)}`;
+        const txUrl = `https://app.monarch.com/transactions?transactionId=${encodeURIComponent(match.transactions[0].id)}`;
         statusCell.innerHTML = `
           <span class="type-tag synced">${splitLabel}</span>
           <a href="${txUrl}" target="_blank" rel="noopener noreferrer" class="view-link" title="Open in Monarch">View ↗</a>

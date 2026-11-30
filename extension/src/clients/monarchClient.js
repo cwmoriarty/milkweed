@@ -4,7 +4,7 @@
 
 import { Transaction } from "../engine/models.js";
 
-const GRAPHQL_URL = "https://api.monarchmoney.com/graphql";
+const GRAPHQL_URL = "https://api.monarch.com/graphql";
 const MAX_TRANSACTIONS_TO_SCAN = 2000;
 
 const ALL_TRANSACTIONS_QUERY = `
@@ -174,10 +174,12 @@ export class MonarchClient {
       }
     } catch (_) {}
 
-    // 2. Query any open app.monarchmoney.com tab directly via content script message
+    // 2. Query any open app.monarch.com / app.monarchmoney.com tab directly via content script message
     try {
       if (browserAPI?.tabs?.query && browserAPI?.tabs?.sendMessage) {
-        const tabs = await browserAPI.tabs.query({ url: "*://app.monarchmoney.com/*" });
+        const tabs = await browserAPI.tabs.query({
+          url: ["*://app.monarch.com/*", "*://app.monarchmoney.com/*"],
+        });
         for (const tab of tabs || []) {
           if (!tab?.id) continue;
           try {
@@ -192,24 +194,28 @@ export class MonarchClient {
       }
     } catch (_) {}
 
-    // 3. Fallback: inspect monarchmoney.com session cookies
+    // 3. Fallback: inspect monarch.com / monarchmoney.com session cookies
     if (!browserAPI?.cookies?.getAll) return null;
-    try {
-      const cookies = await browserAPI.cookies.getAll({ domain: "monarchmoney.com" });
-      for (const c of cookies) {
-        if ((c.name.includes("token") || c.name.includes("auth") || c.name === "session") && c.value && c.value.length > 20) {
-          this.token = c.value;
-          await browserAPI.storage?.local?.set({ monarch_token: c.value });
-          return this.token;
+    for (const domain of ["monarch.com", "monarchmoney.com"]) {
+      try {
+        const cookies = await browserAPI.cookies.getAll({ domain });
+        for (const c of cookies) {
+          if ((c.name.includes("token") || c.name.includes("auth") || c.name === "session") && c.value && c.value.length > 20) {
+            this.token = c.value;
+            await browserAPI.storage?.local?.set({ monarch_token: c.value });
+            return this.token;
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
     return null;
   }
 
   async _gql(query, variables = {}) {
     if (!this.token) {
-      throw new Error("Monarch API token not configured. Please enter your API token in Settings.");
+      throw new Error(
+        "Could not detect your Monarch session. Refresh your open app.monarch.com tab (and in Safari, allow Milkweed on app.monarch.com under Safari → Settings → Extensions)."
+      );
     }
 
     const resp = await fetch(GRAPHQL_URL, {
