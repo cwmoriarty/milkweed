@@ -116,12 +116,24 @@
           <label class="retailer-checkbox"><input type="checkbox" id="connector-costco" value="costco"> Costco Wholesale</label>
         </div>
 
-        <label style="margin-top:8px;">Automation:</label>
+        <label style="margin-top:8px;">Automation &amp; Diagnostics:</label>
         <div class="retailer-toggles">
           <label class="retailer-checkbox">
             <input type="checkbox" id="auto-sync-toggle">
             Auto-sync exact 1:1 matches in background
           </label>
+          <label class="retailer-checkbox">
+            <input type="checkbox" id="debug-mode-toggle" checked>
+            Debug diagnostics (redacted)
+          </label>
+        </div>
+
+        <div id="debug-panel" style="margin-top:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <label style="margin:0;">Debug report (no secrets included):</label>
+            <button id="copy-debug-btn" type="button" class="btn btn-secondary" style="padding:2px 8px;font-size:11px;">Copy debug info</button>
+          </div>
+          <pre id="debug-output" style="max-height:140px;overflow:auto;font-size:10px;line-height:1.35;padding:6px 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg-base);color:var(--text-secondary);white-space:pre-wrap;word-break:break-all;margin:0;">Loading diagnostics...</pre>
         </div>
 
         <label for="monarch-token-input" style="margin-top:8px;">Monarch API token (detected automatically):</label>
@@ -137,7 +149,7 @@
     <button id="undo-btn" type="button" class="btn-undo" hidden title="Revert the last batch of changes in Monarch Money">
       Undo last sync
     </button>
-    <span class="footer-version">v2.1.4</span>
+    <span class="footer-version">v2.1.5</span>
   </footer>
 
   <script type="module" src="popup.js"></script>

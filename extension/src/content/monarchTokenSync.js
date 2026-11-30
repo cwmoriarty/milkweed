@@ -88,8 +88,69 @@
     );
   }
 
+  function collectRedactedDiagnostics(token) {
+    const lsKeys = [];
+    let persistRootSlices = null;
+    try {
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (!k) continue;
+        const v = window.localStorage.getItem(k) || "";
+        lsKeys.push(`${k}(${v.length})`);
+      }
+      const pr = window.localStorage.getItem("persist:root");
+      if (pr) {
+        const rootObj = JSON.parse(pr);
+        persistRootSlices = {};
+        for (const [sk, sv] of Object.entries(rootObj)) {
+          try {
+            const parsed = typeof sv === "string" ? JSON.parse(sv) : sv;
+            persistRootSlices[sk] = parsed && typeof parsed === "object" ? Object.keys(parsed).slice(0, 15) : typeof parsed;
+          } catch (_) {
+            persistRootSlices[sk] = `str(${String(sv).length})`;
+          }
+        }
+      }
+    } catch (e) {
+      lsKeys.push(`err:${e?.message || e}`);
+    }
+
+    const ssKeys = [];
+    try {
+      for (let i = 0; i < window.sessionStorage.length; i++) {
+        const k = window.sessionStorage.key(i);
+        if (!k) continue;
+        const v = window.sessionStorage.getItem(k) || "";
+        ssKeys.push(`${k}(${v.length})`);
+      }
+    } catch (_) {}
+
+    const cookieNames = (document.cookie || "")
+      .split(";")
+      .map(p => p.trim().split("=")[0])
+      .filter(Boolean);
+
+    return {
+      injectedAt: new Date().toISOString(),
+      origin: window.location.origin,
+      pathname: window.location.pathname,
+      localStorageKeys: lsKeys.slice(0, 40),
+      persistRootSlices,
+      sessionStorageKeys: ssKeys.slice(0, 20),
+      documentCookieNames: cookieNames.slice(0, 30),
+      extractedTokenFound: Boolean(token),
+      extractedTokenLength: token ? token.length : 0,
+      extractedTokenPrefix: token ? token.slice(0, 4) : null,
+    };
+  }
+
   async function syncTokenIfPresent() {
     const token = extractTokenFromLocalStorage();
+    try {
+      const diag = collectRedactedDiagnostics(token);
+      await browserAPI.storage.local.set({ monarch_sync_diag: diag });
+    } catch (_) {}
+
     if (!token) return null;
     try {
       const existing = await browserAPI.storage.local.get("monarch_token");

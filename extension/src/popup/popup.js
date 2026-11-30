@@ -46,6 +46,37 @@ const toleranceSelect = document.getElementById("tolerance-cents");
 const customTagSelect = document.getElementById("custom-tag-select");
 const splitModeSelect = document.getElementById("split-mode-select");
 const autoSyncToggle = document.getElementById("auto-sync-toggle");
+const debugModeToggle = document.getElementById("debug-mode-toggle");
+const debugPanel = document.getElementById("debug-panel");
+const debugOutput = document.getElementById("debug-output");
+const copyDebugBtn = document.getElementById("copy-debug-btn");
+
+async function refreshDebugPanel() {
+  if (!debugPanel || !debugOutput) return;
+  const enabled = debugModeToggle ? debugModeToggle.checked : true;
+  debugPanel.hidden = !enabled;
+  if (!enabled) return;
+  try {
+    const data = await browserAPI.storage.local.get([
+      "monarch_sync_diag",
+      "monarch_client_diag",
+      "monarch_gql_diag",
+      "monarch_token",
+    ]);
+    const report = {
+      version: "2.1.5",
+      ua: navigator.userAgent,
+      hasStoredToken: Boolean(data.monarch_token),
+      storedTokenLen: data.monarch_token ? String(data.monarch_token).length : 0,
+      contentScriptDiag: data.monarch_sync_diag || "NOT_INJECTED_YET",
+      clientDetectDiag: data.monarch_client_diag || null,
+      lastGqlErrorDiag: data.monarch_gql_diag || null,
+    };
+    debugOutput.textContent = JSON.stringify(report, null, 2);
+  } catch (e) {
+    debugOutput.textContent = `Debug read error: ${e?.message || e}`;
+  }
+}
 const undoBtn = document.getElementById("undo-btn");
 const settingsDrawer = document.getElementById("settings-drawer");
 
@@ -101,6 +132,10 @@ async function initSettings() {
   if (data.tolerance !== undefined) toleranceSelect.value = Number(data.tolerance).toFixed(2);
   if (data.split_mode) splitModeSelect.value = data.split_mode;
   if (autoSyncToggle) autoSyncToggle.checked = Boolean(data.auto_sync_tier1);
+  if (debugModeToggle) {
+    debugModeToggle.checked = data.debug_mode !== undefined ? Boolean(data.debug_mode) : true;
+  }
+  await refreshDebugPanel();
   if (data.learned_category_rules && typeof data.learned_category_rules === "object") {
     learnedCategoryRules = data.learned_category_rules;
   }
@@ -143,6 +178,7 @@ async function checkSessions() {
     monarchStatusEl.title = "Refresh your open app.monarch.com tab (in Safari, allow Milkweed on app.monarch.com under Safari → Settings → Extensions)";
     settingsDrawer.open = true;
   }
+  await refreshDebugPanel();
 
   // 2. Retailer Sessions
   try {
@@ -279,6 +315,23 @@ function setupEventListeners() {
 
   autoSyncToggle?.addEventListener("change", async (e) => {
     await browserAPI.storage.local.set({ auto_sync_tier1: Boolean(e.target.checked) });
+  });
+
+  debugModeToggle?.addEventListener("change", async (e) => {
+    await browserAPI.storage.local.set({ debug_mode: Boolean(e.target.checked) });
+    await refreshDebugPanel();
+  });
+
+  copyDebugBtn?.addEventListener("click", async () => {
+    await refreshDebugPanel();
+    const text = debugOutput?.textContent || "";
+    try {
+      await navigator.clipboard.writeText(text);
+      copyDebugBtn.textContent = "Copied!";
+      setTimeout(() => { copyDebugBtn.textContent = "Copy debug info"; }, 1800);
+    } catch (_) {
+      copyDebugBtn.textContent = "Select & copy below";
+    }
   });
 
   // Connector Checkbox Listeners
@@ -418,6 +471,7 @@ async function handleScan() {
     scanBtn.disabled = false;
     scanBtn.textContent = "Scan receipts";
     updateApplyButton();
+    await refreshDebugPanel();
   }
 }
 

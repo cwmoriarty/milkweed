@@ -165,11 +165,21 @@ export class MonarchClient {
     if (this.token) return this.token;
     const browserAPI = globalThis.browser || globalThis.chrome;
 
+    const diag = {
+      checkedAt: new Date().toISOString(),
+      storedTokenFound: false,
+      tabsFound: 0,
+      tabMessageResults: [],
+      cookiesSeen: [],
+    };
+
     // 1. Check token synced into local extension storage by monarchTokenSync.js content script
     try {
       const stored = await browserAPI?.storage?.local?.get("monarch_token");
       if (typeof stored?.monarch_token === "string" && stored.monarch_token.trim().length > 15) {
+        diag.storedTokenFound = true;
         this.token = stored.monarch_token.trim();
+        await browserAPI?.storage?.local?.set({ monarch_client_diag: diag }).catch?.(() => {});
         return this.token;
       }
     } catch (_) {}
@@ -180,38 +190,57 @@ export class MonarchClient {
         const tabs = await browserAPI.tabs.query({
           url: ["*://app.monarch.com/*", "*://app.monarchmoney.com/*"],
         });
+        diag.tabsFound = (tabs || []).length;
         for (const tab of tabs || []) {
           if (!tab?.id) continue;
           try {
             const res = await browserAPI.tabs.sendMessage(tab.id, { type: "READ_MONARCH_TOKEN" });
+            diag.tabMessageResults.push({ tabId: tab.id, ok: true, hasToken: Boolean(res?.token) });
             if (typeof res?.token === "string" && res.token.trim().length > 15) {
               this.token = res.token.trim();
-              await browserAPI.storage?.local?.set({ monarch_token: this.token });
+              await browserAPI.storage?.local?.set({ monarch_token: this.token, monarch_client_diag: diag }).catch?.(() => {});
               return this.token;
             }
-          } catch (_) {}
-        }
-      }
-    } catch (_) {}
-
-    // 3. Fallback: inspect monarch.com / monarchmoney.com session cookies
-    if (!browserAPI?.cookies?.getAll) return null;
-    for (const domain of ["monarch.com", "monarchmoney.com"]) {
-      try {
-        const cookies = await browserAPI.cookies.getAll({ domain });
-        for (const c of cookies) {
-          if ((c.name.includes("token") || c.name.includes("auth") || c.name === "session") && c.value && c.value.length > 20) {
-            this.token = c.value;
-            await browserAPI.storage?.local?.set({ monarch_token: c.value });
-            return this.token;
+          } catch (e) {
+            diag.tabMessageResults.push({ tabId: tab.id, ok: false, err: e?.message || String(e) });
           }
         }
-      } catch (_) {}
+      }
+    } catch (e) {
+      diag.tabMessageResults.push({ ok: false, err: e?.message || String(e) });
     }
+
+    // 3. Fallback: inspect monarch.com / monarchmoney.com session cookies
+    if (browserAPI?.cookies?.getAll) {
+      for (const domain of ["monarch.com", "monarchmoney.com"]) {
+        try {
+          const cookies = await browserAPI.cookies.getAll({ domain });
+          for (const c of cookies || []) {
+            diag.cookiesSeen.push({
+              domain: c.domain,
+              name: c.name,
+              httpOnly: Boolean(c.httpOnly),
+              sameSite: c.sameSite || null,
+              len: (c.value || "").length,
+            });
+            if ((c.name.includes("token") || c.name.includes("auth") || c.name === "session") && c.value && c.value.length > 20) {
+              this.token = c.value;
+              await browserAPI.storage?.local?.set({ monarch_token: c.value, monarch_client_diag: diag }).catch?.(() => {});
+              return this.token;
+            }
+          }
+        } catch (e) {
+          diag.cookiesSeen.push({ domain, err: e?.message || String(e) });
+        }
+      }
+    }
+
+    await browserAPI?.storage?.local?.set({ monarch_client_diag: diag }).catch?.(() => {});
     return null;
   }
 
   async _gql(query, variables = {}) {
+    const browserAPI = globalThis.browser || globalThis.chrome;
     if (!this.token) {
       await this.autoDetectToken();
     }
@@ -229,12 +258,29 @@ export class MonarchClient {
       });
     };
 
+    let schemeTried = this.token ? "Token" : "CookieOnly";
     let resp = await doFetch(this.token ? `Token ${this.token}` : null);
     if (resp.status === 401 && this.token && this.token.startsWith("eyJ")) {
+      schemeTried = "Bearer";
       resp = await doFetch(`Bearer ${this.token}`);
     }
 
     if (resp.status === 401 || resp.status === 403) {
+      let bodySnippet = "";
+      try {
+        bodySnippet = (await resp.clone().text()).slice(0, 160);
+      } catch (_) {}
+      await browserAPI?.storage?.local?.set({
+        monarch_gql_diag: {
+          at: new Date().toISOString(),
+          url: GRAPHQL_URL,
+          hadToken: Boolean(this.token),
+          tokenLen: this.token ? this.token.length : 0,
+          schemeTried,
+          status: resp.status,
+          bodySnippet,
+        },
+      }).catch?.(() => {});
       throw new Error(
         "Could not authenticate with Monarch. Refresh your open app.monarch.com tab (and in Safari, allow Milkweed on app.monarch.com under Safari → Settings → Extensions)."
       );
