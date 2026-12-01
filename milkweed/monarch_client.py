@@ -161,10 +161,10 @@ class MonarchClient:
     ) -> List[BankTransaction]:
         """Fetch transactions from Monarch within date range, optionally filtered by search query."""
         query = """
-        query GetTransactions($limit: Int, $offset: Int, $filters: TransactionFilterInput) {
-            allTransactions(limit: $limit, offset: $offset, filters: $filters) {
+        query GetTransactions($limit: Int, $offset: Int, $filters: TransactionFilterInput, $orderBy: TransactionOrdering) {
+            allTransactions(filters: $filters) {
                 totalCount
-                results {
+                results(limit: $limit, offset: $offset, orderBy: $orderBy) {
                     id
                     date
                     amount
@@ -201,6 +201,7 @@ class MonarchClient:
         variables = {
             "limit": limit,
             "offset": 0,
+            "orderBy": "date",
             "filters": filters,
         }
 

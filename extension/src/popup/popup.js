@@ -12,6 +12,7 @@ import {
   matchSplitShipments,
   matchDeliveryTips,
   matchRefunds,
+  findClosestCandidates,
   findMatchingCategory,
   buildSplitsForOrder,
 } from "../engine/matcher.js";
@@ -39,6 +40,9 @@ const searchInput = document.getElementById("search-input");
 const tableContainerEl = document.getElementById("table-container");
 const matchesTbody = document.getElementById("matches-tbody");
 const selectAllCheckbox = document.getElementById("select-all");
+const unmatchedDrawerEl = document.getElementById("unmatched-drawer");
+const unmatchedSummaryEl = document.getElementById("unmatched-summary");
+const unmatchedListEl = document.getElementById("unmatched-list");
 const tokenInput = document.getElementById("monarch-token-input");
 const saveTokenBtn = document.getElementById("save-token-btn");
 const lookbackSelect = document.getElementById("lookback-days");
@@ -61,16 +65,18 @@ async function refreshDebugPanel() {
       "monarch_sync_diag",
       "monarch_client_diag",
       "monarch_gql_diag",
+      "amazon_diag",
       "monarch_token",
     ]);
     const report = {
-      version: "2.1.6",
+      version: "2.1.12",
       ua: navigator.userAgent,
       hasStoredToken: Boolean(data.monarch_token),
       storedTokenLen: data.monarch_token ? String(data.monarch_token).length : 0,
       contentScriptDiag: data.monarch_sync_diag || "NOT_INJECTED_YET",
       clientDetectDiag: data.monarch_client_diag || null,
       lastGqlErrorDiag: data.monarch_gql_diag || null,
+      amazonDiag: data.amazon_diag || null,
     };
     debugOutput.textContent = JSON.stringify(report, null, 2);
   } catch (e) {
@@ -245,17 +251,14 @@ async function restoreCachedScanIfFresh() {
     if (
       state.timestamp &&
       Date.now() - state.timestamp < SCAN_CACHE_TTL_MS &&
-      Array.isArray(state.matches) &&
-      state.matches.length > 0
+      (Array.isArray(state.matches) || Array.isArray(state.nearMatches) || Array.isArray(state.orphanCharges))
     ) {
-      currentMatches = state.matches.map(m => MatchResult.fromJSON(m));
-      displayScanSummary(state.counts, currentMatches.length);
-      renderMatchesTable(currentMatches);
-      selectAllCheckbox.checked = true;
-      tableContainerEl.hidden = false;
-      filterBarEl.hidden = false;
-      exportCsvBtn.hidden = false;
-      updateApplyButton();
+      const exact = (state.matches || []).map(m => MatchResult.fromJSON(m));
+      const near = (state.nearMatches || []).map(m => MatchResult.fromJSON(m));
+      const orphans = Array.isArray(state.orphanCharges) ? state.orphanCharges : [];
+      if (exact.length > 0 || near.length > 0 || orphans.length > 0) {
+        presentScanOutcome(state, exact, near, orphans);
+      }
     }
   } catch (_) {}
 }
@@ -300,7 +303,16 @@ function setupEventListeners() {
 
   selectAllCheckbox.addEventListener("change", (e) => {
     const checkboxes = matchesTbody.querySelectorAll("tr:not([hidden]) input.match-checkbox:not(:disabled)");
-    checkboxes.forEach(cb => { cb.checked = e.target.checked; });
+    const hasExactRows = Array.from(checkboxes).some(cb => cb.dataset.near !== "1");
+    checkboxes.forEach(cb => {
+      if (!e.target.checked) {
+        cb.checked = false;
+      } else if (hasExactRows) {
+        cb.checked = cb.dataset.near !== "1";
+      } else {
+        cb.checked = true;
+      }
+    });
     updateApplyButton();
   });
 
@@ -392,6 +404,15 @@ async function runInPopupFallbackScan(lookback, tolerance) {
   const tierRefund = matchRefunds(receipts, transactions, tierTip.matchedOrderIds, tierTip.matchedTxIds, tolerance, learnedCategoryRules);
 
   const matches = [...tier1.matches, ...tier2.matches, ...tierTip.matches, ...tierRefund.matches];
+  const closest = findClosestCandidates(
+    receipts,
+    transactions,
+    tierRefund.matchedOrderIds,
+    tierRefund.matchedTxIds,
+    learnedCategoryRules,
+    15
+  );
+  const stripRaw = (k, v) => (k === "rawData" || k === "rawHtml" || k === "raw" ? undefined : v);
   const state = {
     inProgress: false,
     timestamp: Date.now(),
@@ -402,12 +423,16 @@ async function runInPopupFallbackScan(lookback, tolerance) {
       split: tier2.matches.length,
       tip: tierTip.matches.length,
       refund: tierRefund.matches.length,
+      near: closest.nearMatches.length,
+      orphan: closest.orphanCharges.length,
     },
-    matches: JSON.parse(JSON.stringify(matches, (k, v) => (k === "rawData" || k === "rawHtml" || k === "raw" ? undefined : v))),
+    matches: JSON.parse(JSON.stringify(matches, stripRaw)),
+    nearMatches: JSON.parse(JSON.stringify(closest.nearMatches, stripRaw)),
+    orphanCharges: closest.orphanCharges,
   };
   try {
     const serialized = JSON.stringify(state);
-    const toStore = serialized.length > 1_500_000 ? { ...state, matches: [], cacheTruncated: true } : state;
+    const toStore = serialized.length > 1_500_000 ? { ...state, matches: [], nearMatches: [], cacheTruncated: true } : state;
     await browserAPI.storage.local.remove?.("last_scan_state").catch?.(() => {});
     await browserAPI.storage.local.set({ last_scan_state: toStore });
   } catch (cacheErr) {
@@ -416,7 +441,82 @@ async function runInPopupFallbackScan(lookback, tolerance) {
     } catch (_) {}
     console.warn("Milkweed: skipped persisting scan cache due to storage quota:", cacheErr?.message || cacheErr);
   }
-  return { state, matches };
+  return { state, matches, nearMatches: closest.nearMatches, orphanCharges: closest.orphanCharges };
+}
+
+function renderOrphanCharges(orphanCharges = [], expandByDefault = false) {
+  if (!unmatchedDrawerEl || !unmatchedSummaryEl || !unmatchedListEl) return;
+  if (!Array.isArray(orphanCharges) || orphanCharges.length === 0) {
+    unmatchedDrawerEl.hidden = true;
+    unmatchedListEl.innerHTML = "";
+    return;
+  }
+
+  unmatchedSummaryEl.textContent = `Unmatched bank charges to check (${orphanCharges.length})`;
+  unmatchedListEl.innerHTML = orphanCharges
+    .map(ch => {
+      const sign = ch.isCredit ? "+" : "-";
+      const amt = `${sign}$${Number(ch.absAmount || 0).toFixed(2)}`;
+      const acctSuffix = ch.accountName ? ` · ${escapeHtml(ch.accountName)}` : "";
+      const monarchHref = safeHttpUrl(ch.monarchUrl);
+      const storeHref = safeHttpUrl(ch.storeUrl);
+      const monarchLink = monarchHref
+        ? `<a href="${escapeHtml(monarchHref)}" target="_blank" rel="noopener noreferrer" class="inline-ext-link">Monarch ↗</a>`
+        : "";
+      const storeLink = storeHref
+        ? `<a href="${escapeHtml(storeHref)}" target="_blank" rel="noopener noreferrer" class="inline-ext-link">${escapeHtml(ch.storeLabel || "Store")} ↗</a>`
+        : "";
+      return `
+        <div class="unmatched-item">
+          <div class="unmatched-meta">
+            <span class="unmatched-title">${escapeHtml(amt)} · ${escapeHtml(ch.date)} · ${escapeHtml(ch.merchant)}${acctSuffix}</span>
+            <span class="unmatched-sub">${escapeHtml(ch.reason || "No receipt within tolerance")}</span>
+          </div>
+          <div class="unmatched-links">
+            ${storeLink}
+            ${monarchLink}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  unmatchedDrawerEl.hidden = false;
+  unmatchedDrawerEl.open = Boolean(expandByDefault);
+}
+
+function presentScanOutcome(state, exactMatches = [], nearMatches = [], orphanCharges = []) {
+  currentMatches = [...exactMatches, ...nearMatches];
+
+  if (exactMatches.length === 0) {
+    if (nearMatches.length > 0) {
+      statusMessageEl.textContent = `0 exact matches within tolerance across ${state.receiptCount} receipts — showing ${nearMatches.length} closest candidate(s) below (check any to apply).`;
+    } else if (state.receiptCount === 0) {
+      statusMessageEl.textContent = `Found ${state.untaggedTxCount} untagged Monarch charges across 0 loaded receipts. Sign in to your open Amazon/store tab and re-scan, or inspect the charges below.`;
+    } else {
+      statusMessageEl.textContent = `Found ${state.untaggedTxCount} untagged charges across ${state.receiptCount} receipts, but none matched within tolerance. Inspect unmatched charges below.`;
+    }
+  } else {
+    displayScanSummary(state.counts, exactMatches.length);
+    if (nearMatches.length > 0) {
+      statusMessageEl.textContent += ` Plus ${nearMatches.length} unchecked near-match candidate(s).`;
+    }
+  }
+
+  if (currentMatches.length > 0) {
+    renderMatchesTable(currentMatches);
+    selectAllCheckbox.checked = exactMatches.length > 0;
+    tableContainerEl.hidden = false;
+    filterBarEl.hidden = false;
+    exportCsvBtn.hidden = false;
+  } else {
+    tableContainerEl.hidden = true;
+    filterBarEl.hidden = true;
+    exportCsvBtn.hidden = true;
+  }
+
+  renderOrphanCharges(orphanCharges, exactMatches.length === 0 && nearMatches.length === 0);
+  updateApplyButton();
 }
 
 async function handleScan() {
@@ -426,6 +526,7 @@ async function handleScan() {
   tableContainerEl.hidden = true;
   filterBarEl.hidden = true;
   exportCsvBtn.hidden = true;
+  if (unmatchedDrawerEl) unmatchedDrawerEl.hidden = true;
   matchesTbody.innerHTML = "";
   currentMatches = [];
 
@@ -434,6 +535,10 @@ async function handleScan() {
     const tolerance = parseFloat(toleranceSelect.value);
 
     let state = null;
+    let exactMatches = [];
+    let nearMatches = [];
+    let orphanCharges = [];
+
     if (browserAPI?.runtime?.sendMessage) {
       try {
         const bgRes = await browserAPI.runtime.sendMessage({
@@ -443,7 +548,9 @@ async function handleScan() {
         });
         if (bgRes?.ok && bgRes.state) {
           state = bgRes.state;
-          currentMatches = (state.matches || []).map(m => MatchResult.fromJSON(m));
+          exactMatches = (state.matches || []).map(m => MatchResult.fromJSON(m));
+          nearMatches = (state.nearMatches || []).map(m => MatchResult.fromJSON(m));
+          orphanCharges = Array.isArray(state.orphanCharges) ? state.orphanCharges : [];
         } else if (bgRes && bgRes.ok === false) {
           throw new Error(bgRes.error || "Background scan error");
         }
@@ -457,7 +564,9 @@ async function handleScan() {
     if (!state) {
       const fallback = await runInPopupFallbackScan(lookback, tolerance);
       state = fallback.state;
-      currentMatches = fallback.matches;
+      exactMatches = fallback.matches;
+      nearMatches = fallback.nearMatches || [];
+      orphanCharges = fallback.orphanCharges || [];
     }
 
     if (state.untaggedTxCount === 0) {
@@ -465,16 +574,7 @@ async function handleScan() {
       return;
     }
 
-    if (currentMatches.length === 0) {
-      statusMessageEl.textContent = `Found ${state.untaggedTxCount} untagged charges across ${state.receiptCount} receipts, but none matched within tolerance.`;
-    } else {
-      displayScanSummary(state.counts, currentMatches.length);
-      renderMatchesTable(currentMatches);
-      selectAllCheckbox.checked = true;
-      tableContainerEl.hidden = false;
-      filterBarEl.hidden = false;
-      exportCsvBtn.hidden = false;
-    }
+    presentScanOutcome(state, exactMatches, nearMatches, orphanCharges);
   } catch (err) {
     statusMessageEl.textContent = `Reconciliation error: ${err.message}`;
   } finally {
@@ -504,9 +604,10 @@ function renderMatchesTable(matches) {
   matchesTbody.innerHTML = "";
 
   matches.forEach((match, index) => {
+    const isNear = match.tier === "Near Match";
     let tierTagClass = "type-tag";
     if (match.tier === "Split Shipment") tierTagClass = "type-tag split";
-    else if (match.tier === "Refund Match" || match.tier === "Delivery Tip") tierTagClass = "type-tag refund";
+    else if (match.tier === "Refund Match" || match.tier === "Delivery Tip" || isNear) tierTagClass = "type-tag refund";
 
     const txDates = match.transactions
       .map(t => (t.date ? t.date.toISOString().split("T")[0] : ""))
@@ -516,6 +617,10 @@ function renderMatchesTable(matches) {
       const sign = t.isCredit ? "+" : "-";
       return `${sign}$${t.absAmount.toFixed(2)}`;
     }).join("<br>");
+    const firstTxId = match.transactions[0]?.id;
+    const monarchCheckLink = firstTxId
+      ? `<a href="https://app.monarch.com/transactions?transactionId=${encodeURIComponent(firstTxId)}" target="_blank" rel="noopener noreferrer" class="inline-ext-link" title="Inspect charge in Monarch">Monarch ↗</a>`
+      : "";
 
     // Resolve category selection consistently against loaded Monarch categories
     const fallbackCatId = match.transactions[0]?.categoryId || null;
@@ -549,19 +654,27 @@ function renderMatchesTable(matches) {
     tr.dataset.index = String(index);
     tr.dataset.search = `${merchantName} ${match.order.orderId} ${match.transactions.map(t => t.absAmount).join(" ")} ${match.order.items.map(i => i.name || i.title).join(" ")} ${matchedCat?.name || match.categoryId}`.toLowerCase();
 
+    const checkedAttr = isNear ? "" : "checked";
+    const nearDataAttr = isNear ? 'data-near="1"' : 'data-near="0"';
+    const nearReasonHtml = isNear && match.reason
+      ? `<span class="near-reason">${escapeHtml(match.reason)}</span>`
+      : "";
+
     tr.innerHTML = `
       <td class="th-check">
-        <input type="checkbox" class="match-checkbox" data-index="${index}" checked aria-label="Select match for order ${escapeHtml(match.order.orderId)}">
+        <input type="checkbox" class="match-checkbox" data-index="${index}" ${nearDataAttr} ${checkedAttr} aria-label="Select match for order ${escapeHtml(match.order.orderId)}">
       </td>
       <td class="tabular">
         <span class="charge-amount">${txAmts}</span><br>
         <span class="charge-date">${txDates}</span>
+        ${monarchCheckLink ? `<br>${monarchCheckLink}` : ""}
       </td>
       <td>
         <span class="chevron-toggle" data-target="drawer-${index}" title="View items">›</span>
         <span class="merchant-badge">${escapeHtml(merchantName)}</span>
         ${orderLinkHtml}<br>
         <span class="items-count" data-target="drawer-${index}">${match.order.items.length} item(s)</span>
+        ${nearReasonHtml}
       </td>
       <td id="status-cell-${index}"><span class="${tierTagClass}">${escapeHtml(match.tier)}</span></td>
       <td>${categorySelectHtml}</td>

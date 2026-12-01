@@ -165,6 +165,17 @@
   syncTokenIfPresent();
   setTimeout(syncTokenIfPresent, 1500);
 
+  function readDocumentCookie(name) {
+    const prefix = `${name}=`;
+    for (const part of (document.cookie || "").split(";")) {
+      const trimmed = part.trim();
+      if (trimmed.startsWith(prefix)) {
+        return decodeURIComponent(trimmed.slice(prefix.length));
+      }
+    }
+    return null;
+  }
+
   browserAPI.runtime?.onMessage?.addListener((message, _sender, sendResponse) => {
     if (message?.type === "READ_MONARCH_TOKEN") {
       const token = extractTokenFromLocalStorage();
@@ -174,6 +185,67 @@
       sendResponse?.({ token });
       return false;
     }
+
+    if (message?.type === "MONARCH_GQL_PROXY") {
+      // Runs inside https://app.monarch.com (same-site with api.monarch.com) so Safari
+      // attaches HttpOnly SameSite=Lax `session_id` cookies automatically.
+      const runProxy = async () => {
+        try {
+          const headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Client-Platform": "web",
+          };
+          const csrf = readDocumentCookie("csrftoken");
+          if (csrf) headers["X-CSRFToken"] = csrf;
+          const deviceUuid = readDocumentCookie("monarchDeviceUUID");
+          if (deviceUuid) headers["device-uuid"] = deviceUuid;
+          if (message.authHeader) headers["Authorization"] = message.authHeader;
+
+          const payload = {
+            query: message.query,
+            variables: message.variables || {},
+          };
+          if (message.operationName) {
+            payload.operationName = message.operationName;
+          }
+
+          const resp = await fetch("https://api.monarch.com/graphql", {
+            method: "POST",
+            credentials: "include",
+            headers,
+            body: JSON.stringify(payload),
+          });
+          const text = await resp.text();
+          return {
+            ok: resp.ok,
+            status: resp.status,
+            statusText: resp.statusText,
+            text,
+            origin: window.location.origin,
+            hadCsrf: Boolean(csrf),
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            status: 0,
+            statusText: err?.message || String(err),
+            text: "",
+            origin: window.location.origin,
+            hadCsrf: Boolean(readDocumentCookie("csrftoken")),
+          };
+        }
+      };
+
+      // Safari & Firefox require returning a Promise from browser.runtime.onMessage;
+      // Chrome uses sendResponse + return true.
+      if (typeof globalThis.browser !== "undefined") {
+        return runProxy();
+      }
+      runProxy().then((res) => sendResponse?.(res));
+      return true;
+    }
+
     return false;
   });
 })();

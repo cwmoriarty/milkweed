@@ -9,6 +9,7 @@ export const MatchTier = Object.freeze({
   DELIVERY_TIP: "Delivery Tip",
   SUBSCRIPTION: "Subscription",
   REFUND_MATCH: "Refund Match",
+  NEAR_MATCH: "Near Match",
 });
 
 export function parseValidDate(value) {
@@ -166,13 +167,14 @@ export class TransactionUpdate {
 }
 
 export class MatchResult {
-  constructor({ order, transactions = [], tier, delta = 0.0, notes = "", categoryId = null, updates = [] }) {
+  constructor({ order, transactions = [], tier, delta = 0.0, notes = "", categoryId = null, updates = [], reason = "" }) {
     this.order = order instanceof NormalizedReceipt ? order : NormalizedReceipt.fromJSON(order);
     this.transactions = (transactions || []).map(t => Transaction.fromJSON(t));
     this.tier = tier;
     this.delta = Number(delta);
     this.notes = notes;
     this.categoryId = categoryId;
+    this.reason = reason || "";
     this.updates = (updates || []).map(u => (u instanceof TransactionUpdate ? u : new TransactionUpdate(u)));
   }
 

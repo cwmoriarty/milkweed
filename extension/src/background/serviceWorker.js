@@ -11,39 +11,13 @@ import {
   matchSplitShipments,
   matchDeliveryTips,
   matchRefunds,
+  findClosestCandidates,
   buildSplitsForOrder,
 } from "../engine/matcher.js";
 
 const browserAPI = globalThis.browser || globalThis.chrome;
 
-const GRAPHQL_URL = "https://api.monarch.com/graphql";
-const MAX_BADGE_SCAN = 2000;
 const AUTO_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
-
-const UNTAGGED_COUNT_QUERY = `
-  query GetUntaggedRetailCount($startDate: Date, $limit: Int, $offset: Int) {
-    allTransactions(
-      filters: {
-        startDate: $startDate
-      }
-      limit: $limit
-      offset: $offset
-    ) {
-      totalCount
-      results {
-        id
-        pending
-        plaidName
-        merchant {
-          name
-        }
-        tags {
-          name
-        }
-      }
-    }
-  }
-`;
 
 const CONNECTOR_PATTERNS = {
   amazon: ["amazon", "amzn", "prime video", "kindle", "audible", "whole foods", "amazon fresh", "aws"],
@@ -88,22 +62,33 @@ if (browserAPI?.alarms) {
 
 browserAPI?.runtime?.onMessage?.addListener((message, _sender, sendResponse) => {
   if (message?.type === "UPDATE_BADGE") {
-    if (typeof message.count === "number") {
-      setBadge(message.count);
-      sendResponse?.({ ok: true });
-    } else {
-      updateBadge().then(() => sendResponse?.({ ok: true }));
+    const run = async () => {
+      if (typeof message.count === "number") {
+        setBadge(message.count);
+      } else {
+        await updateBadge();
+      }
+      return { ok: true };
+    };
+    if (typeof globalThis.browser !== "undefined") {
+      return run();
     }
+    run().then(res => sendResponse?.(res));
     return true;
   }
 
   if (message?.type === "RUN_SCAN") {
-    runBackgroundScan({
-      lookbackDays: message.lookbackDays,
-      tolerance: message.tolerance,
-    })
-      .then(state => sendResponse?.({ ok: true, state }))
-      .catch(err => sendResponse?.({ ok: false, error: err?.message || "Scan failed" }));
+    const run = () =>
+      runBackgroundScan({
+        lookbackDays: message.lookbackDays,
+        tolerance: message.tolerance,
+      })
+        .then(state => ({ ok: true, state }))
+        .catch(err => ({ ok: false, error: err?.message || "Scan failed" }));
+    if (typeof globalThis.browser !== "undefined") {
+      return run();
+    }
+    run().then(res => sendResponse?.(res));
     return true;
   }
 
@@ -215,6 +200,15 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
         ...tierRefund.matches,
       ];
 
+      const closest = findClosestCandidates(
+        receipts,
+        transactions,
+        tierRefund.matchedOrderIds,
+        tierRefund.matchedTxIds,
+        learnedRules,
+        15
+      );
+
       const state = {
         inProgress: false,
         timestamp: Date.now(),
@@ -227,8 +221,12 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
           split: tier2.matches.length,
           tip: tierTip.matches.length,
           refund: tierRefund.matches.length,
+          near: closest.nearMatches.length,
+          orphan: closest.orphanCharges.length,
         },
         matches: serializeMatchesCompact(allMatches),
+        nearMatches: serializeMatchesCompact(closest.nearMatches),
+        orphanCharges: closest.orphanCharges,
       };
 
       await saveScanStateSafely(state);
@@ -361,21 +359,9 @@ async function updateBadgeAndMaybeAutoSync() {
   } catch (_) {}
 }
 
-async function resolveMonarchToken(storedToken) {
-  if (storedToken) return storedToken;
-  const client = new MonarchClient();
-  return client.autoDetectToken();
-}
-
 async function updateBadge() {
   try {
     const data = await browserAPI?.storage?.local?.get(["monarch_token", "lookback_days", "enabled_connectors"]);
-    const token = await resolveMonarchToken(data?.monarch_token);
-    if (!token) {
-      setBadge(0);
-      return;
-    }
-
     const enabledIds = Array.isArray(data?.enabled_connectors) && data.enabled_connectors.length > 0
       ? data.enabled_connectors
       : ["amazon"];
@@ -387,46 +373,10 @@ async function updateBadge() {
     }
 
     const daysBack = data?.lookback_days || 60;
-    const start = new Date();
-    start.setDate(start.getDate() - daysBack);
-    const startDate = start.toISOString().split("T")[0];
-
-    const allResults = [];
-    let offset = 0;
-
-    while (offset < MAX_BADGE_SCAN) {
-      const resp = await fetch(GRAPHQL_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Token ${token}`,
-        },
-        body: JSON.stringify({
-          query: UNTAGGED_COUNT_QUERY,
-          variables: { startDate, limit: 200, offset },
-        }),
-      });
-
-      if (!resp.ok) return;
-      const res = await resp.json();
-      const block = res?.data?.allTransactions;
-      const batch = block?.results || [];
-      const totalCount = block?.totalCount ?? batch.length;
-
-      allResults.push(...batch);
-      offset += batch.length;
-
-      if (batch.length === 0 || offset >= totalCount) {
-        break;
-      }
-    }
-
-    const untagged = allResults.filter(t => {
-      if (t.pending) return false;
-      const tagNames = (t.tags || []).map(tag => tag.name);
-      if (tagNames.includes("Retail Sync")) return false;
-      const combined = `${t.merchant?.name || ""} ${t.plaidName || ""}`.toLowerCase();
-      return activePatterns.some(pat => combined.includes(pat));
+    const client = new MonarchClient(data?.monarch_token || null);
+    const untagged = await client.fetchUntaggedRetailTransactions({
+      daysBack,
+      merchantPatterns: activePatterns,
     });
 
     setBadge(untagged.length);

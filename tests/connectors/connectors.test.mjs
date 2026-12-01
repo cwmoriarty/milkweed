@@ -16,6 +16,7 @@ import {
   matchSplitShipments,
   matchDeliveryTips,
   matchRefunds,
+  findClosestCandidates,
   buildSplitsForOrder,
   findMatchingCategory,
 } from "../../extension/src/engine/matcher.js";
@@ -396,7 +397,9 @@ test("MonarchClient: resolves category names to UUIDs and executes SetTransactio
 
   const updateCall = executedCalls.find(c => c.query.includes("UpdateTransaction("));
   assert.ok(updateCall);
-  assert.equal(updateCall.variables.input.categoryId, "uuid-groceries-111");
+  assert.equal(updateCall.variables.input.category, "uuid-groceries-111");
+  assert.equal("categoryId" in updateCall.variables.input, false);
+  assert.ok(updateCall.query.includes("fieldErrors"));
 
   const setTagsCall = executedCalls.find(c => c.query.includes("SetTransactionTags("));
   assert.ok(setTagsCall);
@@ -476,15 +479,21 @@ test("buildSplitsForOrder: balances penny rounding with integer cents and resolv
   assert.equal(Math.round(total * 100), -2);
   assert.ok(splits.every(s => s.amount < 0));
   assert.ok(splits.every(s => Boolean(s.categoryId)));
+  assert.ok(splits.every(s => s.merchantName === "Amazon"));
   assert.equal(findMatchingCategory(categories, "Electronics & Software")?.id, "uuid-electronics");
 });
 
-test("MonarchClient: paginates untagged transactions, skips pending, and throws on mutation payload errors", async () => {
+test("MonarchClient: paginates untagged transactions via results(limit, offset), skips pending, and throws on PayloadError", async () => {
   const client = new MonarchClient("mock-token-12345678901234567890");
   let pageRequests = 0;
 
   client._gql = async (query, variables) => {
     if (query.includes("GetRetailTransactions")) {
+      // Regression check: limit & offset MUST be on results(...), NEVER on allTransactions(...)
+      assert.match(query, /allTransactions\(\s*filters:\s*\$filters\s*\)/);
+      assert.match(query, /results\(\s*offset:\s*\$offset,\s*limit:\s*\$limit,\s*orderBy:\s*\$orderBy\s*\)/);
+      assert.ok(variables.filters?.startDate);
+      assert.ok(variables.filters?.endDate);
       pageRequests++;
       if (variables.offset === 0) {
         return {
@@ -509,7 +518,10 @@ test("MonarchClient: paginates untagged transactions, skips pending, and throws 
       return {
         updateTransaction: {
           transaction: null,
-          errors: [{ field: "categoryId", messages: ["Invalid category"] }],
+          errors: {
+            message: null,
+            fieldErrors: [{ field: "category", messages: ["Invalid category"] }],
+          },
         },
       };
     }
@@ -526,7 +538,7 @@ test("MonarchClient: paginates untagged transactions, skips pending, and throws 
 
   await assert.rejects(
     () => client.updateTransaction({ transactionId: "tx-p2", notes: "test" }),
-    /updateTransaction failed: categoryId: Invalid category/
+    /updateTransaction failed: category: Invalid category/
   );
 });
 
@@ -674,6 +686,233 @@ test("MonarchClient.autoDetectToken: detects token from active app.monarchmoney.
   assert.equal(detected, "live_localstorage_monarch_token_abcdef123456");
   assert.equal(savedStorage.monarch_token, "live_localstorage_monarch_token_abcdef123456");
 });
+
+test("MonarchClient: retries transient 503s, falls back across query variants and live __type introspection on 400, and pinpoints failing GraphQL lines", async () => {
+  const savedStorage = {};
+  const proxyCalls = [];
+  let transientCount = 0;
+
+  globalThis.chrome = {
+    storage: {
+      local: {
+        get: async key => ({ [key]: savedStorage[key] }),
+        set: async obj => Object.assign(savedStorage, obj),
+        remove: async key => { delete savedStorage[key]; },
+      },
+    },
+    cookies: {
+      getAll: async () => [{ name: "csrftoken", value: "csrf1234567890123456789012345678", domain: ".monarch.com" }],
+    },
+    tabs: {
+      query: async () => [{ id: 68 }],
+      sendMessage: async (_tabId, msg) => {
+        if (msg.type === "READ_MONARCH_TOKEN") return { token: null };
+        if (msg.type === "MONARCH_GQL_PROXY") {
+          proxyCalls.push(msg);
+          assert.ok(msg.operationName, "Every GraphQL proxy call must include operationName");
+
+          // Simulate one transient 503 on first call to verify transport retry
+          if (transientCount === 0) {
+            transientCount++;
+            return { ok: false, status: 503, statusText: "Service Unavailable", text: "upstream overload", origin: "https://app.monarch.com", hadCsrf: true };
+          }
+
+          // Simulate primary & minimal variants failing with 400, then __type introspection succeeding and custom schema query succeeding!
+          if (msg.operationName === "IntrospectMonarchSchema") {
+            return {
+              ok: true,
+              status: 200,
+              statusText: "OK",
+              origin: "https://app.monarch.com",
+              hadCsrf: true,
+              text: JSON.stringify({
+                data: {
+                  queryType: {
+                    fields: [
+                      {
+                        name: "allTransactions",
+                        args: [{ name: "filters", type: { name: "TransactionFilterInput", kind: "INPUT_OBJECT", ofType: null } }],
+                      },
+                    ],
+                  },
+                  allTxConn: {
+                    fields: [
+                      { name: "totalCount", args: [] },
+                      {
+                        name: "results",
+                        args: [
+                          { name: "limit", type: { name: "Int", kind: "SCALAR", ofType: null } },
+                          { name: "offset", type: { name: "Int", kind: "SCALAR", ofType: null } },
+                        ],
+                      },
+                    ],
+                  },
+                  txType: {
+                    fields: [
+                      { name: "id" },
+                      { name: "amount" },
+                      { name: "date" },
+                      { name: "pending" },
+                      { name: "isSplitTransaction" },
+                      { name: "notes" },
+                      { name: "plaidName" },
+                      { name: "merchant" },
+                      { name: "category" },
+                      { name: "account" },
+                      { name: "tags" },
+                    ],
+                  },
+                  filterInput: {
+                    inputFields: [{ name: "startDate" }, { name: "endDate" }],
+                  },
+                },
+              }),
+            };
+          }
+
+          if (msg.operationName === "GetTransactionsDynamic") {
+            return {
+              ok: true,
+              status: 200,
+              statusText: "OK",
+              origin: "https://app.monarch.com",
+              hadCsrf: true,
+              text: JSON.stringify({
+                data: {
+                  allTransactions: {
+                    totalCount: 1,
+                    results: [
+                      {
+                        id: "tx-dyn-1",
+                        amount: -42.5,
+                        date: "2026-11-28",
+                        pending: false,
+                        isSplitTransaction: false,
+                        notes: "",
+                        plaidName: "AMZN Mktp US",
+                        merchant: { name: "Amazon" },
+                        category: { id: "cat-1", name: "Shopping" },
+                        account: { displayName: "Visa" },
+                        tags: [],
+                      },
+                    ],
+                  },
+                },
+              }),
+            };
+          }
+
+          // Otherwise simulate 400 with GraphQL locations
+          return {
+            ok: false,
+            status: 400,
+            statusText: "Bad Request",
+            origin: "https://app.monarch.com",
+            hadCsrf: true,
+            text: JSON.stringify({
+              errors: [{ message: "Something went wrong while processing: None", locations: [{ line: 3, column: 5 }] }],
+            }),
+          };
+        }
+        return null;
+      },
+    },
+  };
+
+  const client = new MonarchClient();
+  const txs = await client.fetchUntaggedRetailTransactions({ daysBack: 30, merchantPatterns: ["amazon"] });
+  assert.equal(txs.length, 1);
+  assert.equal(txs[0].id, "tx-dyn-1");
+  assert.ok(proxyCalls.some(c => c.operationName === "IntrospectMonarchSchema"));
+  assert.ok(proxyCalls.some(c => c.operationName === "GetTransactionsDynamic"));
+});
+
+test("findClosestCandidates: surfaces closest near-match receipts and 0-receipt orphan charges with Monarch/store links", () => {
+  const order = new NormalizedReceipt({
+    sourcePlatform: "amazon",
+    merchantName: "Amazon",
+    orderId: "114-9999999-8888888",
+    orderDate: "2026-11-20",
+    totalAmount: 50.00,
+    lineItems: [new NormalizedItem({ name: "Chemex Paper Filters", unitPrice: 50.00 })],
+  });
+
+  const nearTx = new Transaction({
+    id: "tx-near-1",
+    date: "2026-11-22",
+    amount: -52.45, // $2.45 off (e.g. post-order adjustment)
+    merchant: "Amazon.com",
+    accountName: "Visa ...1234",
+  });
+
+  const orphanTargetTx = new Transaction({
+    id: "tx-orphan-target",
+    date: "2026-11-23",
+    amount: -31.10,
+    merchant: "Target",
+  });
+
+  const { nearMatches, orphanCharges } = findClosestCandidates([order], [nearTx, orphanTargetTx]);
+  assert.equal(nearMatches.length, 1);
+  assert.equal(nearMatches[0].tier, "Near Match");
+  assert.equal(nearMatches[0].order.orderId, "114-9999999-8888888");
+  assert.match(nearMatches[0].reason, /Δ \+\$2\.45/);
+
+  assert.equal(orphanCharges.length, 1);
+  assert.equal(orphanCharges[0].id, "tx-orphan-target");
+  assert.ok(orphanCharges[0].monarchUrl.includes("tx-orphan-target"));
+  assert.equal(orphanCharges[0].storeUrl, "https://www.target.com/orders");
+  assert.match(orphanCharges[0].reason, /0 Target Orders receipts loaded/);
+});
+
+test("AmazonConnector: falls back to AMAZON_FETCH_PROXY when Safari strips SameSite=Lax cookies on extension fetch", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    url: "https://www.amazon.com/ap/signin",
+    text: async () => '<form name="signIn"></form>',
+  });
+
+  const orderHtml = `
+    <div class="order-card js-order-card">
+      <div class="yohtmlc-order-id"><span>Order #</span><span>112-7654321-0000001</span></div>
+      <div class="order-date-invoice-item"><span>Ordered</span><span>November 25, 2026</span></div>
+      <div class="yohtmlc-order-total"><span class="value">$29.99</span></div>
+      <div class="yohtmlc-item">
+        <a class="a-link-normal" href="/dp/B009">Aeropress Go Travel Coffee Press</a>
+        <span class="yohtmlc-item-price">$29.99</span>
+      </div>
+    </div>
+  `;
+
+  globalThis.chrome = {
+    storage: { local: { set: async () => {} } },
+    tabs: {
+      query: async () => [{ id: 77 }],
+      sendMessage: async (_tabId, msg) => {
+        if (msg.type === "AMAZON_FETCH_PROXY") {
+          if (msg.url.includes("startIndex=0") && msg.url.includes("year-2026")) {
+            return { ok: true, status: 200, redirectedToSignin: false, html: orderHtml };
+          }
+          return { ok: true, status: 200, redirectedToSignin: false, html: "<div></div>" };
+        }
+        return null;
+      },
+    },
+  };
+
+  try {
+    const connector = new AmazonConnector();
+    const receipts = await connector.fetchRecentReceipts({ lookbackDays: 30 });
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].orderId, "112-7654321-0000001");
+    assert.equal(receipts[0].totalAmount, 29.99);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
 
 
 

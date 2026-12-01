@@ -8,24 +8,24 @@ const GRAPHQL_URL = "https://api.monarch.com/graphql";
 const MAX_TRANSACTIONS_TO_SCAN = 2000;
 
 const ALL_TRANSACTIONS_QUERY = `
-  query GetRetailTransactions($startDate: Date, $endDate: Date, $limit: Int, $offset: Int) {
-    allTransactions(
-      filters: {
-        startDate: $startDate
-        endDate: $endDate
-      }
-      limit: $limit
-      offset: $offset
-    ) {
+  query GetRetailTransactions(
+    $offset: Int
+    $limit: Int
+    $filters: TransactionFilterInput
+    $orderBy: TransactionOrdering
+  ) {
+    allTransactions(filters: $filters) {
       totalCount
-      results {
+      results(offset: $offset, limit: $limit, orderBy: $orderBy) {
         id
         amount
         date
         pending
+        isSplitTransaction
         hasSplitTransactions
         notes
         merchant {
+          id
           name
         }
         category {
@@ -33,6 +33,7 @@ const ALL_TRANSACTIONS_QUERY = `
           name
         }
         account {
+          id
           displayName
         }
         tags {
@@ -57,14 +58,14 @@ const UPDATE_TRANSACTION_MUTATION = `
           id
           name
         }
-        tags {
-          id
-          name
-        }
       }
       errors {
-        field
-        messages
+        message
+        code
+        fieldErrors {
+          field
+          messages
+        }
       }
     }
   }
@@ -82,6 +83,11 @@ const SET_TRANSACTION_TAGS_MUTATION = `
       }
       errors {
         message
+        code
+        fieldErrors {
+          field
+          messages
+        }
       }
     }
   }
@@ -96,6 +102,11 @@ const CREATE_TAG_MUTATION = `
       }
       errors {
         message
+        code
+        fieldErrors {
+          field
+          messages
+        }
       }
     }
   }
@@ -111,6 +122,10 @@ const UPDATE_TRANSACTION_SPLIT_MUTATION = `
           id
           amount
           notes
+          merchant {
+            id
+            name
+          }
           category {
             id
             name
@@ -119,6 +134,11 @@ const UPDATE_TRANSACTION_SPLIT_MUTATION = `
       }
       errors {
         message
+        code
+        fieldErrors {
+          field
+          messages
+        }
       }
     }
   }
@@ -146,11 +166,152 @@ const GET_TAGS_QUERY = `
   }
 `;
 
+const ALL_TRANSACTIONS_MINIMAL_QUERY = `
+  query GetRetailTransactionsMinimal(
+    $offset: Int
+    $limit: Int
+    $filters: TransactionFilterInput
+  ) {
+    allTransactions(filters: $filters) {
+      totalCount
+      results(offset: $offset, limit: $limit) {
+        id
+        amount
+        date
+        pending
+        isSplitTransaction
+        notes
+        merchant {
+          id
+          name
+        }
+        category {
+          id
+          name
+        }
+        account {
+          id
+          displayName
+        }
+        tags {
+          id
+          name
+        }
+        plaidName
+      }
+    }
+  }
+`;
+
+const INTROSPECT_SCHEMA_QUERY = `
+  query IntrospectMonarchSchema {
+    queryType: __type(name: "Query") {
+      fields {
+        name
+        args {
+          name
+          type {
+            name
+            kind
+            ofType { name kind }
+          }
+        }
+        type {
+          name
+          kind
+          fields {
+            name
+            args {
+              name
+              type { name kind ofType { name kind } }
+            }
+          }
+          ofType {
+            name
+            kind
+            fields {
+              name
+              args {
+                name
+                type { name kind ofType { name kind } }
+              }
+            }
+          }
+        }
+      }
+    }
+    allTxConn: __type(name: "TransactionConnection") {
+      fields {
+        name
+        args {
+          name
+          type { name kind ofType { name kind } }
+        }
+      }
+    }
+    txType: __type(name: "Transaction") {
+      fields {
+        name
+      }
+    }
+    filterInput: __type(name: "TransactionFilterInput") {
+      inputFields {
+        name
+        type { name kind ofType { name kind } }
+      }
+    }
+    updateInput: __type(name: "UpdateTransactionMutationInput") {
+      inputFields {
+        name
+        type { name kind ofType { name kind } }
+      }
+    }
+  }
+`;
+
+function extractOperationName(query) {
+  const m = String(query || "").match(/(?:query|mutation)\s+([A-Za-z0-9_]+)/);
+  return m ? m[1] : null;
+}
+
+function pinpointGraphQLErrors(query, responseText) {
+  const lines = String(query || "").split("\n");
+  const pinpointed = [];
+  try {
+    const parsed = JSON.parse(responseText || "{}");
+    for (const err of parsed?.errors || []) {
+      const msg = err?.message || "GraphQL error";
+      const locs = Array.isArray(err?.locations) ? err.locations : [];
+      if (locs.length === 0) {
+        pinpointed.push(msg);
+        continue;
+      }
+      for (const loc of locs) {
+        const ln = Number(loc?.line || 0);
+        const col = Number(loc?.column || 0);
+        const srcLine = ln >= 1 && ln <= lines.length ? lines[ln - 1].trim() : "<out-of-range>";
+        pinpointed.push(`L${ln}:${col} [${srcLine}] -> ${msg}`);
+      }
+    }
+  } catch (_) {}
+  return pinpointed;
+}
+
+function sleepMs(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function isTransientHttpStatus(status) {
+  return status === 0 || status === 429 || status === 502 || status === 503 || status === 504;
+}
+
 export class MonarchClient {
   constructor(token = null) {
     this.token = token;
     this.categoryCache = new Map();
     this.tagCache = new Map();
+    this._workingTxVariant = null;
+    this._cachedDynamicTxSpec = null;
   }
 
   async setToken(token) {
@@ -267,27 +428,164 @@ export class MonarchClient {
     return null;
   }
 
+  async _gqlViaMonarchTab(query, variables = {}, authHeader = null, operationName = null) {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    const resolvedOp = operationName || extractOperationName(query);
+    const proxyLog = { tabsFound: 0, attempts: [] };
+    if (!browserAPI?.tabs?.query || !browserAPI?.tabs?.sendMessage) {
+      return { res: null, proxyLog: { ...proxyLog, err: "tabs API unavailable" } };
+    }
+    try {
+      const tabs = await browserAPI.tabs.query({
+        url: ["*://app.monarch.com/*", "*://app.monarchmoney.com/*"],
+      });
+      proxyLog.tabsFound = (tabs || []).length;
+      const backoffDelays = [0, 250, 600];
+
+      for (const tab of tabs || []) {
+        if (!tab?.id) continue;
+        for (let attemptIdx = 0; attemptIdx < backoffDelays.length; attemptIdx++) {
+          if (backoffDelays[attemptIdx] > 0) {
+            await sleepMs(backoffDelays[attemptIdx]);
+          }
+          try {
+            const res = await browserAPI.tabs.sendMessage(tab.id, {
+              type: "MONARCH_GQL_PROXY",
+              operationName: resolvedOp,
+              query,
+              variables,
+              authHeader,
+            });
+            proxyLog.attempts.push({
+              tabId: tab.id,
+              try: attemptIdx + 1,
+              gotResponse: Boolean(res),
+              status: res?.status ?? null,
+              statusText: res?.statusText ?? null,
+              origin: res?.origin ?? null,
+              hadCsrf: res?.hadCsrf ?? null,
+            });
+            if (res && typeof res.status === "number") {
+              if (isTransientHttpStatus(res.status) && attemptIdx < backoffDelays.length - 1) {
+                continue;
+              }
+              if (res.status > 0) {
+                return { res, proxyLog };
+              }
+            }
+            break;
+          } catch (err) {
+            proxyLog.attempts.push({ tabId: tab.id, try: attemptIdx + 1, err: err?.message || String(err) });
+            break;
+          }
+        }
+      }
+    } catch (err) {
+      proxyLog.err = err?.message || String(err);
+    }
+    return { res: null, proxyLog };
+  }
+
   async _gql(query, variables = {}) {
     const browserAPI = globalThis.browser || globalThis.chrome;
+    const operationName = extractOperationName(query);
     if (!this.token) {
       await this.autoDetectToken();
     }
     const csrfToken = await this.getCsrfToken();
 
+    // If no explicit API token exists (e.g. Sign in with Apple / HttpOnly SameSite=Lax session_id),
+    // proxy directly through the open app.monarch.com tab so Safari sends same-site cookies.
+    let lastProxyLog = null;
+    if (!this.token) {
+      const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName);
+      lastProxyLog = proxyLog;
+      if (tabRes) {
+        const pinpointedLines = pinpointGraphQLErrors(query, tabRes.text);
+        if (tabRes.ok) {
+          const parsed = JSON.parse(tabRes.text || "{}");
+          if (parsed.errors && parsed.errors.length > 0) {
+            await browserAPI?.storage?.local?.set({
+              monarch_gql_diag: {
+                at: new Date().toISOString(),
+                url: GRAPHQL_URL,
+                operation: operationName || "unknown",
+                hadToken: false,
+                hasCsrf: Boolean(csrfToken),
+                schemeTried: "TabSameSiteProxy",
+                status: tabRes.status,
+                pinpointedLines,
+                bodySnippet: (tabRes.text || "").slice(0, 600),
+                proxyLog,
+              },
+            }).catch?.(() => {});
+            const detail = pinpointedLines[0] || parsed.errors[0].message;
+            const err = new Error(`GraphQL Error (${operationName || "query"}): ${detail}`);
+            err.status = tabRes.status;
+            err.pinpointedLines = pinpointedLines;
+            err.bodySnippet = (tabRes.text || "").slice(0, 600);
+            throw err;
+          }
+          return parsed.data;
+        }
+        await browserAPI?.storage?.local?.set({
+          monarch_gql_diag: {
+            at: new Date().toISOString(),
+            url: GRAPHQL_URL,
+            operation: operationName || "unknown",
+            hadToken: false,
+            hasCsrf: Boolean(csrfToken),
+            schemeTried: "TabSameSiteProxy",
+            status: tabRes.status,
+            pinpointedLines,
+            bodySnippet: (tabRes.text || "").slice(0, 600),
+            proxyLog,
+          },
+        }).catch?.(() => {});
+        if (tabRes.status === 401 || tabRes.status === 403) {
+          throw new Error(
+            "Could not authenticate with Monarch. Refresh your open app.monarch.com tab (and in Safari, allow Milkweed on app.monarch.com under Safari → Settings → Extensions)."
+          );
+        }
+        const detail = pinpointedLines.length > 0 ? ` — ${pinpointedLines.join(" | ")}` : "";
+        const err = new Error(`Monarch API error: ${tabRes.status} ${tabRes.statusText || ""}${detail}`.trim());
+        err.status = tabRes.status;
+        err.pinpointedLines = pinpointedLines;
+        err.bodySnippet = (tabRes.text || "").slice(0, 600);
+        throw err;
+      }
+    }
+
     const doFetch = async (authHeader) => {
-      const headers = { "Content-Type": "application/json" };
+      const headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Client-Platform": "web",
+      };
       if (authHeader) {
         headers["Authorization"] = authHeader;
       }
       if (csrfToken) {
         headers["X-CSRFToken"] = csrfToken;
       }
-      return fetch(GRAPHQL_URL, {
-        method: "POST",
-        credentials: "include",
-        headers,
-        body: JSON.stringify({ query, variables }),
-      });
+      const payload = { query, variables };
+      if (operationName) payload.operationName = operationName;
+
+      const delays = [0, 250, 600];
+      let lastResp = null;
+      for (let i = 0; i < delays.length; i++) {
+        if (delays[i] > 0) await sleepMs(delays[i]);
+        lastResp = await fetch(GRAPHQL_URL, {
+          method: "POST",
+          credentials: "include",
+          headers,
+          body: JSON.stringify(payload),
+        });
+        if (!isTransientHttpStatus(lastResp.status) || i === delays.length - 1) {
+          return lastResp;
+        }
+      }
+      return lastResp;
     };
 
     let schemeTried = this.token ? "Token" : "Cookie+CSRF";
@@ -298,10 +596,19 @@ export class MonarchClient {
       resp = await doFetch(`Bearer ${this.token}`);
     }
 
-    // If a stale/invalid token failed with 401, clear it and fall back to Cookie + X-CSRFToken session auth
+    // If a stale/invalid token failed with 401, clear it and try same-site tab proxy
     if ((resp.status === 401 || resp.status === 403) && this.token) {
       this.token = null;
       await browserAPI?.storage?.local?.remove?.("monarch_token").catch?.(() => {});
+      const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName);
+      lastProxyLog = proxyLog;
+      if (tabRes?.ok) {
+        const parsed = JSON.parse(tabRes.text || "{}");
+        if (parsed.errors && parsed.errors.length > 0) {
+          throw new Error(`GraphQL Error: ${parsed.errors[0].message}`);
+        }
+        return parsed.data;
+      }
       schemeTried = "Cookie+CSRF-Fallback";
       resp = await doFetch(null);
     }
@@ -309,17 +616,19 @@ export class MonarchClient {
     if (resp.status === 401 || resp.status === 403) {
       let bodySnippet = "";
       try {
-        bodySnippet = (await resp.clone().text()).slice(0, 160);
+        bodySnippet = (await resp.clone().text()).slice(0, 300);
       } catch (_) {}
       await browserAPI?.storage?.local?.set({
         monarch_gql_diag: {
           at: new Date().toISOString(),
           url: GRAPHQL_URL,
+          operation: operationName || "unknown",
           hadToken: Boolean(this.token),
           hasCsrf: Boolean(csrfToken),
           schemeTried,
           status: resp.status,
           bodySnippet,
+          proxyLog: lastProxyLog,
         },
       }).catch?.(() => {});
       throw new Error(
@@ -328,28 +637,282 @@ export class MonarchClient {
     }
 
     if (!resp.ok) {
-      throw new Error(`Monarch API error: ${resp.status} ${resp.statusText}`);
+      let bodyText = "";
+      try {
+        bodyText = await resp.clone().text();
+      } catch (_) {}
+      const pinpointedLines = pinpointGraphQLErrors(query, bodyText);
+      await browserAPI?.storage?.local?.set({
+        monarch_gql_diag: {
+          at: new Date().toISOString(),
+          url: GRAPHQL_URL,
+          operation: operationName || "unknown",
+          hadToken: Boolean(this.token),
+          hasCsrf: Boolean(csrfToken),
+          schemeTried,
+          status: resp.status,
+          pinpointedLines,
+          bodySnippet: bodyText.slice(0, 600),
+          proxyLog: lastProxyLog,
+        },
+      }).catch?.(() => {});
+      const detail = pinpointedLines.length > 0 ? ` — ${pinpointedLines.join(" | ")}` : "";
+      const err = new Error(`Monarch API error: ${resp.status} ${resp.statusText || ""}${detail}`.trim());
+      err.status = resp.status;
+      err.pinpointedLines = pinpointedLines;
+      err.bodySnippet = bodyText.slice(0, 600);
+      throw err;
     }
 
     const data = await resp.json();
     if (data.errors && data.errors.length > 0) {
-      throw new Error(`GraphQL Error: ${data.errors[0].message}`);
+      const rawJson = JSON.stringify(data);
+      const pinpointedLines = pinpointGraphQLErrors(query, rawJson);
+      throw new Error(`GraphQL Error: ${pinpointedLines[0] || data.errors[0].message}`);
     }
     return data.data;
   }
 
+  async _introspectLiveSchema() {
+    try {
+      const data = await this._gql(INTROSPECT_SCHEMA_QUERY, {});
+      const allTxField = (data?.queryType?.fields || []).find(f => f.name === "allTransactions");
+      const connFields =
+        allTxField?.type?.fields ||
+        allTxField?.type?.ofType?.fields ||
+        data?.allTxConn?.fields ||
+        [];
+      const resultsField = connFields.find(f => f.name === "results");
+      const txFieldNames = (data?.txType?.fields || []).map(f => f.name);
+      const filterInputNames = (data?.filterInput?.inputFields || []).map(f => f.name);
+      const updateInputNames = (data?.updateInput?.inputFields || []).map(f => f.name);
+
+      return {
+        ok: true,
+        allTransactionsArgs: (allTxField?.args || []).map(a => a.name),
+        connFieldNames: connFields.map(f => f.name),
+        resultsArgs: (resultsField?.args || []).map(a => a.name),
+        txFieldNames,
+        filterInputNames,
+        updateInputNames,
+      };
+    } catch (err) {
+      return { ok: false, err: err?.message || String(err) };
+    }
+  }
+
+  _buildDynamicTransactionsSpec(schema) {
+    if (!schema?.ok) return null;
+    const allTxArgs = new Set(schema.allTransactionsArgs || []);
+    const resArgs = new Set(schema.resultsArgs || []);
+    const txFields = new Set(schema.txFieldNames || []);
+    const filterFields = new Set(schema.filterInputNames || []);
+    const connFields = new Set(schema.connFieldNames || []);
+
+    const varDefs = [];
+    const allTxCallArgs = [];
+    const resCallArgs = [];
+
+    if (allTxArgs.has("filters")) {
+      varDefs.push("$filters: TransactionFilterInput");
+      allTxCallArgs.push("filters: $filters");
+    } else {
+      if (allTxArgs.has("startDate")) {
+        varDefs.push("$startDate: Date");
+        allTxCallArgs.push("startDate: $startDate");
+      }
+      if (allTxArgs.has("endDate")) {
+        varDefs.push("$endDate: Date");
+        allTxCallArgs.push("endDate: $endDate");
+      }
+    }
+
+    if (resArgs.has("offset")) {
+      varDefs.push("$offset: Int");
+      resCallArgs.push("offset: $offset");
+    } else if (allTxArgs.has("offset")) {
+      varDefs.push("$offset: Int");
+      allTxCallArgs.push("offset: $offset");
+    }
+
+    if (resArgs.has("limit")) {
+      varDefs.push("$limit: Int");
+      resCallArgs.push("limit: $limit");
+    } else if (allTxArgs.has("limit")) {
+      varDefs.push("$limit: Int");
+      allTxCallArgs.push("limit: $limit");
+    }
+
+    const wantedScalars = ["id", "amount", "date", "pending", "isSplitTransaction", "hasSplitTransactions", "notes", "plaidName"];
+    const selectedFields = wantedScalars.filter(f => txFields.size === 0 || txFields.has(f));
+    if (txFields.size === 0 || txFields.has("merchant")) selectedFields.push("merchant { id name }");
+    if (txFields.size === 0 || txFields.has("category")) selectedFields.push("category { id name }");
+    if (txFields.size === 0 || txFields.has("account")) selectedFields.push("account { id displayName }");
+    if (txFields.size === 0 || txFields.has("tags")) selectedFields.push("tags { id name }");
+
+    const allTxArgStr = allTxCallArgs.length > 0 ? `(${allTxCallArgs.join(", ")})` : "";
+    const resArgStr = resCallArgs.length > 0 ? `(${resCallArgs.join(", ")})` : "";
+    const totalCountLine = connFields.size === 0 || connFields.has("totalCount") ? "totalCount" : "";
+
+    const query = `
+      query GetTransactionsDynamic(${varDefs.join(", ")}) {
+        allTransactions${allTxArgStr} {
+          ${totalCountLine}
+          results${resArgStr} {
+            ${selectedFields.join("\n            ")}
+          }
+        }
+      }
+    `;
+
+    return {
+      query,
+      buildVariables: ({ startDate, endDate, limit, offset }) => {
+        const vars = { limit, offset };
+        if (allTxArgs.has("filters")) {
+          const filters = {};
+          if (filterFields.size === 0 || filterFields.has("startDate")) filters.startDate = startDate;
+          if (filterFields.size === 0 || filterFields.has("endDate")) filters.endDate = endDate;
+          vars.filters = filters;
+        } else {
+          vars.startDate = startDate;
+          vars.endDate = endDate;
+        }
+        return vars;
+      },
+    };
+  }
+
+  async _fetchTransactionsPageWithRetry({ startDate, endDate, limit, offset }) {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    const variants = [
+      {
+        name: "GetRetailTransactions",
+        query: ALL_TRANSACTIONS_QUERY,
+        variables: {
+          offset,
+          limit,
+          orderBy: "date",
+          filters: {
+            search: "",
+            categories: [],
+            accounts: [],
+            tags: [],
+            startDate,
+            endDate,
+          },
+        },
+      },
+      {
+        name: "GetRetailTransactionsMinimal",
+        query: ALL_TRANSACTIONS_MINIMAL_QUERY,
+        variables: {
+          offset,
+          limit,
+          filters: {
+            startDate,
+            endDate,
+          },
+        },
+      },
+    ];
+
+    if (this._cachedDynamicTxSpec) {
+      variants.push({
+        name: "GetTransactionsDynamic",
+        query: this._cachedDynamicTxSpec.query,
+        variables: this._cachedDynamicTxSpec.buildVariables({ startDate, endDate, limit, offset }),
+      });
+    }
+
+    // If a variant already succeeded earlier in this session, run it first!
+    if (this._workingTxVariant) {
+      variants.sort((a, b) => (a.name === this._workingTxVariant ? -1 : b.name === this._workingTxVariant ? 1 : 0));
+    }
+
+    const retryHistory = [];
+    let lastError = null;
+
+    for (const variant of variants) {
+      try {
+        const data = await this._gql(variant.query, variant.variables);
+        this._workingTxVariant = variant.name;
+        return data;
+      } catch (err) {
+        lastError = err;
+        retryHistory.push({
+          variant: variant.name,
+          status: err?.status ?? null,
+          error: err?.message || String(err),
+          pinpointedLines: err?.pinpointedLines || [],
+        });
+        // Do not retry schema variants on pure 401/403 auth failure
+        if (err?.status === 401 || err?.status === 403 || /Could not authenticate/i.test(err?.message || "")) {
+          throw err;
+        }
+      }
+    }
+
+    // Final self-healing step: introspect Monarch's live GraphQL schema & retry with dynamically generated query
+    const liveSchemaDiag = await this._introspectLiveSchema();
+    const dynSpec = this._buildDynamicTransactionsSpec(liveSchemaDiag);
+    if (dynSpec) {
+      try {
+        const dynVars = dynSpec.buildVariables({ startDate, endDate, limit, offset });
+        const data = await this._gql(dynSpec.query, dynVars);
+        this._cachedDynamicTxSpec = dynSpec;
+        this._workingTxVariant = "GetTransactionsDynamic";
+        return data;
+      } catch (dynErr) {
+        lastError = dynErr;
+        retryHistory.push({
+          variant: "GetTransactionsDynamic",
+          status: dynErr?.status ?? null,
+          error: dynErr?.message || String(dynErr),
+          pinpointedLines: dynErr?.pinpointedLines || [],
+        });
+      }
+    }
+
+    // Persist comprehensive retry & schema diagnostics so the Debug screen shows everything
+    try {
+      const existing = await browserAPI?.storage?.local?.get("monarch_gql_diag");
+      await browserAPI?.storage?.local?.set({
+        monarch_gql_diag: {
+          ...(existing?.monarch_gql_diag || {}),
+          at: new Date().toISOString(),
+          retryHistory,
+          liveSchemaDiag,
+        },
+      });
+    } catch (_) {}
+
+    throw lastError || new Error("Monarch transaction query failed across all retry variants");
+  }
+
   _throwIfMutationErrors(payload, operationName) {
     const errs = payload?.errors;
-    if (!Array.isArray(errs) || errs.length === 0) return;
-    const formatted = errs
-      .map(err => {
-        if (err.message) return err.message;
-        const msgs = Array.isArray(err.messages) ? err.messages.join(", ") : "";
-        return err.field ? `${err.field}: ${msgs}` : msgs;
-      })
-      .filter(Boolean)
-      .join("; ");
-    throw new Error(`${operationName} failed: ${formatted || "Unknown GraphQL mutation error"}`);
+    if (!errs) return;
+    const items = Array.isArray(errs) ? errs : [errs];
+    const parts = [];
+    for (const err of items) {
+      if (!err) continue;
+      if (Array.isArray(err.fieldErrors)) {
+        for (const fe of err.fieldErrors) {
+          const msgs = Array.isArray(fe?.messages) ? fe.messages.join(", ") : "";
+          if (fe?.field && msgs) parts.push(`${fe.field}: ${msgs}`);
+          else if (msgs) parts.push(msgs);
+        }
+      }
+      if (err.message) {
+        parts.push(err.message);
+      } else if (Array.isArray(err.messages) && err.messages.length > 0) {
+        const msgs = err.messages.join(", ");
+        parts.push(err.field ? `${err.field}: ${msgs}` : msgs);
+      }
+    }
+    if (parts.length === 0) return;
+    throw new Error(`${operationName} failed: ${parts.join("; ")}`);
   }
 
   /**
@@ -497,7 +1060,7 @@ export class MonarchClient {
     let offset = 0;
 
     while (offset < MAX_TRANSACTIONS_TO_SCAN) {
-      const data = await this._gql(ALL_TRANSACTIONS_QUERY, {
+      const data = await this._fetchTransactionsPageWithRetry({
         startDate,
         endDate,
         limit: pageSize,
@@ -546,11 +1109,13 @@ export class MonarchClient {
           categoryId: t.category?.id || "",
           notes: t.notes || "",
           tags: tagNames,
-          hasSplitTransactions: Boolean(t.hasSplitTransactions),
+          hasSplitTransactions: Boolean(t.hasSplitTransactions || t.isSplitTransaction),
         })
       );
     }
 
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    await browserAPI?.storage?.local?.remove?.("monarch_gql_diag").catch?.(() => {});
     return untagged;
   }
 
@@ -579,10 +1144,21 @@ export class MonarchClient {
       notes: notes,
     };
     if (finalCategoryId) {
-      input.categoryId = finalCategoryId;
+      input.category = finalCategoryId;
     }
 
-    const result = await this._gql(UPDATE_TRANSACTION_MUTATION, { input });
+    let result;
+    try {
+      result = await this._gql(UPDATE_TRANSACTION_MUTATION, { input });
+    } catch (err) {
+      // Fallback retry if Monarch's UpdateTransactionMutationInput expects categoryId instead of category
+      if (finalCategoryId && err?.status === 400) {
+        const altInput = { id: transactionId, notes, categoryId: finalCategoryId };
+        result = await this._gql(UPDATE_TRANSACTION_MUTATION, { input: altInput });
+      } else {
+        throw err;
+      }
+    }
     this._throwIfMutationErrors(result?.updateTransaction, "updateTransaction");
 
     await this.setTransactionTags(transactionId, finalTags);
@@ -626,7 +1202,7 @@ export class MonarchClient {
     };
     if (categoryId) {
       const resolvedCatId = await this.resolveCategoryId(categoryId);
-      if (resolvedCatId) input.categoryId = resolvedCatId;
+      if (resolvedCatId) input.category = resolvedCatId;
     }
     const result = await this._gql(UPDATE_TRANSACTION_MUTATION, { input });
     this._throwIfMutationErrors(result?.updateTransaction, "updateTransaction(restore)");

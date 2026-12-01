@@ -1,54 +1,92 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 280" width="440" height="280">
   <defs>
+    <linearGradient id="mw-badge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2d6a4f"/>
+      <stop offset="100%" stop-color="#1b4332"/>
+    </linearGradient>
+    <g id="floret">
+      <circle cx="0" cy="-4.6" r="3.4" fill="#f97316"/>
+      <circle cx="4.4" cy="-1.4" r="3.4" fill="#f97316"/>
+      <circle cx="2.7" cy="3.8" r="3.4" fill="#f97316"/>
+      <circle cx="-2.7" cy="3.8" r="3.4" fill="#f97316"/>
+      <circle cx="-4.4" cy="-1.4" r="3.4" fill="#f97316"/>
+      <circle cx="0" cy="0" r="2.8" fill="#fbbf24"/>
+      <circle cx="0" cy="0" r="1.2" fill="#fffbeb"/>
+    </g>
+    <g id="leaf">
+      <path d="M0,0 C-4.8,-7 -5.8,-19 -3.2,-29 C-1.8,-34 -0.6,-37 0,-39 C0.6,-37 1.8,-34 3.2,-29 C5.8,-19 4.8,-7 0,0 Z" fill="#74c69d"/>
+      <path d="M0,-2 L0,-35" stroke="#d8f3dc" stroke-width="1.2" stroke-linecap="round" opacity="0.85"/>
+    </g>
+    <g id="milkweed-icon">
+      <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#mw-badge)"/>
+      <rect x="5" y="5" width="118" height="118" rx="27" fill="none" stroke="#74c69d" stroke-opacity="0.32" stroke-width="2"/>
+      <path d="M64,110 C64,90 64,68 64,46" fill="none" stroke="#95d5b2" stroke-width="4.2" stroke-linecap="round"/>
+      <path d="M63,104 C56,88 45,74 36,59" fill="none" stroke="#95d5b2" stroke-width="3.2" stroke-linecap="round"/>
+      <path d="M65,104 C72,88 83,74 92,59" fill="none" stroke="#95d5b2" stroke-width="3.2" stroke-linecap="round"/>
+      <use href="#leaf" transform="translate(62, 98) rotate(-48) scale(0.92)"/>
+      <use href="#leaf" transform="translate(66, 98) rotate(48) scale(0.92)"/>
+      <use href="#leaf" transform="translate(62, 79) rotate(-40) scale(0.84)"/>
+      <use href="#leaf" transform="translate(66, 79) rotate(40) scale(0.84)"/>
+      <use href="#leaf" transform="translate(46, 76) rotate(-62) scale(0.72)"/>
+      <use href="#leaf" transform="translate(82, 76) rotate(62) scale(0.72)"/>
+      <use href="#floret" transform="translate(29, 55) scale(1.05)"/>
+      <use href="#floret" transform="translate(38, 49) scale(1.12)"/>
+      <use href="#floret" transform="translate(44, 58) scale(1.02)"/>
+      <use href="#floret" transform="translate(99, 55) scale(1.05)"/>
+      <use href="#floret" transform="translate(90, 49) scale(1.12)"/>
+      <use href="#floret" transform="translate(84, 58) scale(1.02)"/>
+      <use href="#floret" transform="translate(49, 41) scale(1.18)"/>
+      <use href="#floret" transform="translate(64, 34) scale(1.30)"/>
+      <use href="#floret" transform="translate(79, 41) scale(1.18)"/>
+      <use href="#floret" transform="translate(56, 49) scale(1.16)"/>
+      <use href="#floret" transform="translate(72, 49) scale(1.16)"/>
+      <use href="#floret" transform="translate(64, 43) scale(1.24)"/>
+    </g>
     <style>
-      .bg { fill: #141416; }
-      .card { fill: #1a1a1d; stroke: #2c2c30; stroke-width: 1; rx: 8px; }
-      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 20px; font-weight: 600; fill: #f4f4f6; letter-spacing: -0.02em; }
-      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 12px; fill: #93939e; }
-      .pill { fill: rgba(224, 83, 60, 0.12); stroke: #e0533c; stroke-width: 1; rx: 4px; }
-      .pill-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 10px; font-weight: 500; fill: #e0533c; }
-      .row-label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 11px; fill: #93939e; }
-      .row-value { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace; font-size: 12px; font-weight: 500; fill: #f4f4f6; }
-      .divider { stroke: #2c2c30; stroke-width: 1; }
-      .dot { fill: #22c55e; }
+      .bg { fill: #111315; }
+      .card { fill: #181b1e; stroke: #2a2e33; stroke-width: 1; rx: 8px; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 21px; font-weight: 600; fill: #f1f3f5; letter-spacing: -0.02em; }
+      .title-accent { fill: #74c69d; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 12px; fill: #a1a1aa; }
+      .pill { fill: rgba(116, 198, 157, 0.14); stroke: #74c69d; stroke-width: 1; rx: 4px; }
+      .pill-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 10.5px; font-weight: 600; fill: #74c69d; }
+      .row-label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 11.5px; fill: #a1a1aa; }
+      .row-value { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace; font-size: 12px; font-weight: 500; fill: #f1f3f5; }
+      .divider { stroke: #2a2e33; stroke-width: 1; }
+      .dot { fill: #74c69d; }
     </style>
   </defs>
 
-  <!-- Background -->
   <rect width="440" height="280" class="bg"/>
 
-  <!-- Logo and Branding Header -->
-  <g transform="translate(32, 36)">
-    <!-- Custom Icon -->
-    <rect width="32" height="32" rx="6" fill="#e0533c"/>
-    <path d="M9 16L14 21L23 11" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-    <text x="44" y="22" class="title">Milkweed</text>
-    <text x="44" y="42" class="subtitle">Retail receipt sync &amp; line-item splits for Monarch</text>
+  <!-- Brand Header with New Butterfly Milkweed Icon -->
+  <g transform="translate(30, 30)">
+    <g transform="scale(0.34375)">
+      <use href="#milkweed-icon"/>
+    </g>
+    <text x="54" y="21" class="title">Milkweed<tspan class="title-accent">.app</tspan></text>
+    <text x="54" y="40" class="subtitle">Receipt itemization &amp; splits for Monarch Money</text>
   </g>
 
-  <!-- Card Mockup: Reconciled Row -->
-  <g transform="translate(32, 104)">
-    <rect width="376" height="136" class="card"/>
+  <!-- Reconciled Card Preview -->
+  <g transform="translate(30, 96)">
+    <rect width="380" height="148" class="card"/>
 
-    <!-- Row 1: Header / Status -->
     <circle cx="20" cy="24" r="3.5" class="dot"/>
-    <text x="32" y="27" class="row-label">Reconciled • Discover ending in 7416</text>
-    <rect x="296" y="14" width="64" height="20" class="pill"/>
-    <text x="306" y="28" class="pill-text">✓ Synced</text>
+    <text x="32" y="28" class="row-label">Amazon • Visa ending in 4242</text>
+    <rect x="298" y="14" width="66" height="20" class="pill"/>
+    <text x="309" y="28" class="pill-text">✓ Synced</text>
 
-    <line x1="16" y1="46" x2="360" y2="46" class="divider"/>
+    <line x1="16" y1="46" x2="364" y2="46" class="divider"/>
 
-    <!-- Row 2: Split Item 1 -->
-    <text x="20" y="68" class="row-label">1× Organic Whole Bean Coffee (Groceries)</text>
-    <text x="316" y="68" class="row-value">-$24.99</text>
+    <text x="20" y="70" class="row-label">1× Counter Culture Bean Coffee (Groceries)</text>
+    <text x="316" y="70" class="row-value">-$24.99</text>
 
-    <!-- Row 3: Split Item 2 -->
-    <text x="20" y="92" class="row-label">1× USB-C Braided Cable (Electronics)</text>
-    <text x="316" y="92" class="row-value">-$18.50</text>
+    <text x="20" y="95" class="row-label">1× Anker USB-C Braided Cable (Electronics)</text>
+    <text x="316" y="95" class="row-value">-$18.50</text>
 
-    <!-- Row 4: Total -->
-    <line x1="16" y1="106" x2="360" y2="106" class="divider"/>
-    <text x="20" y="124" class="row-label">Matched Order #114-8930211-4491023</text>
-    <text x="316" y="124" class="row-value" fill="#e0533c">-$43.49</text>
+    <line x1="16" y1="112" x2="364" y2="112" class="divider"/>
+    <text x="20" y="132" class="row-label">Order #114-8930211-4491023</text>
+    <text x="316" y="132" class="row-value" fill="#74c69d">-$43.49</text>
   </g>
 </svg>

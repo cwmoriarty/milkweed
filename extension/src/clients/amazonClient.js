@@ -45,18 +45,64 @@ export class AmazonClient {
     this.baseUrl = "https://www.amazon.com";
   }
 
+  _isSigninHtml(url, html) {
+    if (String(url || "").includes("/ap/signin")) return true;
+    const sample = String(html || "").slice(0, 8000);
+    return sample.includes('name="signIn"') || sample.includes("ap_signin_form");
+  }
+
+  async _fetchHtmlWithTabFallback(url) {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    let directRedirected = false;
+
+    try {
+      const resp = await fetch(url, { credentials: "include" });
+      if (resp.ok && !String(resp.url || "").includes("/ap/signin")) {
+        const html = await resp.text();
+        if (!this._isSigninHtml(resp.url, html)) {
+          return { ok: true, html, via: "direct", redirectedToSignin: false };
+        }
+        directRedirected = true;
+      } else if (String(resp.url || "").includes("/ap/signin")) {
+        directRedirected = true;
+      }
+    } catch (_) {}
+
+    // Safari strips SameSite=Lax Amazon cookies on cross-origin extension fetch();
+    // proxy through any open https://www.amazon.com/* tab when available.
+    if (browserAPI?.tabs?.query && browserAPI?.tabs?.sendMessage) {
+      try {
+        const tabs = await browserAPI.tabs.query({ url: ["*://www.amazon.com/*", "*://*.amazon.com/*"] });
+        for (const tab of tabs || []) {
+          if (!tab?.id) continue;
+          try {
+            const res = await browserAPI.tabs.sendMessage(tab.id, {
+              type: "AMAZON_FETCH_PROXY",
+              url,
+            });
+            if (res?.ok && res.html) {
+              return { ok: true, html: res.html, via: "tabProxy", redirectedToSignin: false };
+            }
+            if (res?.redirectedToSignin) {
+              directRedirected = true;
+            }
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+
+    return { ok: false, html: "", via: "none", redirectedToSignin: directRedirected };
+  }
+
   /**
    * Check if user is currently signed into Amazon.
    */
   async checkAuthStatus() {
     try {
-      const resp = await fetch(`${this.baseUrl}/gp/your-account/order-history?opt=ab&digitalOrders=1`, {
-        credentials: "include",
-      });
-      if (!resp.ok || resp.url?.includes("/ap/signin")) {
-        return false;
-      }
-      return true;
+      const res = await this._fetchHtmlWithTabFallback(
+        `${this.baseUrl}/gp/your-account/order-history?opt=ab&digitalOrders=1`
+      );
+      return Boolean(res.ok);
     } catch {
       return false;
     }
@@ -78,12 +124,21 @@ export class AmazonClient {
 
     const ordersById = new Map();
 
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    const diag = {
+      checkedAt: new Date().toISOString(),
+      pagesChecked: 0,
+      viaTabProxy: false,
+      redirectedToSignin: false,
+      ordersParsed: 0,
+    };
+
     // 1. Fetch Physical Orders across relevant years with pagination
     for (const year of years) {
       for (let page = 0; page < 5; page++) {
         const startIndex = page * 10;
         const url = `${this.baseUrl}/your-orders/orders?timeFilter=year-${year}&startIndex=${startIndex}`;
-        const pageOrders = await this._fetchOrdersPage(url);
+        const pageOrders = await this._fetchOrdersPage(url, diag);
         if (pageOrders.length === 0) break;
 
         let reachedCutoff = false;
@@ -103,7 +158,7 @@ export class AmazonClient {
     // 2. Fetch Digital Orders (Prime Video, Kindle, Subscriptions)
     if (includeDigital) {
       const digitalUrl = `${this.baseUrl}/gp/your-account/order-history?opt=digital`;
-      const digitalOrders = await this._fetchOrdersPage(digitalUrl);
+      const digitalOrders = await this._fetchOrdersPage(digitalUrl, diag);
       for (const order of digitalOrders) {
         if (order.orderDate && order.orderDate < cutoff) continue;
         if (!ordersById.has(order.orderId)) {
@@ -112,17 +167,21 @@ export class AmazonClient {
       }
     }
 
+    diag.ordersParsed = ordersById.size;
+    await browserAPI?.storage?.local?.set?.({ amazon_diag: diag })?.catch?.(() => {});
     return Array.from(ordersById.values());
   }
 
-  async _fetchOrdersPage(url) {
+  async _fetchOrdersPage(url, diag = null) {
     const orders = [];
     try {
-      const resp = await fetch(url, { credentials: "include" });
-      if (!resp.ok || resp.url?.includes("/ap/signin")) return orders;
+      if (diag) diag.pagesChecked++;
+      const res = await this._fetchHtmlWithTabFallback(url);
+      if (diag && res.via === "tabProxy") diag.viaTabProxy = true;
+      if (diag && res.redirectedToSignin) diag.redirectedToSignin = true;
+      if (!res.ok || !res.html) return orders;
 
-      const html = await resp.text();
-      return this._parseOrdersHtml(html);
+      return this._parseOrdersHtml(res.html);
     } catch (e) {
       console.error("Error fetching Amazon orders:", e);
       return orders;
@@ -132,7 +191,11 @@ export class AmazonClient {
   _parseOrdersHtml(html) {
     const orders = [];
     const doc = parseHtmlDocument(html);
-    const orderCards = doc.querySelectorAll(".js-order-card, .order-card, .order");
+    let orderCards = doc.querySelectorAll(".js-order-card, .order-card, .order, [data-component='orderCard']");
+    if (!orderCards || orderCards.length === 0) {
+      // Fallback for newer Amazon React/CSA order-card wrappers containing orderID= links
+      orderCards = doc.querySelectorAll(".a-box-group");
+    }
 
     for (const card of orderCards) {
       const orderId = parseOrderIdFromCard(card);
@@ -202,13 +265,10 @@ export class AmazonClient {
    */
   async fetchPaymentsFeed() {
     try {
-      const resp = await fetch(`${this.baseUrl}/cpe/yourpayments/transactions`, {
-        credentials: "include",
-      });
-      if (!resp.ok || resp.url?.includes("/ap/signin")) return [];
+      const res = await this._fetchHtmlWithTabFallback(`${this.baseUrl}/cpe/yourpayments/transactions`);
+      if (!res.ok || !res.html) return [];
 
-      const html = await resp.text();
-      return this._parsePaymentsFeedHtml(html);
+      return this._parsePaymentsFeedHtml(res.html);
     } catch (e) {
       console.warn("Could not parse payments transactions feed:", e);
       return [];

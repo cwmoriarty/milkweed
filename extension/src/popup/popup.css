@@ -13,10 +13,11 @@
   --text-secondary: #71717a;
   --text-muted: #a1a1aa;
 
-  /* Accent: Monarch ember, applied deliberately */
-  --accent: #e0533c;
-  --accent-hover: #c9442f;
-  --accent-subtle: rgba(224, 83, 60, 0.08);
+  /* Accent: cwmoriarty ecosystem milkweed.app green */
+  --accent: #2d6a4f;
+  --accent-hover: #23533d;
+  --accent-subtle: rgba(45, 106, 79, 0.11);
+  --on-accent: #ffffff;
 
   /* Status dots */
   --dot-green: #16a34a;
@@ -40,9 +41,10 @@
     --text-secondary: #93939e;
     --text-muted: #5e5e68;
 
-    --accent: #e0533c;
-    --accent-hover: #ea6049;
-    --accent-subtle: rgba(224, 83, 60, 0.15);
+    --accent: #74c69d;
+    --accent-hover: #8fd4b2;
+    --accent-subtle: rgba(116, 198, 157, 0.14);
+    --on-accent: #0c1f17;
 
     --dot-green: #22c55e;
     --dot-red: #ef4444;
@@ -212,7 +214,7 @@ body {
 
 .btn-accent {
   background-color: var(--accent);
-  color: #ffffff;
+  color: var(--on-accent);
   border-color: var(--accent);
 }
 
@@ -581,4 +583,90 @@ tbody tr:hover {
   font-size: 11px;
   color: var(--text-muted);
   font-family: var(--font-mono);
+}
+
+/* Near Matches & Unmatched Charges Inspector */
+.near-reason {
+  display: block;
+  margin-top: 3px;
+  font-size: 10.5px;
+  color: var(--dot-amber);
+  line-height: 1.3;
+}
+
+.inline-ext-link {
+  font-size: 10.5px;
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.inline-ext-link:hover {
+  text-decoration: underline;
+}
+
+.unmatched-drawer {
+  border-top: 1px solid var(--border);
+  background-color: var(--bg-subtle);
+}
+
+.unmatched-drawer summary {
+  padding: 8px 16px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.unmatched-drawer summary:hover {
+  color: var(--text-primary);
+}
+
+.unmatched-list {
+  padding: 0 16px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.unmatched-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  background-color: var(--bg-base);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+}
+
+.unmatched-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.unmatched-title {
+  color: var(--text-primary);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.unmatched-sub {
+  color: var(--text-secondary);
+  font-size: 10.5px;
+}
+
+.unmatched-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }

@@ -179,6 +179,7 @@ export function buildSplitsForOrder(order, tx, availableCategories = [], fallbac
     const catId = matchedCat ? matchedCat.id : resolvedFallbackId;
 
     splits.push({
+      merchantName: tx.merchant || order.merchantName || "Retail",
       amount: sign * (itemCents / 100),
       categoryId: catId,
       notes: `${item.quantity || 1}× ${title}`,
@@ -610,4 +611,163 @@ export function matchRefunds(orders, transactions, matchedOrderIds = new Set(), 
   }
 
   return { matches, matchedOrderIds, matchedTxIds };
+}
+
+function detectPlatformFromTx(tx) {
+  const text = `${tx.merchant || ""} ${tx.description || ""}`.toLowerCase();
+  for (const [platform, kws] of Object.entries(PLATFORM_KEYWORDS)) {
+    if (kws.some(kw => text.includes(kw))) return platform;
+  }
+  return null;
+}
+
+const RETAILER_ORDERS_URLS = {
+  amazon: { label: "Amazon Orders", url: "https://www.amazon.com/your-orders/orders" },
+  target: { label: "Target Orders", url: "https://www.target.com/orders" },
+  walmart: { label: "Walmart Orders", url: "https://www.walmart.com/orders" },
+  costco: { label: "Costco Orders", url: "https://www.costco.com/OrderStatusCmd" },
+  shop_app: { label: "Shop Pay Orders", url: "https://shop.app/account/orders" },
+};
+
+/**
+ * Tier 5 (Diagnostic & Manual Review): Closest Near-Matches & Unmatched Charges Inspector.
+ * Surfaces the closest candidate receipt for unmatched charges (wider date window / amount delta)
+ * so the user can inspect and optionally apply them, plus lists unmatched charges with store/Monarch links.
+ */
+export function findClosestCandidates(
+  orders = [],
+  transactions = [],
+  matchedOrderIds = new Set(),
+  matchedTxIds = new Set(),
+  learnedRules = {},
+  maxResults = 15
+) {
+  const unmatchedTxs = transactions
+    .filter(t => !matchedTxIds.has(t.id))
+    .slice()
+    .sort((a, b) => (b.date?.getTime() || 0) - (a.date?.getTime() || 0));
+
+  const unmatchedOrders = orders.filter(o => !matchedOrderIds.has(o.orderId));
+  const nearMatches = [];
+  const orphanCharges = [];
+  const usedNearOrderIds = new Set();
+
+  const ordersCountByPlatform = new Map();
+  for (const o of orders) {
+    const p = (o.sourcePlatform || "").toLowerCase();
+    ordersCountByPlatform.set(p, (ordersCountByPlatform.get(p) || 0) + 1);
+  }
+
+  for (const tx of unmatchedTxs) {
+    if (nearMatches.length + orphanCharges.length >= maxResults) break;
+
+    let best = null;
+    for (const order of unmatchedOrders) {
+      if (usedNearOrderIds.has(order.orderId)) continue;
+      if (!isMerchantCompatible(tx, order)) continue;
+      if (!tx.date || !order.orderDate || isNaN(tx.date.getTime()) || isNaN(order.orderDate.getTime())) continue;
+
+      const diffDays = (tx.date.getTime() - order.orderDate.getTime()) / (1000 * 60 * 60 * 24);
+      if (diffDays < -7 || diffDays > 45) continue;
+
+      const cands = [];
+      if (tx.isCredit) {
+        if (order.refundAmount !== null) cands.push(order.refundAmount);
+        if (order.totalAmount !== null) cands.push(order.totalAmount);
+        for (const item of order.items || []) {
+          if (item.totalPrice !== null) cands.push(item.totalPrice);
+          if (item.price !== null) cands.push(item.price);
+        }
+      } else {
+        for (const t of getDirectTargetAmounts(order)) {
+          cands.push(t.amount);
+        }
+        for (const s of order.shipments || []) {
+          if (Number.isFinite(s?.amount) && s.amount > 0) cands.push(s.amount);
+        }
+      }
+      if (cands.length === 0) continue;
+
+      for (const targetAmt of cands) {
+        const absDelta = Math.abs(tx.absAmount - targetAmt);
+        if (absDelta > Math.max(25, tx.absAmount * 0.5)) continue;
+        const score = absDelta + Math.max(0, Math.abs(diffDays) - 3) * 0.35;
+        if (!best || score < best.score) {
+          best = { order, targetAmt, absDelta, signedDelta: tx.absAmount - targetAmt, diffDays, score };
+        }
+      }
+    }
+
+    if (best) {
+      usedNearOrderIds.add(best.order.orderId);
+      const roundedDays = Math.round(best.diffDays);
+      const dayLabel =
+        roundedDays === 0
+          ? "same day"
+          : roundedDays > 0
+            ? `${roundedDays}d after order`
+            : `${Math.abs(roundedDays)}d before order`;
+
+      let reason;
+      if (best.absDelta <= 0.01 && best.diffDays > 14) {
+        reason = `Exact $${best.targetAmt.toFixed(2)} · settled ${roundedDays}d late`;
+      } else if (best.absDelta <= 0.01 && !isCardCompatible(tx, best.order)) {
+        reason = `Exact $${best.targetAmt.toFixed(2)} · different card suffix`;
+      } else {
+        const sign = best.signedDelta >= 0 ? "+" : "-";
+        reason = `Δ ${sign}$${Math.abs(best.signedDelta).toFixed(2)} (receipt $${best.targetAmt.toFixed(2)}) · ${dayLabel}`;
+      }
+
+      const category =
+        best.order.items?.length > 0
+          ? inferItemCategory(best.order.items[0], learnedRules)
+          : "Shopping";
+      const note = tx.isCredit
+        ? `Refund / Return: ${best.order.merchantName || "Retail"} Order #${best.order.orderId} - $${tx.absAmount.toFixed(2)}${best.order.orderUrl ? `\n\n${best.order.orderUrl}` : ""}`
+        : formatReceiptNote(best.order);
+
+      nearMatches.push(
+        new MatchResult({
+          order: best.order,
+          transactions: [tx],
+          tier: MatchTier.NEAR_MATCH,
+          delta: best.absDelta,
+          notes: note,
+          categoryId: category,
+          reason,
+          updates: [
+            new TransactionUpdate({
+              transactionId: tx.id,
+              categoryId: category,
+              notes: note,
+              tagIds: ["Retail Sync", "Near Match"],
+            }),
+          ],
+        })
+      );
+    } else {
+      const platform = detectPlatformFromTx(tx);
+      const storeMeta = platform ? RETAILER_ORDERS_URLS[platform] : null;
+      const loadedForPlatform = platform ? (ordersCountByPlatform.get(platform) || 0) : orders.length;
+      let reason = "No matching receipt within 45 days";
+      if (platform && loadedForPlatform === 0) {
+        reason = `0 ${storeMeta?.label || platform} receipts loaded — sign in to ${platform === "shop_app" ? "shop.app" : `${platform}.com`} in this browser`;
+      }
+      orphanCharges.push({
+        id: tx.id,
+        date: tx.date ? tx.date.toISOString().split("T")[0] : "",
+        amount: tx.amount,
+        absAmount: tx.absAmount,
+        isCredit: tx.isCredit,
+        merchant: tx.merchant || tx.description || "Retail",
+        accountName: tx.accountName || "",
+        monarchUrl: `https://app.monarch.com/transactions?transactionId=${encodeURIComponent(tx.id)}`,
+        storeLabel: storeMeta?.label || null,
+        storeUrl: storeMeta?.url || null,
+        reason,
+      });
+    }
+  }
+
+  return { nearMatches, orphanCharges };
 }
