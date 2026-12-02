@@ -15,7 +15,7 @@ const PLATFORM_KEYWORDS = {
   target: ["target", "tgt", "shipt"],
   walmart: ["walmart", "wal-mart", "wm supercenter"],
   costco: ["costco"],
-  shop_app: ["shop pay", "shopify", "shop.app", "sp *"],
+  shop_app: ["shop pay", "shopify", "shop.com", "shop.app", "sp *"],
 };
 
 export function formatReceiptNote(order, items = [], shipmentNum = null, totalShipments = null, extraHeader = null) {
@@ -95,7 +95,7 @@ export function isCardCompatible(tx, order, overrideLast4 = null) {
   return cardDigits.includes(String(orderLast4));
 }
 
-function inferItemCategory(item, learnedRules = {}) {
+export function inferItemCategory(item, learnedRules = {}) {
   if (!item) return "Shopping";
   const title = item.name || item.title || "";
   if (learnedRules && title && learnedRules[title.toLowerCase()]) {
@@ -141,7 +141,14 @@ export function findMatchingCategory(availableCategories = [], preferredNameOrId
  * Build penny-balanced Monarch transaction splits for a multi-item order.
  * Uses integer-cent arithmetic to prevent floating-point drift or negative remainder splits.
  */
-export function buildSplitsForOrder(order, tx, availableCategories = [], fallbackCategoryId = null, learnedRules = {}) {
+export function buildSplitsForOrder(
+  order,
+  tx,
+  availableCategories = [],
+  fallbackCategoryId = null,
+  learnedRules = {},
+  itemCategoryOverrides = null
+) {
   const items = order.items || [];
   if (items.length === 0) return [];
 
@@ -174,9 +181,13 @@ export function buildSplitsForOrder(order, tx, availableCategories = [], fallbac
     }
 
     const title = item.name || item.title || "Item";
-    const catName = inferItemCategory(item, learnedRules);
-    const matchedCat = findMatchingCategory(availableCategories, catName, resolvedFallbackId);
-    const catId = matchedCat ? matchedCat.id : resolvedFallbackId;
+    const overrideCat =
+      Array.isArray(itemCategoryOverrides) && itemCategoryOverrides[idx]
+        ? itemCategoryOverrides[idx]
+        : null;
+    const catNameOrId = overrideCat || inferItemCategory(item, learnedRules);
+    const matchedCat = findMatchingCategory(availableCategories, catNameOrId, resolvedFallbackId);
+    const catId = matchedCat ? matchedCat.id : (overrideCat || resolvedFallbackId);
 
     splits.push({
       merchantName: tx.merchant || order.merchantName || "Retail",
@@ -626,7 +637,7 @@ const RETAILER_ORDERS_URLS = {
   target: { label: "Target Orders", url: "https://www.target.com/orders" },
   walmart: { label: "Walmart Orders", url: "https://www.walmart.com/orders" },
   costco: { label: "Costco Orders", url: "https://www.costco.com/OrderStatusCmd" },
-  shop_app: { label: "Shop Pay Orders", url: "https://shop.app/account/orders" },
+  shop_app: { label: "Shop Pay Orders", url: "https://shop.com/orders" },
 };
 
 /**
@@ -640,8 +651,15 @@ export function findClosestCandidates(
   matchedOrderIds = new Set(),
   matchedTxIds = new Set(),
   learnedRules = {},
-  maxResults = 15
+  maxResults = 50,
+  authenticatedPlatforms = null
 ) {
+  const authedSet =
+    authenticatedPlatforms instanceof Set
+      ? authenticatedPlatforms
+      : Array.isArray(authenticatedPlatforms)
+        ? new Set(authenticatedPlatforms)
+        : new Set();
   const unmatchedTxs = transactions
     .filter(t => !matchedTxIds.has(t.id))
     .slice()
@@ -751,7 +769,11 @@ export function findClosestCandidates(
       const loadedForPlatform = platform ? (ordersCountByPlatform.get(platform) || 0) : orders.length;
       let reason = "No matching receipt within 45 days";
       if (platform && loadedForPlatform === 0) {
-        reason = `0 ${storeMeta?.label || platform} receipts loaded — sign in to ${platform === "shop_app" ? "shop.app" : `${platform}.com`} in this browser`;
+        if (authedSet.has(platform)) {
+          reason = `No matching ${storeMeta?.label || platform} receipt found in lookback window`;
+        } else {
+          reason = `0 ${storeMeta?.label || platform} receipts loaded — sign in to ${platform === "shop_app" ? "shop.com" : `${platform}.com`} in this browser`;
+        }
       }
       orphanCharges.push({
         id: tx.id,
@@ -760,7 +782,13 @@ export function findClosestCandidates(
         absAmount: tx.absAmount,
         isCredit: tx.isCredit,
         merchant: tx.merchant || tx.description || "Retail",
+        description: tx.description || "",
         accountName: tx.accountName || "",
+        categoryId: tx.categoryId || "",
+        notes: tx.notes || "",
+        tags: Array.isArray(tx.tags) ? [...tx.tags] : [],
+        hasSplitTransactions: Boolean(tx.hasSplitTransactions),
+        platform: platform || null,
         monarchUrl: `https://app.monarch.com/transactions?transactionId=${encodeURIComponent(tx.id)}`,
         storeLabel: storeMeta?.label || null,
         storeUrl: storeMeta?.url || null,

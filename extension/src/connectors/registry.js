@@ -99,10 +99,16 @@ export class ConnectorRegistry {
   /**
    * Ingest recent receipts across all active connectors in parallel.
    */
-  async fetchAllReceipts({ lookbackDays = 60 }) {
+  async fetchAllReceipts({ lookbackDays = 60, onProgress = null }) {
     const active = await this.getActiveConnectors();
+    onProgress?.(`Active retail connectors (${active.length}): ${active.map(c => c.displayName).join(", ") || "none"}`);
     const results = await Promise.allSettled(
-      active.map(c => c.fetchRecentReceipts({ lookbackDays }))
+      active.map(async c => {
+        onProgress?.(`${c.displayName}: starting receipt fetch (${lookbackDays}d lookback)...`);
+        const list = await c.fetchRecentReceipts({ lookbackDays, onProgress });
+        onProgress?.(`${c.displayName}: finished (${Array.isArray(list) ? list.length : 0} receipt(s) in window).`);
+        return list;
+      })
     );
 
     const allReceipts = [];
@@ -110,6 +116,7 @@ export class ConnectorRegistry {
       if (res.status === "fulfilled" && Array.isArray(res.value)) {
         allReceipts.push(...res.value);
       } else {
+        onProgress?.(`${active[index].displayName}: error — ${res.reason?.message || res.reason}`);
         console.warn(`Connector ${active[index].id} failed:`, res.reason);
       }
     });

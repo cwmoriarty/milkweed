@@ -179,9 +179,9 @@ export function parseLightweightHtml(html) {
   const root = new LiteNode("#document");
   if (!html) return root;
 
-  // Strip HTML comments
+  // Strip HTML comments; allow `>` inside quoted attribute values (`data-a-state='{"k":"a>b"}'`)
   const cleaned = String(html).replace(/<!--[\s\S]*?-->/g, "");
-  const tokenRe = /<script\b([^>]*)>([\s\S]*?)<\/script>|<style\b([^>]*)>([\s\S]*?)<\/style>|<\/([a-zA-Z0-9:-]+)\s*>|<([a-zA-Z0-9:-]+)([^>]*?)(\/?)>/gi;
+  const tokenRe = /<script\b((?:"[^"]*"|'[^']*'|[^>"'])*)>([\s\S]*?)<\/script>|<style\b((?:"[^"]*"|'[^']*'|[^>"'])*)>([\s\S]*?)<\/style>|<\/([a-zA-Z0-9:-]+)\s*>|<([a-zA-Z0-9:-]+)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>/gi;
 
   let stack = [root];
   let lastIndex = 0;

@@ -21,8 +21,14 @@ import {
   findMatchingCategory,
 } from "../../extension/src/engine/matcher.js";
 import { mapItemToCategory } from "../../extension/src/engine/categoryMapper.js";
-import { MonarchClient } from "../../extension/src/clients/monarchClient.js";
+import {
+  MonarchClient,
+  computeMinimalSearchRoots,
+  mergeReceiptNoteWithExisting,
+} from "../../extension/src/clients/monarchClient.js";
+import { AmazonClient } from "../../extension/src/clients/amazonClient.js";
 import { parseLightweightHtml } from "../../extension/src/utils/htmlParser.js";
+import { computeQuickActionStores } from "../../extension/src/utils/quickActions.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(__dirname, "../fixtures");
@@ -911,6 +917,653 @@ test("AmazonConnector: falls back to AMAZON_FETCH_PROXY when Safari strips SameS
     globalThis.fetch = originalFetch;
   }
 });
+
+test("ShopAppConnector & popup options: supports Safari Promise permissions, SHOP_APP_FETCH_PROXY, 1/3/5-year lookbacks, and 25c tolerance", async () => {
+  const popupHtml = fs.readFileSync(
+    path.resolve(__dirname, "../../extension/src/popup/popup.html"),
+    "utf8"
+  );
+  assert.match(popupHtml, /<option value="365">1 year<\/option>/);
+  assert.match(popupHtml, /<option value="1095">3 years<\/option>/);
+  assert.match(popupHtml, /<option value="1825">5 years<\/option>/);
+  assert.match(popupHtml, /<option value="0.25">±\$0\.25<\/option>/);
+
+  const shop = new ShopAppConnector();
+  assert.ok(shop.requiredOrigins.includes("*://shop.app/*"));
+  assert.ok(shop.requiredOrigins.includes("*://*.shop.app/*"));
+
+  const prevBrowser = globalThis.browser;
+  const originalFetch = globalThis.fetch;
+  try {
+    // Simulate Safari Promise-only browser.permissions API (throws if callback passed or returns Promise)
+    globalThis.browser = {
+      permissions: {
+        request: ({ origins }) => {
+          assert.ok(origins.includes("*://shop.app/*"));
+          return Promise.resolve(true);
+        },
+        contains: () => Promise.resolve(true),
+      },
+      tabs: {
+        query: async () => [{ id: 91 }],
+        sendMessage: async (_tabId, msg) => {
+          if (msg.type === "SHOP_APP_FETCH_PROXY") {
+            return {
+              ok: true,
+              status: 200,
+              text: JSON.stringify({
+                orders: [
+                  {
+                    id: "SHP-2026-1",
+                    created_at: "2026-11-26T10:00:00Z",
+                    total_price: "48.00",
+                    shop: { name: "Vuori" },
+                    line_items: [{ title: "Kore Short", quantity: 1, price: "48.00" }],
+                  },
+                ],
+              }),
+            };
+          }
+          return null;
+        },
+      },
+    };
+    globalThis.fetch = async () => ({ ok: false, status: 401 });
+
+    const granted = await shop.requestPermissions();
+    assert.equal(granted, true);
+
+    const receipts = await shop.fetchRecentReceipts({ lookbackDays: 365 });
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].merchantName, "Vuori");
+    assert.equal(receipts[0].totalAmount, 48.0);
+  } finally {
+    globalThis.browser = prevBrowser;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Popup UI & verbose scan: gear button, header italic version, white verbose log box, and synchronous listener setup", async () => {
+  const popupHtml = fs.readFileSync(
+    path.resolve(__dirname, "../../extension/src/popup/popup.html"),
+    "utf8"
+  );
+  const popupCss = fs.readFileSync(
+    path.resolve(__dirname, "../../extension/src/popup/popup.css"),
+    "utf8"
+  );
+  const popupJs = fs.readFileSync(
+    path.resolve(__dirname, "../../extension/src/popup/popup.js"),
+    "utf8"
+  );
+  const serviceWorkerJs = fs.readFileSync(
+    path.resolve(__dirname, "../../extension/src/background/serviceWorker.js"),
+    "utf8"
+  );
+
+  // Header version right next to Milkweed title + top-right gear + white verbose log box + cancel button
+  assert.match(popupHtml, /<h1>Milkweed<\/h1>\s*<span class="header-version">v2\.2\.2<\/span>/);
+  assert.match(popupHtml, /id="brand-home-btn"/);
+  assert.match(popupHtml, /id="view-monarch"/);
+  assert.match(popupHtml, /id="view-retailers"/);
+  assert.match(popupHtml, /id="view-settings"/);
+  assert.match(popupHtml, /id="monarch-debug-output"/);
+  assert.match(popupHtml, /id="retailer-debug-output"/);
+  assert.match(popupHtml, /id="settings-gear-btn"/);
+  assert.match(popupHtml, /id="scan-verbose-log"/);
+  assert.match(popupHtml, /id="cancel-scan-btn"/);
+  assert.match(popupHtml, /id="quick-action-bar"/);
+  assert.match(popupHtml, /id="clear-ignored-btn"/);
+  assert.doesNotMatch(popupHtml, /Pin icon badge/);
+  assert.match(popupHtml, /<button id="status-message"[^>]*aria-controls="scan-verbose-wrap"/);
+  assert.match(popupCss, /\[hidden\]\s*\{\s*display:\s*none\s*!important;/);
+  assert.match(popupCss, /\.header-version\s*\{[^}]*font-style:\s*italic/s);
+  assert.match(popupCss, /\.scan-verbose-log\s*\{[^}]*background-color:\s*#ffffff/s);
+  assert.match(popupJs, /type:\s*"RUN_SCAN"/);
+  assert.match(popupJs, /msg\?\.type === "SCAN_PROGRESS"/);
+  assert.match(popupJs, /item-category-select/);
+  assert.match(popupJs, /drawer-note-input/);
+  assert.match(popupJs, /data-ignore-idx/);
+  assert.match(popupJs, /data-toggle-manual/);
+  assert.match(popupJs, /type:\s*"GET_SCAN_STATUS"/);
+  assert.match(popupJs, /type:\s*"CANCEL_SCAN"/);
+  assert.match(serviceWorkerJs, /message\?\.type === "GET_SCAN_STATUS"/);
+  assert.match(serviceWorkerJs, /message\?\.type === "CANCEL_SCAN"/);
+  assert.match(serviceWorkerJs, /type:\s*"SCAN_PROGRESS"/);
+
+  // Verify Monarch compact percentage progress message ("Fetched 7% of ~22k Monarch transactions")
+  const monarchProgress = [];
+  const mc = new MonarchClient("test-token");
+  mc._fetchTransactionsPageWithRetry = async ({ offset }) => {
+    if (offset === 0) {
+      return {
+        allTransactions: {
+          totalCount: 22015,
+          results: Array.from({ length: 1600 }, (_, idx) => ({
+            id: `tx-${idx}`,
+            date: "2026-11-28",
+            amount: -10,
+            pending: false,
+            merchant: { name: "Other" },
+            tags: [],
+          })),
+        },
+      };
+    }
+    return { allTransactions: { totalCount: 22015, results: [] } };
+  };
+  await mc.fetchUntaggedRetailTransactions({
+    daysBack: 30,
+    merchantPatterns: ["amazon"],
+    onProgress: msg => monarchProgress.push(msg),
+  });
+  assert.ok(
+    monarchProgress.includes("Fetched 7% of ~22k Monarch transactions"),
+    `Expected compact Monarch progress, got: ${JSON.stringify(monarchProgress)}`
+  );
+
+  // Status dots must sit to the RIGHT of Monarch and Retailers (N) labels (both initial HTML and dynamic templates)
+  assert.match(popupHtml, /id="monarch-status"[^>]*>\s*Monarch\s*<span class="status-dot dot-neutral"><\/span>/);
+  assert.match(popupHtml, /id="retailers-status"[^>]*>\s*Retailers \(0\)\s*<span class="status-dot dot-neutral"><\/span>/);
+  assert.match(popupJs, /Monarch <span class="status-dot dot-ready"><\/span>/);
+  assert.match(popupJs, /Monarch <span class="status-dot dot-alert"><\/span>/);
+  assert.match(popupJs, /Retailers \(\$\{authedCount\}\) <span class="status-dot dot-ready"><\/span>/);
+  assert.match(popupJs, /Retailers \(0\) <span class="status-dot dot-warning"><\/span>/);
+
+  // Toolbar pin icon badge meaning is surfaced in popup panel + action tooltip + milkweed.app green badge color
+  assert.match(popupHtml, /id="pin-badge-bar"/);
+  assert.match(popupHtml, /id="pin-badge-pill"/);
+  assert.match(popupHtml, /id="pin-badge-text"/);
+  assert.match(serviceWorkerJs, /setBadgeBackgroundColor\(\{\s*color:\s*"#2d6a4f"\s*\}\)/);
+  assert.match(serviceWorkerJs, /setTitle\?\.\(\{\s*title\s*\}\)/);
+  assert.match(serviceWorkerJs, /last_badge_state/);
+
+  // Event listeners MUST be attached before any `await` in DOMContentLoaded
+  const domReadyBlock = popupJs.match(/document\.addEventListener\("DOMContentLoaded",\s*async\s*\(\)\s*=>\s*\{([\s\S]*?)\}\);/);
+  assert.ok(domReadyBlock, "DOMContentLoaded handler found");
+  const setupPos = domReadyBlock[1].indexOf("setupEventListeners()");
+  const firstAwaitPos = domReadyBlock[1].indexOf("await ");
+  assert.ok(setupPos !== -1 && setupPos < firstAwaitPos, "setupEventListeners() must run before any await");
+
+  // Verify ConnectorRegistry streams verbose progress lines
+  const progressLines = [];
+  const reg = new ConnectorRegistry();
+  reg.connectors.clear();
+  reg.register({
+    id: "amazon",
+    displayName: "Amazon",
+    supportedMerchants: ["amazon"],
+    fetchRecentReceipts: async ({ onProgress }) => {
+      onProgress?.("Amazon: test progress line");
+      return [];
+    },
+  });
+  await reg.fetchAllReceipts({ lookbackDays: 30, onProgress: msg => progressLines.push(msg) });
+  assert.ok(progressLines.some(l => l.includes("Active retail connectors")));
+  assert.ok(progressLines.some(l => l.includes("Amazon: test progress line")));
+});
+
+test("v2.2.0 upgrades: multi-year Monarch search roots, note preservation, ignoredTxIds, invoice enrichment, Safari retailer tab proxy, and per-item split overrides", async () => {
+  // 1. Minimal search roots deduplication + multi-year server-side search + ignoredTxIds
+  const roots = computeMinimalSearchRoots([
+    "amazon",
+    "amazon.com",
+    "amazon fresh",
+    "target",
+    "target circle",
+    "target.com",
+    "costco",
+    "costco wholesale",
+    "sp *",
+  ]);
+  assert.deepEqual(roots.sort(), ["amazon", "costco", "target"]);
+
+  const searchQueries = [];
+  const mc = new MonarchClient("mock-token");
+  mc._fetchTransactionsPageWithRetry = async ({ search }) => {
+    searchQueries.push(search);
+    return {
+      allTransactions: {
+        totalCount: 2,
+        results: [
+          { id: "tx-keep", date: "2026-10-01", amount: -34.99, pending: false, merchant: { name: "Amazon" }, tags: [] },
+          { id: "tx-ignored", date: "2026-10-02", amount: -14.99, pending: false, merchant: { name: "Amazon Prime" }, tags: [] },
+        ],
+      },
+    };
+  };
+  const multiYearTxs = await mc.fetchUntaggedRetailTransactions({
+    daysBack: 1095,
+    merchantPatterns: ["amazon", "amazon fresh", "costco", "costco gas"],
+    ignoredTxIds: ["tx-ignored"],
+  });
+  assert.deepEqual(searchQueries.sort(), ["amazon", "costco"]);
+  assert.equal(multiYearTxs.length, 1);
+  assert.equal(multiYearTxs[0].id, "tx-keep");
+
+  // 2. Handwritten Monarch note preservation
+  assert.equal(
+    mergeReceiptNoteWithExisting("Birthday gift for Sam", "1 x Lego Set - $49.99"),
+    "Birthday gift for Sam\n---\n1 x Lego Set - $49.99"
+  );
+  assert.equal(
+    mergeReceiptNoteWithExisting("Birthday gift for Sam\n---\n1 x Old Note", "1 x Lego Set - $49.99"),
+    "Birthday gift for Sam\n---\n1 x Lego Set - $49.99"
+  );
+  assert.equal(
+    mergeReceiptNoteWithExisting("1 x Previous Auto Receipt - $10.00", "1 x Updated Receipt - $10.00"),
+    "1 x Updated Receipt - $10.00"
+  );
+
+  // 3. Amazon printable invoice parser + AmazonConnector lazy multi-item enrichment
+  const amzClient = new AmazonClient();
+  const sampleInvoiceHtml = `
+    <html><body>
+      <table>
+        <tr><td>1 of: Organic Espresso Beans 2lb Sold by: Amazon.com</td><td>$24.50</td></tr>
+        <tr><td>2 of: USB-C Braided Cable 6ft Sold by: AnkerDirect</td><td>$9.99</td></tr>
+      </table>
+      <div>Item(s) Subtotal: $44.48</div>
+      <div>Shipping & Handling: $0.00</div>
+      <div>Estimated tax to be collected: $3.56</div>
+      <div>Gift Card Amount: -$10.00</div>
+      <div>Grand Total: $38.04</div>
+      <div>Visa ending in 4242: November 28, 2026: $19.00</div>
+      <div>Visa ending in 4242: November 29, 2026: $19.04</div>
+    </body></html>
+  `;
+  const parsedInv = amzClient._parseInvoiceHtml(sampleInvoiceHtml, "113-7777777-8888888");
+  assert.equal(parsedInv.items.length, 2);
+  assert.equal(parsedInv.items[0].unitPrice, 24.50);
+  assert.equal(parsedInv.items[1].quantity, 2);
+  assert.equal(parsedInv.items[1].unitPrice, 9.99);
+  assert.equal(parsedInv.tax, 3.56);
+  assert.equal(parsedInv.giftCardAmount, 10.00);
+  assert.equal(parsedInv.swipes.length, 2);
+  assert.deepEqual(parsedInv.paymentMethod, { cardBrand: "Visa", last4: "4242" });
+
+  const amzConnector = new AmazonConnector();
+  amzConnector.client.fetchRecentOrders = async () => [
+    new NormalizedReceipt({
+      orderId: "113-7777777-8888888",
+      orderDate: new Date().toISOString(),
+      totalAmount: 48.04,
+      lineItems: [
+        new NormalizedItem({ name: "Organic Espresso Beans 2lb", unitPrice: null }),
+        new NormalizedItem({ name: "USB-C Braided Cable 6ft", unitPrice: null, quantity: 2 }),
+      ],
+    }),
+  ];
+  amzConnector.client.fetchPaymentsFeed = async () => [];
+  amzConnector.client.fetchOrderInvoiceDetails = async () => parsedInv;
+
+  const enrichedReceipts = await amzConnector.fetchRecentReceipts({ lookbackDays: 60 });
+  assert.equal(enrichedReceipts.length, 1);
+  assert.equal(enrichedReceipts[0].items[0].unitPrice, 24.50);
+  assert.equal(enrichedReceipts[0].items[1].unitPrice, 9.99);
+  assert.equal(enrichedReceipts[0].shipments.length, 2);
+  assert.equal(enrichedReceipts[0].paymentMethod.last4, "4242");
+
+  // 4. Safari retailer tab proxy fallback (TargetConnector -> RETAILER_FETCH_PROXY)
+  const prevBrowser = globalThis.browser;
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({ ok: false, status: 401, url: "https://www.target.com/login" });
+    globalThis.browser = {
+      cookies: { getAll: async () => [] },
+      tabs: {
+        query: async () => [{ id: 55 }],
+        sendMessage: async (_tabId, msg) => {
+          if (msg.type === "RETAILER_FETCH_PROXY") {
+            return {
+              ok: true,
+              status: 200,
+              url: "https://www.target.com/orders",
+              contentType: "application/json",
+              text: JSON.stringify({
+                orders: [
+                  {
+                    order_number: "TGT-PROXY-1",
+                    placed_date: new Date().toISOString(),
+                    grand_total: 29.99,
+                    lines: [{ item_description: "Target Towel", quantity: 1, unit_price: 29.99 }],
+                  },
+                ],
+              }),
+            };
+          }
+          return null;
+        },
+      },
+    };
+    const tgt = new TargetConnector();
+    const tgtReceipts = await tgt.fetchRecentReceipts({ lookbackDays: 60 });
+    assert.equal(tgtReceipts.length, 1);
+    assert.equal(tgtReceipts[0].orderId, "TGT-PROXY-1");
+  } finally {
+    globalThis.browser = prevBrowser;
+    globalThis.fetch = origFetch;
+  }
+
+  // 5. Per-item split category overrides in buildSplitsForOrder (strict Monarch GraphQL shape)
+  const categories = [
+    { id: "cat-groc", name: "Groceries" },
+    { id: "cat-tech", name: "Electronics" },
+    { id: "cat-home", name: "Home Improvement" },
+  ];
+  const tx = new Transaction({ id: "tx-split-ov", date: "2026-11-29", amount: -48.04, merchant: "Amazon" });
+  const splits = buildSplitsForOrder(
+    enrichedReceipts[0],
+    tx,
+    categories,
+    "cat-groc",
+    {},
+    ["cat-groc", "cat-home"]
+  );
+  assert.equal(splits.length, 2);
+  assert.equal(splits[0].categoryId, "cat-groc");
+  assert.equal(splits[1].categoryId, "cat-home");
+  assert.deepEqual(Object.keys(splits[0]).sort(), ["amount", "categoryId", "merchantName", "notes"]);
+});
+
+test("ShopAppConnector: authenticates and paginates live shop.com /web/api/orders via Safari tab proxy, and rejects UNAUTHORIZED", async () => {
+  const prevBrowser = globalThis.browser;
+  const origFetch = globalThis.fetch;
+  const recentDate = new Date().toISOString();
+
+  try {
+    // Direct fetch stripped by Safari SameSite=Lax -> returns 401 UNAUTHORIZED
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 401,
+      json: async () => ({ deliveriesOrdersList: null, error: "UNAUTHORIZED" }),
+    });
+
+    // 1. With no open tab (and anonymous guest cookies only), must report authenticated: false
+    globalThis.browser = {
+      cookies: {
+        getAll: async () => [
+          { name: "_shop_app_essential", value: "anon" },
+          { name: "_shop_app_analytics", value: "anon" },
+        ],
+      },
+      tabs: { query: async () => [], sendMessage: async () => null },
+      storage: { local: { set: async () => {} } },
+    };
+    const loggedOutConn = new ShopAppConnector();
+    const outStatus = await loggedOutConn.checkAuthStatus();
+    assert.equal(outStatus.authenticated, false);
+
+    // 2. With an open https://shop.com/orders tab proxying POST /web/api/orders (paginated Order + Delivery nodes)
+    const sentBodies = [];
+    globalThis.browser = {
+      tabs: {
+        query: async () => [{ id: 91, url: "https://shop.com/orders" }],
+        sendMessage: async (_tabId, msg) => {
+          assert.equal(msg.type, "SHOP_APP_FETCH_PROXY");
+          assert.equal(msg.path, "/web/api/orders");
+          assert.equal(msg.url, "https://shop.com/web/api/orders");
+          const body = JSON.parse(msg.body);
+          sentBodies.push(body);
+          if (!body.after) {
+            return {
+              ok: true,
+              status: 200,
+              origin: "https://shop.com",
+              text: JSON.stringify({
+                deliveriesOrdersList: {
+                  nodes: [
+                    {
+                      __typename: "Order",
+                      id: "ord-shop-1",
+                      createdAt: recentDate,
+                      shop: { name: "Quince" },
+                      effectiveTotalPrice: { amount: "59.90", currencyCode: "USD" },
+                      lineItems: { nodes: [{ title: "Organic Cotton Tee", quantity: 1 }] },
+                    },
+                  ],
+                  pageInfo: { hasNextPage: true, endCursor: "cursor-page-2" },
+                },
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            origin: "https://shop.com",
+            text: JSON.stringify({
+              deliveriesOrdersList: {
+                nodes: [
+                  {
+                    __typename: "Delivery",
+                    id: "del-shop-2",
+                    order: {
+                      id: "ord-shop-2",
+                      createdAt: recentDate,
+                      shop: { name: "Vuori" },
+                      totalPriceAfterOfferApplied: { amount: "98.00", currencyCode: "USD" },
+                    },
+                    deliveryLineItems: [
+                      { lineItem: { title: "Ponto Performance Pant", quantity: 1 } },
+                    ],
+                  },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            }),
+          };
+        },
+      },
+      storage: { local: { set: async () => {} } },
+    };
+
+    const conn = new ShopAppConnector();
+    const auth = await conn.checkAuthStatus();
+    assert.equal(auth.authenticated, true);
+
+    const receipts = await conn.fetchRecentReceipts({ lookbackDays: 60 });
+    assert.equal(receipts.length, 2);
+    assert.equal(receipts[0].merchantName, "Quince");
+    assert.equal(receipts[0].totalAmount, 59.9);
+    assert.equal(receipts[0].lineItems[0].unitPrice, 59.9);
+    assert.equal(receipts[0].rawRef, "https://shop.com/orders/ord-shop-1");
+    assert.equal(receipts[1].merchantName, "Vuori");
+    assert.equal(receipts[1].totalAmount, 98);
+    assert.equal(receipts[1].lineItems[0].name, "Ponto Performance Pant");
+    assert.ok(sentBodies.some(b => b.after === "cursor-page-2"), "Should paginate with `after` cursor");
+  } finally {
+    globalThis.browser = prevBrowser;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("computeQuickActionStores: hides bar when all sites logged in and excludes logged-in sites", () => {
+  const signinUrls = {
+    amazon: "https://www.amazon.com/your-orders/orders",
+    target: "https://www.target.com/orders",
+    shop_app: "https://shop.com/orders",
+  };
+
+  // 1. All enabled sites logged in OK -> MUST return [] (hide bar), even if receiptCount === 0 or orphanCharges exist
+  const allAuthed = computeQuickActionStores({
+    state: { receiptCount: 0 },
+    orphanCharges: [
+      {
+        platform: "amazon",
+        storeLabel: "Amazon Orders",
+        storeUrl: signinUrls.amazon,
+        reason: "0 Amazon Orders receipts loaded — sign in to amazon.com in this browser",
+      },
+      {
+        platform: "shop_app",
+        storeLabel: "Shop Pay Orders",
+        storeUrl: signinUrls.shop_app,
+        reason: "0 Shop Pay Orders receipts loaded — sign in to shop.com in this browser",
+      },
+    ],
+    retailerChecks: [
+      { id: "amazon", displayName: "Amazon", authenticated: true },
+      { id: "target", displayName: "Target & Target Circle", authenticated: true },
+      { id: "shop_app", displayName: "Shop Pay (Shopify DTC)", authenticated: true },
+    ],
+    signinUrls,
+  });
+  assert.deepEqual(allAuthed, []);
+
+  // 2. Mixed auth (Amazon & Target OK, Shop Pay signed out) -> MUST include ONLY Shop Pay, excluding Amazon & Target
+  const partialAuthed = computeQuickActionStores({
+    state: { receiptCount: 0 },
+    orphanCharges: [
+      {
+        platform: "amazon",
+        storeLabel: "Amazon Orders",
+        storeUrl: signinUrls.amazon,
+        reason: "0 Amazon Orders receipts loaded",
+      },
+      {
+        platform: "target",
+        storeLabel: "Target Orders",
+        storeUrl: signinUrls.target,
+        reason: "0 Target Orders receipts loaded",
+      },
+      {
+        platform: "shop_app",
+        storeLabel: "Shop Pay Orders",
+        storeUrl: signinUrls.shop_app,
+        reason: "0 Shop Pay Orders receipts loaded",
+      },
+    ],
+    retailerChecks: [
+      { id: "amazon", displayName: "Amazon", authenticated: true },
+      { id: "target", displayName: "Target & Target Circle", authenticated: true },
+      { id: "shop_app", displayName: "Shop Pay (Shopify DTC)", authenticated: false },
+    ],
+    signinUrls,
+  });
+    assert.equal(partialAuthed.length, 1);
+    assert.equal(partialAuthed[0].id, "shop_app");
+    assert.equal(partialAuthed[0].url, "https://shop.com/orders");
+
+    // 3. Before session checks complete (retailerChecks === []), never flash sign-in buttons
+    assert.deepEqual(
+      computeQuickActionStores({
+        state: { receiptCount: 0 },
+        orphanCharges: [{ storeUrl: signinUrls.amazon, reason: "0 Amazon Orders receipts loaded" }],
+        retailerChecks: [],
+        signinUrls,
+      }),
+      []
+    );
+
+    // 4. Legacy cached orphanCharges without `platform` field still exclude logged-in sites by URL
+    assert.deepEqual(
+      computeQuickActionStores({
+        state: { receiptCount: 2 },
+        orphanCharges: [{ storeUrl: signinUrls.amazon, reason: "0 Amazon Orders receipts loaded" }],
+        retailerChecks: [{ id: "amazon", displayName: "Amazon", authenticated: true }],
+        signinUrls,
+      }),
+      []
+    );
+  });
+
+test("v2.2.2 Amazon Safari fixes: >60KB sign-in page detection, quoted `>` in htmlParser, payment-swipe receipt synthesis, and accurate orphan reason", async () => {
+  // 1. parseLightweightHtml handles `>` inside quoted JSON attributes without breaking child tree
+  const trickyHtml = `
+    <div class="order-card" data-a-state='{"expr":"a > b && c > d"}'>
+      <span class="val">113-5555555-7777777</span>
+    </div>
+  `;
+  const doc = parseLightweightHtml(trickyHtml);
+  assert.equal(doc.querySelector(".order-card .val")?.textContent, "113-5555555-7777777");
+
+  // 2. Direct fetch returning 200 OK with >65KB <head> before <form name="signIn"> MUST fall back to AMAZON_FETCH_PROXY
+  const prevBrowser = globalThis.browser;
+  const origFetch = globalThis.fetch;
+  try {
+    const giantHeadPadding = "<!-- pad -->".repeat(6000); // > 72KB before sign-in form
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      url: "https://www.amazon.com/your-orders/orders",
+      text: async () => `<html><head>${giantHeadPadding}</head><body><form name="signIn"></form></body></html>`,
+    });
+
+    globalThis.browser = {
+      tabs: {
+        query: async () => [{ id: 12, url: "https://www.amazon.com/your-orders/orders" }],
+        sendMessage: async (_tabId, msg) => {
+          if (msg.type === "AMAZON_FETCH_PROXY") {
+            return {
+              ok: true,
+              status: 200,
+              parsedOrders: [
+                {
+                  orderId: "113-8888888-9999999",
+                  orderDateStr: "November 28, 2026",
+                  totalAmount: 36.12,
+                  giftCardAmount: null,
+                  tip: null,
+                  items: [{ title: "Chemex Pour-Over Carafe", unitPrice: 36.12, quantity: 1 }],
+                },
+              ],
+              html: "<div>113-8888888-9999999</div>",
+            };
+          }
+          return null;
+        },
+      },
+      storage: { local: { set: async () => {} } },
+    };
+
+    const client = new AmazonClient();
+    const orders = await client.fetchRecentOrders({ lookbackDays: 60, includeDigital: false });
+    assert.equal(orders.length, 1);
+    assert.equal(orders[0].orderId, "113-8888888-9999999");
+    assert.equal(orders[0].totalAmount, 36.12);
+  } finally {
+    globalThis.browser = prevBrowser;
+    globalThis.fetch = origFetch;
+  }
+
+  // 3. Payment-swipe synthesis when `/your-orders/orders` returns 0 cards
+  const amzConn = new AmazonConnector();
+  amzConn.client.fetchRecentOrders = async () => [];
+  amzConn.client.fetchPaymentsFeed = async () => [
+    {
+      orderId: "112-2222222-3333333",
+      amount: 44.20,
+      isRefund: false,
+      date: new Date(),
+      last4: "4242",
+      cardBrand: "Visa",
+    },
+  ];
+  amzConn.client.fetchOrderInvoiceDetails = async () => ({
+    orderId: "112-2222222-3333333",
+    totalAmount: 44.20,
+    items: [new NormalizedItem({ name: "Aeropress Filters", unitPrice: 44.20, quantity: 1 })],
+    swipes: [],
+  });
+  const synthesized = await amzConn.fetchRecentReceipts({ lookbackDays: 60 });
+  assert.equal(synthesized.length, 1);
+  assert.equal(synthesized[0].orderId, "112-2222222-3333333");
+  assert.equal(synthesized[0].items[0].name, "Aeropress Filters");
+
+  // 4. Authenticated retailer with 0 receipts does NOT tell user to sign in
+  const orphanRes = findClosestCandidates(
+    [],
+    [new Transaction({ id: "tx-amz-1", date: "2026-11-28", amount: -19.99, merchant: "Amazon" })],
+    new Set(),
+    new Set(),
+    {},
+    50,
+    new Set(["amazon"])
+  );
+  assert.doesNotMatch(orphanRes.orphanCharges[0].reason, /sign in to/i);
+});
+
+
 
 
 

@@ -102,8 +102,12 @@ export class CostcoConnector extends BaseConnector {
         }
       }
 
-      const resp = await fetch(`${this.baseUrl}/OrderStatusView`, { credentials: "include" });
-      const ok = resp.ok && !resp.url?.includes("/LogonForm");
+      const resp = await this._fetchWithTabProxy(
+        `${this.baseUrl}/OrderStatusView`,
+        {},
+        { loginUrlSubstring: "/LogonForm" }
+      );
+      const ok = Boolean(resp?.ok) && !resp.url?.includes("/LogonForm");
       return {
         authenticated: ok,
         userIdentifier: ok ? "Costco Session Active" : undefined,
@@ -164,46 +168,60 @@ export class CostcoConnector extends BaseConnector {
     return out;
   }
 
-  async fetchRecentReceipts({ lookbackDays = 60 }) {
+  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null }) {
     const receipts = [];
     const end = new Date();
     const start = new Date();
     start.setDate(end.getDate() - lookbackDays);
     const fmt = d => `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}/${d.getFullYear()}`;
+    onProgress?.(`Costco: querying warehouse & online orders (${fmt(start)} – ${fmt(end)})...`);
 
     try {
-      // 1. Try Costco GraphQL API (warehouse in-store receipts + online orders)
+      // 1. Try Costco GraphQL API (warehouse in-store receipts + online orders, chunked by 365d for 1-5yr lookbacks)
       const idToken = await this._getIdToken();
       if (idToken) {
         try {
-          const gqlResp = await fetch(COSTCO_GQL_URL, {
-            method: "POST",
-            credentials: "include",
-            headers: {
-              "Accept": "application/json",
-              "Content-Type": "application/json",
-              "costco-x-authorization": `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({
-              query: COSTCO_RECEIPTS_GQL,
-              variables: { startDate: fmt(start), endDate: fmt(end) },
-            }),
-          });
-          if (gqlResp.ok) {
-            const gqlJson = await gqlResp.json();
-            const whReceipts = gqlJson?.data?.receiptsWithCounts?.receipts || [];
-            const onlineOrders = gqlJson?.data?.getOnlineOrders?.bcOrders || [];
-            receipts.push(...this._normalizeRawOrders([...whReceipts, ...onlineOrders]));
+          let windowEnd = new Date(end);
+          while (windowEnd > start) {
+            const windowStart = new Date(windowEnd);
+            windowStart.setDate(windowStart.getDate() - 365);
+            const effectiveStart = windowStart < start ? start : windowStart;
+
+            const gqlResp = await this._fetchWithTabProxy(
+              COSTCO_GQL_URL,
+              {
+                method: "POST",
+                headers: {
+                  "Accept": "application/json",
+                  "Content-Type": "application/json",
+                  "costco-x-authorization": `Bearer ${idToken}`,
+                },
+                body: JSON.stringify({
+                  query: COSTCO_RECEIPTS_GQL,
+                  variables: { startDate: fmt(effectiveStart), endDate: fmt(windowEnd) },
+                }),
+              },
+              { loginUrlSubstring: "/LogonForm" }
+            );
+            if (gqlResp.ok) {
+              const gqlJson = await gqlResp.json();
+              const whReceipts = gqlJson?.data?.receiptsWithCounts?.receipts || [];
+              const onlineOrders = gqlJson?.data?.getOnlineOrders?.bcOrders || [];
+              receipts.push(...this._normalizeRawOrders([...whReceipts, ...onlineOrders]));
+            }
+            windowEnd = new Date(effectiveStart);
+            windowEnd.setDate(windowEnd.getDate() - 1);
           }
         } catch (_) {}
       }
 
       // 2. Fallback to /AjaxOrderHistoryLookupView (JSON or server-rendered HTML)
       if (receipts.length === 0) {
-        const resp = await fetch(`${this.baseUrl}/AjaxOrderHistoryLookupView`, {
-          credentials: "include",
-          headers: { "Accept": "application/json, text/html" }
-        });
+        const resp = await this._fetchWithTabProxy(
+          `${this.baseUrl}/AjaxOrderHistoryLookupView`,
+          { headers: { "Accept": "application/json, text/html" } },
+          { loginUrlSubstring: "/LogonForm" }
+        );
         if (resp.ok && !resp.url?.includes("/LogonForm")) {
           const contentType = resp.headers?.get?.("content-type") || "";
           if (contentType.includes("application/json")) {

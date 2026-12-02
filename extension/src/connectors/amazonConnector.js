@@ -6,7 +6,7 @@
 
 import { BaseConnector } from "./baseConnector.js";
 import { AmazonClient } from "../clients/amazonClient.js";
-import { NormalizedReceipt } from "../engine/models.js";
+import { NormalizedReceipt, NormalizedItem } from "../engine/models.js";
 
 export class AmazonConnector extends BaseConnector {
   constructor() {
@@ -39,14 +39,15 @@ export class AmazonConnector extends BaseConnector {
     };
   }
 
-  async fetchRecentReceipts({ lookbackDays = 60 }) {
+  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null }) {
     const [ordersRes, paymentsRes] = await Promise.allSettled([
-      this.client.fetchRecentOrders({ lookbackDays }),
-      this.client.fetchPaymentsFeed(),
+      this.client.fetchRecentOrders({ lookbackDays, onProgress }),
+      this.client.fetchPaymentsFeed({ onProgress }),
     ]);
 
     const rawOrders = ordersRes.status === "fulfilled" ? ordersRes.value : [];
     const paymentSwipes = paymentsRes.status === "fulfilled" ? paymentsRes.value : [];
+    onProgress?.(`Amazon: correlating ${rawOrders.length} order(s) with ${paymentSwipes.length} payment settlement swipe(s)...`);
 
     // Index actual card charges and refunds by Amazon Order ID
     const chargesByOrderId = new Map();
@@ -66,35 +67,125 @@ export class AmazonConnector extends BaseConnector {
 
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - lookbackDays);
+    const inWindowOrders = rawOrders.filter(o => o.orderDate && o.orderDate >= cutoff);
+    const seenOrderIds = new Set(inWindowOrders.map(o => o.orderId));
 
-    return rawOrders
-      .filter(o => o.orderDate && o.orderDate >= cutoff)
-      .map(o => {
+    // Synthesize stub orders from `/cpe/yourpayments/transactions` swipes for any in-window orderId
+    // that wasn't returned on `/your-orders/orders` (e.g. Whole Foods, Fresh, digital, or SPA-hydrated pages)
+    for (const [orderId, swipes] of chargesByOrderId.entries()) {
+      if (seenOrderIds.has(orderId)) continue;
+      const datedSwipe = swipes.find(s => s.date instanceof Date && !isNaN(s.date.getTime()));
+      const effectiveDate = datedSwipe ? datedSwipe.date : (inWindowOrders.length === 0 ? new Date() : null);
+      if (!effectiveDate || effectiveDate < cutoff) continue;
+
+      const sumAmt = Math.round(swipes.reduce((acc, s) => acc + s.amount, 0) * 100) / 100;
+      seenOrderIds.add(orderId);
+      inWindowOrders.push({
+        orderId,
+        orderDate: effectiveDate,
+        totalAmount: sumAmt,
+        items: [],
+      });
+    }
+    for (const [orderId, refAmt] of refundsByOrderId.entries()) {
+      if (seenOrderIds.has(orderId)) continue;
+      const refundSwipe = paymentSwipes.find(s => s.orderId === orderId && s.isRefund);
+      const effectiveDate =
+        refundSwipe?.date instanceof Date && !isNaN(refundSwipe.date.getTime())
+          ? refundSwipe.date
+          : (inWindowOrders.length === 0 ? new Date() : null);
+      if (!effectiveDate || effectiveDate < cutoff) continue;
+
+      seenOrderIds.add(orderId);
+      inWindowOrders.push({
+        orderId,
+        orderDate: effectiveDate,
+        totalAmount: refAmt,
+        refundAmount: refAmt,
+        items: [],
+      });
+    }
+
+    // Lazily enrich multi-item or missing-price orders via Amazon's printable order summary
+    const needsInvoice = inWindowOrders
+      .filter(
+        o =>
+          o.orderId &&
+          typeof this.client.fetchOrderInvoiceDetails === "function" &&
+          (o.totalAmount === null ||
+            !o.items ||
+            o.items.length === 0 ||
+            (o.items.length > 1 && o.items.some(i => i.unitPrice === null)))
+      )
+      .slice(0, 30);
+
+    const invoiceByOrderId = new Map();
+    if (needsInvoice.length > 0) {
+      onProgress?.(`Amazon: loading itemized invoice prices for ${needsInvoice.length} multi-item order(s)...`);
+      const concurrency = 4;
+      for (let i = 0; i < needsInvoice.length; i += concurrency) {
+        const batch = needsInvoice.slice(i, i + concurrency);
+        await Promise.all(
+          batch.map(async (ord) => {
+            try {
+              const inv = await this.client.fetchOrderInvoiceDetails(ord.orderId);
+              if (inv) {
+                invoiceByOrderId.set(ord.orderId, inv);
+                if (!chargesByOrderId.has(ord.orderId) && Array.isArray(inv.swipes) && inv.swipes.length > 0) {
+                  chargesByOrderId.set(ord.orderId, inv.swipes);
+                }
+              }
+            } catch (_) {}
+          })
+        );
+      }
+    }
+
+    return inWindowOrders.map(o => {
+        const inv = invoiceByOrderId.get(o.orderId) || null;
+        const effectiveTotal = o.totalAmount ?? inv?.totalAmount ?? null;
+        const effectiveItems =
+          inv?.items?.length > 0 &&
+          (!o.items || o.items.length === 0 || o.items.some(i => i.unitPrice === null))
+            ? inv.items
+            : o.items && o.items.length > 0
+              ? o.items
+              : [new NormalizedItem({ name: `Amazon Order #${o.orderId}`, unitPrice: effectiveTotal })];
+
         const swipes = chargesByOrderId.get(o.orderId) || [];
         const swipeTotal =
           swipes.length > 0
             ? Math.round(swipes.reduce((acc, s) => acc + s.amount, 0) * 100) / 100
             : null;
 
-        // If payment feed shows a single net charge smaller than invoice total (e.g. gift card/points applied)
+        // If payment feed or printable invoice shows a single net charge smaller than invoice total
         let netChargedAmount = o.netChargedAmount ?? null;
-        let giftCardAmount = o.giftCardAmount ?? null;
+        let giftCardAmount = o.giftCardAmount ?? inv?.giftCardAmount ?? null;
         if (
           swipes.length === 1 &&
           swipeTotal !== null &&
-          o.totalAmount !== null &&
+          effectiveTotal !== null &&
           swipeTotal > 0 &&
-          swipeTotal < o.totalAmount - 0.01
+          swipeTotal < effectiveTotal - 0.01
         ) {
           netChargedAmount = swipeTotal;
           if (!giftCardAmount) {
-            giftCardAmount = Math.round((o.totalAmount - swipeTotal) * 100) / 100;
+            giftCardAmount = Math.round((effectiveTotal - swipeTotal) * 100) / 100;
           }
+        } else if (
+          netChargedAmount === null &&
+          effectiveTotal !== null &&
+          giftCardAmount !== null &&
+          giftCardAmount > 0 &&
+          effectiveTotal > giftCardAmount
+        ) {
+          netChargedAmount = Math.round((effectiveTotal - giftCardAmount) * 100) / 100;
         }
 
         const firstCardSwipe = swipes.find(s => s.last4);
         const paymentMethod =
           o.paymentMethod ||
+          inv?.paymentMethod ||
           (firstCardSwipe
             ? { cardBrand: firstCardSwipe.cardBrand || undefined, last4: firstCardSwipe.last4 }
             : null);
@@ -116,14 +207,17 @@ export class AmazonConnector extends BaseConnector {
           merchantName: "Amazon",
           orderId: o.orderId,
           orderDate: o.orderDate,
-          totalAmount: o.totalAmount,
+          totalAmount: effectiveTotal,
+          subtotal: o.subtotal ?? inv?.subtotal ?? null,
+          tax: o.tax ?? inv?.tax ?? null,
+          shipping: o.shipping ?? inv?.shipping ?? null,
           giftCardAmount,
           netChargedAmount,
-          tip: o.tip ?? null,
+          tip: o.tip ?? inv?.tip ?? null,
           refundAmount,
           paymentMethod,
           shipments,
-          lineItems: o.items,
+          lineItems: effectiveItems,
           orderUrl: o.orderUrl,
         });
       });

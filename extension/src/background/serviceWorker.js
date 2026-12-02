@@ -23,7 +23,7 @@ const CONNECTOR_PATTERNS = {
   amazon: ["amazon", "amzn", "prime video", "kindle", "audible", "whole foods", "amazon fresh", "aws"],
   target: ["target", "target.com", "tgt", "target circle", "target store", "target t-", "shipt"],
   shop_app: [
-    "shop pay", "shopify", "shop.app", "sp *", "sp ", "quince", "vuori", "allbirds", "brooklinen",
+    "shop pay", "shopify", "shop.com", "shop.app", "sp *", "sp ", "quince", "vuori", "allbirds", "brooklinen",
     "glossier", "oura", "cotopaxi", "ruggable", "rothys", "blueland", "gymshark",
     "bombas", "chubbies", "caraway", "our place"
   ],
@@ -32,6 +32,9 @@ const CONNECTOR_PATTERNS = {
 };
 
 let activeScanPromise = null;
+let activeScanGeneration = 0;
+let activeScanStartedAt = null;
+let activeScanLog = [];
 
 browserAPI?.runtime?.onInstalled?.addListener(async (details) => {
   if (details.reason === "install") {
@@ -63,11 +66,45 @@ if (browserAPI?.alarms) {
 browserAPI?.runtime?.onMessage?.addListener((message, _sender, sendResponse) => {
   if (message?.type === "UPDATE_BADGE") {
     const run = async () => {
+      let count = null;
       if (typeof message.count === "number") {
-        setBadge(message.count);
+        count = message.count;
+        setBadge(count, message.lookbackDays ?? null);
       } else {
-        await updateBadge();
+        count = await updateBadge();
       }
+      return { ok: true, count };
+    };
+    if (typeof globalThis.browser !== "undefined") {
+      return run();
+    }
+    run().then(res => sendResponse?.(res));
+    return true;
+  }
+
+  if (message?.type === "GET_SCAN_STATUS") {
+    const res = {
+      ok: true,
+      inProgress: Boolean(activeScanPromise),
+      startedAt: activeScanStartedAt,
+      verboseLog: activeScanLog.slice(-60),
+    };
+    if (typeof globalThis.browser !== "undefined") {
+      return Promise.resolve(res);
+    }
+    sendResponse?.(res);
+    return false;
+  }
+
+  if (message?.type === "CANCEL_SCAN") {
+    const run = async () => {
+      activeScanGeneration += 1;
+      activeScanPromise = null;
+      activeScanStartedAt = null;
+      activeScanLog = [];
+      try {
+        await browserAPI?.storage?.local?.remove?.("last_scan_state");
+      } catch (_) {}
       return { ok: true };
     };
     if (typeof globalThis.browser !== "undefined") {
@@ -116,7 +153,7 @@ async function saveScanStateSafely(state) {
     let toStore = state;
     const serialized = JSON.stringify(state);
     if (serialized.length > MAX_SCAN_CACHE_CHARS) {
-      toStore = { ...state, matches: [], cacheTruncated: true };
+      toStore = { ...state, matches: [], nearMatches: [], unmatchedReceipts: [], cacheTruncated: true };
     }
     await browserAPI.storage.local.remove?.("last_scan_state").catch?.(() => {});
     await browserAPI.storage.local.set({ last_scan_state: toStore });
@@ -135,10 +172,34 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
     return activeScanPromise;
   }
 
+  const myGen = ++activeScanGeneration;
+  const startedAt = Date.now();
+  activeScanStartedAt = startedAt;
+  activeScanLog = [];
+  const appendLog = (msg) => {
+    if (myGen !== activeScanGeneration) return;
+    const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+    const line = `[${elapsed}s] ${msg}`;
+    activeScanLog.push(line);
+    if (activeScanLog.length > 60) activeScanLog = activeScanLog.slice(-60);
+    try {
+      browserAPI?.runtime
+        ?.sendMessage?.({
+          type: "SCAN_PROGRESS",
+          message: msg,
+          line,
+          verboseLog: activeScanLog.slice(-60),
+        })
+        ?.catch?.(() => {});
+    } catch (_) {}
+  };
+
   activeScanPromise = (async () => {
+    appendLog(`Background scan started (lookback: ${lookbackDays}d, tolerance: ±$${Number(tolerance).toFixed(2)}).`);
     await saveScanStateSafely({
       inProgress: true,
-      startedAt: Date.now(),
+      startedAt,
+      verboseLog: activeScanLog.slice(-60),
     });
 
     try {
@@ -150,8 +211,11 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
       if (!monarchClient.token) {
         await monarchClient.autoDetectToken();
       }
+      if (myGen !== activeScanGeneration) return { cancelled: true };
 
-      const receipts = await registry.fetchAllReceipts({ lookbackDays });
+      const receipts = await registry.fetchAllReceipts({ lookbackDays, onProgress: appendLog });
+      if (myGen !== activeScanGeneration) return { cancelled: true };
+
       const basePatterns = await registry.getActiveMerchantPatterns();
       const discoveredMerchants = receipts
         .map(r => (r.merchantName || "").toLowerCase().trim())
@@ -161,9 +225,13 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
       const transactions = await monarchClient.fetchUntaggedRetailTransactions({
         daysBack: lookbackDays,
         merchantPatterns: patterns,
+        onProgress: appendLog,
       });
+      if (myGen !== activeScanGeneration) return { cancelled: true };
 
-      setBadge(transactions.length);
+      setBadge(transactions.length, lookbackDays);
+      appendLog(`Monarch: ${transactions.length} untagged retail charge(s) match active merchant patterns.`);
+      appendLog("Matcher: running Tier 1–4 reconciliation + closest near-match analysis...");
 
       const tier1 = matchDirect(receipts, transactions, tolerance, 14, learnedRules);
       const tier2 = matchSplitShipments(
@@ -200,13 +268,37 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
         ...tierRefund.matches,
       ];
 
+      const activeConnectors = await registry.getActiveConnectors();
+      const authChecks = await Promise.all(
+        activeConnectors.map(async c => {
+          try {
+            const st = await c.checkAuthStatus();
+            return st?.authenticated ? c.id : null;
+          } catch (_) {
+            return null;
+          }
+        })
+      );
+      const authedPlatforms = new Set(authChecks.filter(Boolean));
+
       const closest = findClosestCandidates(
         receipts,
         transactions,
         tierRefund.matchedOrderIds,
         tierRefund.matchedTxIds,
         learnedRules,
-        15
+        50,
+        authedPlatforms
+      );
+
+      const unmatchedReceipts = serializeMatchesCompact(
+        receipts
+          .filter(r => !tierRefund.matchedOrderIds.has(r.orderId))
+          .slice(0, 150)
+      );
+
+      appendLog(
+        `Result: ${tier1.matches.length} direct, ${tier2.matches.length} split, ${tierTip.matches.length} tip, ${tierRefund.matches.length} refund, ${closest.nearMatches.length} near-match, ${closest.orphanCharges.length} unmatched.`
       );
 
       const state = {
@@ -224,24 +316,32 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
           near: closest.nearMatches.length,
           orphan: closest.orphanCharges.length,
         },
+        verboseLog: activeScanLog.slice(-60),
         matches: serializeMatchesCompact(allMatches),
         nearMatches: serializeMatchesCompact(closest.nearMatches),
         orphanCharges: closest.orphanCharges,
+        unmatchedReceipts,
       };
 
+      if (myGen !== activeScanGeneration) return { cancelled: true };
       await saveScanStateSafely(state);
       return state;
     } catch (err) {
+      if (myGen !== activeScanGeneration) return { cancelled: true };
       const errorState = {
         inProgress: false,
         timestamp: Date.now(),
         error: err?.message || "Reconciliation scan failed",
+        verboseLog: activeScanLog.slice(-60),
         matches: [],
       };
       await saveScanStateSafely(errorState);
       throw err;
     } finally {
-      activeScanPromise = null;
+      if (myGen === activeScanGeneration) {
+        activeScanPromise = null;
+        activeScanStartedAt = null;
+      }
     }
   })();
 
@@ -317,6 +417,7 @@ async function updateBadgeAndMaybeAutoSync() {
             await monarchClient.updateTransaction({
               transactionId: tx.id,
               notes: update.notes,
+              existingNotes: tx.notes || "",
               syncTag: match.tier,
               customTag: data.custom_tag || null,
               existingTags: tx.tags,
@@ -329,6 +430,7 @@ async function updateBadgeAndMaybeAutoSync() {
             transactionId: tx.id,
             categoryId: update.categoryId,
             notes: update.notes,
+            existingNotes: tx.notes || "",
             syncTag: match.tier,
             customTag: data.custom_tag || null,
             existingTags: tx.tags,
@@ -372,22 +474,40 @@ async function updateBadge() {
       }
     }
 
-    const daysBack = data?.lookback_days || 60;
+    const daysBack = Number(data?.lookback_days || 60);
     const client = new MonarchClient(data?.monarch_token || null);
     const untagged = await client.fetchUntaggedRetailTransactions({
       daysBack,
       merchantPatterns: activePatterns,
     });
 
-    setBadge(untagged.length);
+    setBadge(untagged.length, daysBack);
+    return untagged.length;
   } catch (_) {
     // Fail silently in background
+    return null;
   }
 }
 
-function setBadge(count) {
-  if (!browserAPI?.action) return;
-  const text = count > 0 ? String(count) : "";
-  browserAPI.action.setBadgeText({ text });
-  browserAPI.action.setBadgeBackgroundColor({ color: "#e0533c" });
+function setBadge(count, lookbackDays = null) {
+  const safeCount = Math.max(0, Number(count) || 0);
+  if (browserAPI?.action) {
+    const text = safeCount > 0 ? String(safeCount) : "";
+    browserAPI.action.setBadgeText({ text });
+    browserAPI.action.setBadgeBackgroundColor({ color: "#2d6a4f" });
+    const title =
+      safeCount > 0
+        ? `Milkweed — ${safeCount} untagged retail ${safeCount === 1 ? "charge" : "charges"} in Monarch`
+        : "Milkweed — All retail charges tagged in Monarch";
+    browserAPI.action.setTitle?.({ title });
+  }
+  browserAPI?.storage?.local
+    ?.set?.({
+      last_badge_state: {
+        count: safeCount,
+        lookbackDays: lookbackDays ? Number(lookbackDays) : null,
+        updatedAt: Date.now(),
+      },
+    })
+    ?.catch?.(() => {});
 }

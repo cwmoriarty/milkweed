@@ -70,9 +70,13 @@ export class TargetConnector extends BaseConnector {
         }
       }
 
-      // Fallback: Ping Target orders endpoint with credentials included
-      const resp = await fetch(`${this.baseUrl}/orders`, { credentials: "include" });
-      const ok = resp.ok && !resp.url?.includes("/login");
+      // Fallback: Ping Target orders endpoint with credentials / Safari tab proxy
+      const resp = await this._fetchWithTabProxy(
+        `${this.baseUrl}/orders`,
+        {},
+        { loginUrlSubstring: "/login" }
+      );
+      const ok = Boolean(resp?.ok) && !resp.url?.includes("/login");
       return {
         authenticated: ok,
         userIdentifier: ok ? "Target Session" : undefined,
@@ -82,7 +86,7 @@ export class TargetConnector extends BaseConnector {
     }
   }
 
-  async fetchRecentReceipts({ lookbackDays = 60 }) {
+  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null }) {
     const receipts = [];
     const seenIds = new Set();
 
@@ -93,18 +97,27 @@ export class TargetConnector extends BaseConnector {
     };
 
     try {
+      const cutoff = new Date();
+      cutoff.setDate(cutoff.getDate() - lookbackDays);
+      const maxPages = lookbackDays > 1095 ? 20 : lookbackDays > 365 ? 10 : lookbackDays > 90 ? 5 : 1;
+      onProgress?.(`Target: checking online & Target Circle receipts (up to ${maxPages} page(s))...`);
+
       // 1. Live Target Order Aggregations API (online + Target Circle in-store receipts) when Bearer token is present
       const accessToken = await this._getAccessToken();
       if (accessToken) {
         try {
-          const apiResp = await fetch(`${TARGET_API_BASE}/guest_order_aggregations/v1?limit=25&page=0`, {
-            credentials: "include",
-            headers: {
-              "Accept": "application/json",
-              "Authorization": `Bearer ${accessToken}`,
-            },
-          });
-          if (apiResp.ok) {
+          for (let page = 0; page < maxPages; page++) {
+            const apiResp = await this._fetchWithTabProxy(
+              `${TARGET_API_BASE}/guest_order_aggregations/v1?limit=25&page=${page}`,
+              {
+                headers: {
+                  "Accept": "application/json",
+                  "Authorization": `Bearer ${accessToken}`,
+                },
+              },
+              { loginUrlSubstring: "/login" }
+            );
+            if (!apiResp.ok) break;
             const apiData = await apiResp.json();
             const aggOrders =
               apiData?.orders ||
@@ -116,33 +129,45 @@ export class TargetConnector extends BaseConnector {
               apiData?.store_orders ||
               apiData?.data?.in_store_orders ||
               [];
-            for (const o of [...aggOrders, ...storeOrders]) {
-              addReceipt(this._parseJsonOrder(o));
+            const batch = [...aggOrders, ...storeOrders];
+            if (batch.length === 0) break;
+            let reachedCutoff = false;
+            for (const o of batch) {
+              const parsed = this._parseJsonOrder(o);
+              if (parsed.orderDate && parsed.orderDate < cutoff) reachedCutoff = true;
+              addReceipt(parsed);
             }
+            if (reachedCutoff) break;
           }
         } catch (_) {}
       }
 
       // 2. Web /orders endpoint (JSON API response, embedded __TGT_DATA__, or HTML cards)
       if (receipts.length === 0) {
-        const resp = await fetch(`${this.baseUrl}/orders?page=1&limit=25`, {
-          credentials: "include",
-          headers: { "Accept": "application/json, text/html" }
-        });
-        if (resp.ok && !resp.url?.includes("/login")) {
+        for (let page = 1; page <= maxPages; page++) {
+          const resp = await this._fetchWithTabProxy(
+            `${this.baseUrl}/orders?page=${page}&limit=25`,
+            { headers: { "Accept": "application/json, text/html" } },
+            { loginUrlSubstring: "/login" }
+          );
+          if (!resp.ok || resp.url?.includes("/login")) break;
           const contentType = resp.headers?.get?.("content-type") || "";
+          let batch = [];
           if (contentType.includes("application/json")) {
             const data = await resp.json();
             const orders = data.orders || data.order_summaries || data.in_store_orders || [];
-            for (const o of orders) {
-              addReceipt(this._parseJsonOrder(o));
-            }
+            batch = orders.map(o => this._parseJsonOrder(o));
           } else {
             const html = await resp.text();
-            for (const r of this._parseHtmlOrders(html)) {
-              addReceipt(r);
-            }
+            batch = this._parseHtmlOrders(html);
           }
+          if (batch.length === 0) break;
+          let reachedCutoff = false;
+          for (const r of batch) {
+            if (r.orderDate && r.orderDate < cutoff) reachedCutoff = true;
+            addReceipt(r);
+          }
+          if (reachedCutoff) break;
         }
       }
     } catch (e) {
