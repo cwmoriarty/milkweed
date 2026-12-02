@@ -79,6 +79,7 @@ Under the **Privacy tab**, paste these plain-English justifications for each req
 | `storage` | `permissions` | Stores user reconciliation preferences (such as lookback window and matching tolerance) and pre-mutation rollback snapshots locally for the 1-click Undo feature. |
 | `cookies` | `permissions` | Reads active session cookies for Amazon, supported retail sites, and Monarch Money so the user can sync their receipts directly without entering or exposing passwords or API tokens. |
 | `alarms` | `permissions` | Schedules a periodic background check (every 60 minutes) to update the extension toolbar icon badge counter with the count of unreconciled retail charges. |
+| `scripting` | `permissions` | Injects the extension's same-origin receipt helper into already-open optional retailer tabs (such as Costco, Target, or Walmart) only after the user enables that retailer and grants host permission. |
 | `*://*.amazon.com/*` | `host_permissions` | Retrieves the user's order history, package shipment receipts, and payment transactions directly from Amazon. |
 | `*://*.monarchmoney.com/*` | `host_permissions` | Queries untagged bank transactions and submits itemized line-item notes, category updates, and transaction splits via Monarch Money. |
 | `https://api.monarchmoney.com/*` | `host_permissions` | Executes authenticated GraphQL queries and mutations against Monarch Money's API. |

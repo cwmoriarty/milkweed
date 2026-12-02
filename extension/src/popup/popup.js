@@ -82,7 +82,7 @@ const RETAILER_SIGNIN_URLS = {
   target: "https://www.target.com/orders",
   shop_app: "https://shop.com/orders",
   walmart: "https://www.walmart.com/orders",
-  costco: "https://www.costco.com/OrderStatusCmd",
+  costco: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases",
 };
 
 let lastRetailerChecks = [];
