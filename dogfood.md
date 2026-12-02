@@ -31,22 +31,22 @@ Everything runs **100% locally inside your browser**—nothing is sent to any ex
 ## 2. Sign In to Your Tabs as Usual
 
 Milkweed doesn't ask for passwords—it uses the browser tabs where you're already signed in:
-1. Open [app.monarchmoney.com](https://app.monarchmoney.com/) in a tab and make sure you're logged in.
+1. Open [app.monarch.com](https://app.monarch.com/) in a tab and make sure you're logged in.
 2. Open [amazon.com](https://www.amazon.com/) in a tab and make sure you're logged in.
-3. *(Optional)* If you also want to test **Target**, **Shop Pay** (`shop.app`), **Walmart**, or **Costco**, sign in to whichever of those sites you use.
+3. *(Optional)* If you also want to test **Target**, **Shop Pay** (`shop.com` / `shop.app`), **Walmart**, or **Costco** (`costco.com/myaccount`), sign in to whichever of those sites you use.
 
 ---
 
 ## 3. Run a Safe First Test
 
-1. **Open Milkweed**: Click the Milkweed icon in your toolbar. Both the **Monarch** and **Retailers** dots in the top-right should turn green automatically. *(If Monarch stays red, refresh your open `app.monarchmoney.com` tab once and reopen Milkweed.)*
-2. **Turn on extra stores (optional)**: Click **Settings & Retail Sources** near the bottom and check Target, Shop Pay, Walmart, or Costco. Your browser will ask permission for only the stores you check.
+1. **Open Milkweed**: Click the Milkweed icon in your toolbar. Both the **Monarch** and **Retailers** dots in the top header should turn green automatically. *(If Monarch stays red, refresh your open `app.monarch.com` tab once and reopen Milkweed.)*
+2. **Turn on extra stores (optional)**: Click **Retailers** in the top header and check Target, Shop Pay, Walmart, or Costco. Your browser will ask permission for only the stores you check.
 3. **Scan without changing anything**:
-   * Set **Lookback** to `30 days` (or `60 days`) and click **Scan receipts**.
+   * Set **Lookback** to `30 days` (or `60 days`, up to `5 years`) and click **Scan receipts**. Scans continue in the background even if you close the popup.
    * Nothing in Monarch is modified during a scan—this just builds a preview table.
 4. **Inspect a match**:
-   * Click any row (or the `›` arrow) to open the item drawer and check that the items, prices, and suggested categories look right.
-   * Try changing a category dropdown if you prefer a different Monarch category.
+   * Click any row (or the `›` arrow) to open the item drawer, inspect per-item categories or split preview amounts, and edit the Monarch transaction note if desired.
+   * On unmatched bank charges at the bottom, use **Match…** to link a receipt manually or **Ignore** to hide non-receipt charges.
 5. **Try syncing 1–2 orders & test Undo**:
    * Uncheck the top-left "Select all" box, then check **just 1 or 2 orders** to start.
    * Click **Apply matches**, then click **View ↗** next to the synced row to see the itemized notes and split categories live in Monarch!
