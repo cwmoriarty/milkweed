@@ -7,6 +7,7 @@
 import { BaseConnector } from "./baseConnector.js";
 import { NormalizedReceipt, NormalizedItem } from "../engine/models.js";
 import { parseHtmlDocument } from "../utils/htmlParser.js";
+import { logDiag, throwIfAborted } from "../utils/diag.js";
 
 const WALMART_PURCHASE_HISTORY_GQL = `
   query PurchaseHistory($limit: Int!) {
@@ -111,12 +112,12 @@ export class WalmartConnector extends BaseConnector {
           parsed?.props?.pageProps?.orders ||
           []
         );
-      } catch (_) {}
+      } catch (e) { logDiag("walmartConnector:115", e); }
     }
     return [];
   }
 
-  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null }) {
+  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
     const receipts = [];
     let orders = [];
 
@@ -124,6 +125,7 @@ export class WalmartConnector extends BaseConnector {
     onProgress?.(`Walmart: querying purchase history (limit ${orderLimit})...`);
 
     try {
+      throwIfAborted(signal);
       // 1. Try Walmart Orchestra PurchaseHistory GraphQL / REST endpoint
       const resp = await this._fetchWithTabProxy(
         `${this.baseUrl}/orchestra/cph/graphql/PurchaseHistory`,
@@ -156,6 +158,7 @@ export class WalmartConnector extends BaseConnector {
 
       // 2. Fallback to /orders SSR page (__NEXT_DATA__) or /orchestra/orders JSON
       if (orders.length === 0) {
+        throwIfAborted(signal);
         const fallbackResp = await this._fetchWithTabProxy(
           `${this.baseUrl}/orders`,
           { headers: { "Accept": "application/json, text/html" } },
@@ -193,7 +196,7 @@ export class WalmartConnector extends BaseConnector {
               ? Math.round((totalAmount - giftCardAmount) * 100) / 100
               : null;
 
-        const orderDate = o.orderDate || o.createdDate || new Date().toISOString();
+        const orderDate = o.orderDate || o.createdDate || null;
         const orderId = String(o.orderId || o.receiptId || o.id || Date.now());
 
         receipts.push(new NormalizedReceipt({

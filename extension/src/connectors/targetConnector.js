@@ -7,6 +7,7 @@
 import { BaseConnector } from "./baseConnector.js";
 import { NormalizedReceipt, NormalizedItem, parseValidDate } from "../engine/models.js";
 import { parseHtmlDocument } from "../utils/htmlParser.js";
+import { logDiag, throwIfAborted } from "../utils/diag.js";
 
 const TARGET_API_BASE = "https://api.target.com";
 
@@ -48,7 +49,7 @@ export class TargetConnector extends BaseConnector {
           return c.value;
         }
       }
-    } catch (_) {}
+    } catch (e) { logDiag("targetConnector:52", e); }
     return null;
   }
 
@@ -86,7 +87,7 @@ export class TargetConnector extends BaseConnector {
     }
   }
 
-  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null }) {
+  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
     const receipts = [];
     const seenIds = new Set();
 
@@ -107,6 +108,7 @@ export class TargetConnector extends BaseConnector {
       if (accessToken) {
         try {
           for (let page = 0; page < maxPages; page++) {
+            throwIfAborted(signal);
             const apiResp = await this._fetchWithTabProxy(
               `${TARGET_API_BASE}/guest_order_aggregations/v1?limit=25&page=${page}`,
               {
@@ -139,12 +141,13 @@ export class TargetConnector extends BaseConnector {
             }
             if (reachedCutoff) break;
           }
-        } catch (_) {}
+        } catch (e) { logDiag("targetConnector:144", e); }
       }
 
       // 2. Web /orders endpoint (JSON API response, embedded __TGT_DATA__, or HTML cards)
       if (receipts.length === 0) {
         for (let page = 1; page <= maxPages; page++) {
+          throwIfAborted(signal);
           const resp = await this._fetchWithTabProxy(
             `${this.baseUrl}/orders?page=${page}&limit=25`,
             { headers: { "Accept": "application/json, text/html" } },
@@ -222,7 +225,7 @@ export class TargetConnector extends BaseConnector {
       sourcePlatform: "target",
       merchantName: "Target",
       orderId,
-      orderDate: o.placed_date || o.transaction_date || o.created_at || new Date().toISOString(),
+      orderDate: o.placed_date || o.transaction_date || o.created_at || null,
       totalAmount,
       subtotal: o.subtotal != null ? Number(o.subtotal) : null,
       tax: o.tax_amount != null ? Number(o.tax_amount) : null,
@@ -258,7 +261,7 @@ export class TargetConnector extends BaseConnector {
           receipts.push(this._parseJsonOrder(o));
         }
         if (receipts.length > 0) return receipts;
-      } catch (_) {}
+      } catch (e) { logDiag("targetConnector:264", e); }
     }
 
     // HTML fallback parsing
@@ -268,7 +271,7 @@ export class TargetConnector extends BaseConnector {
       const orderId = orderIdEl?.textContent.replace(/[^0-9A-Za-z-]/g, "") || String(Date.now());
 
       const dateEl = card.querySelector("[data-test='order-date'], .order-date, time");
-      const parsedDate = parseValidDate(dateEl?.getAttribute?.("datetime") || dateEl?.textContent?.trim()) || new Date();
+      const parsedDate = parseValidDate(dateEl?.getAttribute?.("datetime") || dateEl?.textContent?.trim());
 
       const totalEl = card.querySelector("[data-test='order-total'], .order-total");
       const totalMatch = totalEl?.textContent.match(/\$([0-9]{1,3}(?:,[0-9]{3})*(?:\.\d{2})?)/);

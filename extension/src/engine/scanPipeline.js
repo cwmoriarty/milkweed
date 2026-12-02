@@ -1,0 +1,155 @@
+/**
+ * Shared reconciliation scan pipeline.
+ * Used by the background service worker (normal path) and the popup (fallback when the
+ * service worker is unavailable) so both produce identical results.
+ *
+ * Steps: fetch receipts -> fetch untagged Monarch charges -> Tier 1–4 matching ->
+ * closest near-match / unmatched analysis -> compact, storage-safe scan state.
+ */
+
+import {
+  matchDirect,
+  matchSplitShipments,
+  matchDeliveryTips,
+  matchRefunds,
+  findClosestCandidates,
+} from "./matcher.js";
+import { throwIfAborted, logDiag } from "../utils/diag.js";
+
+const AUTH_STATE_MAX_AGE_MS = 30 * 60 * 1000;
+
+function stripBulkyFields(key, value) {
+  if (key === "rawData" || key === "rawHtml" || key === "raw") return undefined;
+  return value;
+}
+
+/**
+ * Deep-copy a value for storage, dropping bulky raw payload fields.
+ */
+export function serializeCompact(value) {
+  return JSON.parse(JSON.stringify(value ?? [], stripBulkyFields));
+}
+
+/**
+ * Read retailer platforms that the popup recently confirmed as signed in
+ * (stored by popup `checkSessions()` as `retailer_auth_state`).
+ */
+export async function getRecentAuthedPlatforms(maxAgeMs = AUTH_STATE_MAX_AGE_MS) {
+  const api = globalThis.browser || globalThis.chrome;
+  try {
+    const data = await api?.storage?.local?.get?.("retailer_auth_state");
+    const st = data?.retailer_auth_state;
+    if (st && Array.isArray(st.authed) && Date.now() - Number(st.checkedAt || 0) < maxAgeMs) {
+      return new Set(st.authed);
+    }
+  } catch (e) {
+    logDiag("scanPipeline.authState", e);
+  }
+  return new Set();
+}
+
+/**
+ * Run a full reconciliation scan.
+ * @param {Object} opts
+ * @param {import('../connectors/registry.js').ConnectorRegistry} opts.registry
+ * @param {import('../clients/monarchClient.js').MonarchClient} opts.monarchClient
+ * @param {number} opts.lookbackDays
+ * @param {number} opts.tolerance
+ * @param {Object} [opts.learnedRules]
+ * @param {(msg: string) => void} [opts.onProgress]
+ * @param {AbortSignal} [opts.signal]
+ * @param {Set<string>|string[]} [opts.authedPlatforms] - Platforms known to be signed in
+ * @param {(count: number) => void} [opts.onUntaggedCount] - Called once untagged charges are known
+ * @returns {Promise<{state: Object, matches: Array, nearMatches: Array, orphanCharges: Array, unmatchedReceipts: Array}>}
+ */
+export async function runReconciliationScan({
+  registry,
+  monarchClient,
+  lookbackDays = 60,
+  tolerance = 0.01,
+  learnedRules = {},
+  onProgress = null,
+  signal = null,
+  authedPlatforms = null,
+  onUntaggedCount = null,
+} = {}) {
+  throwIfAborted(signal);
+  const receipts = await registry.fetchAllReceipts({ lookbackDays, onProgress, signal });
+  throwIfAborted(signal);
+
+  const basePatterns = await registry.getActiveMerchantPatterns();
+  const discoveredMerchants = receipts
+    .map(r => (r.merchantName || "").toLowerCase().trim())
+    .filter(Boolean);
+  const patterns = Array.from(new Set([...basePatterns, ...discoveredMerchants]));
+
+  const transactions = await monarchClient.fetchUntaggedRetailTransactions({
+    daysBack: lookbackDays,
+    merchantPatterns: patterns,
+    onProgress,
+    signal,
+  });
+  throwIfAborted(signal);
+
+  onUntaggedCount?.(transactions.length);
+  onProgress?.(`Monarch: ${transactions.length} untagged retail charge(s) match active merchant patterns.`);
+  onProgress?.("Matcher: running Tier 1–4 reconciliation + closest near-match analysis...");
+
+  const tier1 = matchDirect(receipts, transactions, tolerance, 14, learnedRules);
+  const tier2 = matchSplitShipments(receipts, transactions, tier1.matchedOrderIds, tier1.matchedTxIds, tolerance, 28, learnedRules);
+  const tierTip = matchDeliveryTips(receipts, transactions, tier2.matchedOrderIds, tier2.matchedTxIds, tolerance, tier1.tipConsumedOrderIds, learnedRules);
+  const tierRefund = matchRefunds(receipts, transactions, tierTip.matchedOrderIds, tierTip.matchedTxIds, tolerance, learnedRules);
+  const matches = [...tier1.matches, ...tier2.matches, ...tierTip.matches, ...tierRefund.matches];
+
+  // A platform counts as signed in if the popup confirmed it recently or it returned any receipts.
+  const authed = new Set(authedPlatforms || []);
+  for (const r of receipts) {
+    if (r?.sourcePlatform) authed.add(r.sourcePlatform);
+  }
+
+  const closest = findClosestCandidates(
+    receipts,
+    transactions,
+    tierRefund.matchedOrderIds,
+    tierRefund.matchedTxIds,
+    learnedRules,
+    50,
+    authed
+  );
+  const unmatchedReceipts = receipts.filter(r => !tierRefund.matchedOrderIds.has(r.orderId)).slice(0, 150);
+
+  onProgress?.(
+    `Result: ${tier1.matches.length} direct, ${tier2.matches.length} split, ${tierTip.matches.length} tip, ${tierRefund.matches.length} refund, ${closest.nearMatches.length} near-match, ${closest.orphanCharges.length} unmatched${closest.truncatedCount > 0 ? ` (+${closest.truncatedCount} not listed)` : ""}.`
+  );
+
+  const state = {
+    inProgress: false,
+    timestamp: Date.now(),
+    lookbackDays,
+    tolerance,
+    receiptCount: receipts.length,
+    untaggedTxCount: transactions.length,
+    transactionsTruncated: Boolean(monarchClient.lastFetchTruncated),
+    counts: {
+      direct: tier1.matches.length,
+      split: tier2.matches.length,
+      tip: tierTip.matches.length,
+      refund: tierRefund.matches.length,
+      near: closest.nearMatches.length,
+      orphan: closest.orphanCharges.length,
+    },
+    orphanTruncatedCount: closest.truncatedCount,
+    matches: serializeCompact(matches),
+    nearMatches: serializeCompact(closest.nearMatches),
+    orphanCharges: closest.orphanCharges,
+    unmatchedReceipts: serializeCompact(unmatchedReceipts),
+  };
+
+  return {
+    state,
+    matches,
+    nearMatches: closest.nearMatches,
+    orphanCharges: closest.orphanCharges,
+    unmatchedReceipts,
+  };
+}

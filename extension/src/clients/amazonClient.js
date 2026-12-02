@@ -6,6 +6,7 @@
 
 import { AmazonOrder, AmazonItem } from "../engine/models.js";
 import { parseHtmlDocument } from "../utils/htmlParser.js";
+import { logDiag, throwIfAborted } from "../utils/diag.js";
 
 function parseOrderDate(rawText) {
   if (!rawText) return null;
@@ -95,9 +96,9 @@ export class AmazonClient {
           if (res?.redirectedToSignin) {
             return { ok: false, html: "", parsedOrders: [], via: "tabProxy", redirectedToSignin: true };
           }
-        } catch (_) {}
+        } catch (e) { logDiag("amazonClient:99", e); }
       }
-    } catch (_) {}
+    } catch (e) { logDiag("amazonClient:101", e); }
     return null;
   }
 
@@ -130,7 +131,7 @@ export class AmazonClient {
       } else if (String(resp.url || "").includes("/ap/signin")) {
         directRedirected = true;
       }
-    } catch (_) {}
+    } catch (e) { logDiag("amazonClient:134", e); }
 
     // Safari strips SameSite=Lax Amazon cookies on cross-origin extension fetch();
     // proxy through any open https://www.amazon.com/* tab when available.
@@ -162,7 +163,7 @@ export class AmazonClient {
   /**
    * Fetch recent physical and digital Amazon orders across all calendar years in the lookback window.
    */
-  async fetchRecentOrders({ lookbackDays = 60, includeDigital = true, onProgress = null } = {}) {
+  async fetchRecentOrders({ lookbackDays = 60, includeDigital = true, onProgress = null, signal = null } = {}) {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - lookbackDays);
 
@@ -190,6 +191,7 @@ export class AmazonClient {
     for (const year of years) {
       let addedNewInYear = false;
       for (let page = 0; page < maxPagesPerYear; page++) {
+        throwIfAborted(signal);
         const startIndex = page * 10;
         const url = `${this.baseUrl}/your-orders/orders?timeFilter=year-${year}&startIndex=${startIndex}`;
         let pageOrders = await this._fetchOrdersPage(url, diag);
@@ -269,7 +271,7 @@ export class AmazonClient {
           }
           return new AmazonOrder({
             orderId: raw.orderId,
-            orderDate: parseOrderDate(raw.orderDateStr) || new Date(),
+            orderDate: parseOrderDate(raw.orderDateStr),
             totalAmount: raw.totalAmount,
             giftCardAmount: raw.giftCardAmount,
             tip: raw.tip,
@@ -301,7 +303,7 @@ export class AmazonClient {
 
       const cardText = card.textContent || "";
       const dateEl = card.querySelector(".order-date-invoice-item span:last-child, .order-info .order-date-invoice-item, .a-color-secondary");
-      const orderDate = parseOrderDate(dateEl?.textContent || cardText) || new Date();
+      const orderDate = parseOrderDate(dateEl?.textContent || cardText);
 
       const totalEl = card.querySelector(".yohtmlc-order-total span.value, .order-info .yohtmlc-order-total, .a-color-price");
       const totalAmount = parseMoney(totalEl?.textContent || cardText);
@@ -407,7 +409,7 @@ export class AmazonClient {
           });
         }
         if (entries.length > 0) return entries;
-      } catch (_) {}
+      } catch (e) { logDiag("amazonClient:412", e); }
     }
 
     // 2. Parse server-rendered payment portal rows
@@ -463,7 +465,7 @@ export class AmazonClient {
         if (parsed && (parsed.items.length > 0 || parsed.totalAmount !== null || parsed.swipes.length > 0)) {
           return parsed;
         }
-      } catch (_) {}
+      } catch (e) { logDiag("amazonClient:468", e); }
     }
     return null;
   }

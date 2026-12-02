@@ -7,6 +7,7 @@
 import { BaseConnector } from "./baseConnector.js";
 import { AmazonClient } from "../clients/amazonClient.js";
 import { NormalizedReceipt, NormalizedItem } from "../engine/models.js";
+import { logDiag, throwIfAborted } from "../utils/diag.js";
 
 export class AmazonConnector extends BaseConnector {
   constructor() {
@@ -39,9 +40,9 @@ export class AmazonConnector extends BaseConnector {
     };
   }
 
-  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null }) {
+  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
     const [ordersRes, paymentsRes] = await Promise.allSettled([
-      this.client.fetchRecentOrders({ lookbackDays, onProgress }),
+      this.client.fetchRecentOrders({ lookbackDays, onProgress, signal }),
       this.client.fetchPaymentsFeed({ onProgress }),
     ]);
 
@@ -68,6 +69,10 @@ export class AmazonConnector extends BaseConnector {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - lookbackDays);
     const inWindowOrders = rawOrders.filter(o => o.orderDate && o.orderDate >= cutoff);
+    const undatedCount = rawOrders.filter(o => !o.orderDate).length;
+    if (undatedCount > 0) {
+      onProgress?.(`Amazon: skipped ${undatedCount} order(s) without a readable order date.`);
+    }
     const seenOrderIds = new Set(inWindowOrders.map(o => o.orderId));
 
     // Synthesize stub orders from `/cpe/yourpayments/transactions` swipes for any in-window orderId
@@ -75,7 +80,7 @@ export class AmazonConnector extends BaseConnector {
     for (const [orderId, swipes] of chargesByOrderId.entries()) {
       if (seenOrderIds.has(orderId)) continue;
       const datedSwipe = swipes.find(s => s.date instanceof Date && !isNaN(s.date.getTime()));
-      const effectiveDate = datedSwipe ? datedSwipe.date : (inWindowOrders.length === 0 ? new Date() : null);
+      const effectiveDate = datedSwipe ? datedSwipe.date : null;
       if (!effectiveDate || effectiveDate < cutoff) continue;
 
       const sumAmt = Math.round(swipes.reduce((acc, s) => acc + s.amount, 0) * 100) / 100;
@@ -93,7 +98,7 @@ export class AmazonConnector extends BaseConnector {
       const effectiveDate =
         refundSwipe?.date instanceof Date && !isNaN(refundSwipe.date.getTime())
           ? refundSwipe.date
-          : (inWindowOrders.length === 0 ? new Date() : null);
+          : null;
       if (!effectiveDate || effectiveDate < cutoff) continue;
 
       seenOrderIds.add(orderId);
@@ -124,6 +129,7 @@ export class AmazonConnector extends BaseConnector {
       onProgress?.(`Amazon: loading itemized invoice prices for ${needsInvoice.length} multi-item order(s)...`);
       const concurrency = 4;
       for (let i = 0; i < needsInvoice.length; i += concurrency) {
+        throwIfAborted(signal);
         const batch = needsInvoice.slice(i, i + concurrency);
         await Promise.all(
           batch.map(async (ord) => {
@@ -135,7 +141,7 @@ export class AmazonConnector extends BaseConnector {
                   chargesByOrderId.set(ord.orderId, inv.swipes);
                 }
               }
-            } catch (_) {}
+            } catch (e) { logDiag("amazonConnector:144", e); }
           })
         );
       }

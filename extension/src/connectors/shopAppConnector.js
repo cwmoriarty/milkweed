@@ -6,6 +6,7 @@
 
 import { BaseConnector } from "./baseConnector.js";
 import { NormalizedReceipt, NormalizedItem } from "../engine/models.js";
+import { logDiag, throwIfAborted } from "../utils/diag.js";
 
 const SHOP_ORDERS_GQL = `
   query ShopOrderHistory($first: Int!) {
@@ -178,7 +179,7 @@ export class ShopAppConnector extends BaseConnector {
         const txt = await resp.text();
         return txt ? JSON.parse(txt) : null;
       }
-    } catch (_) {}
+    } catch (e) { logDiag("shopAppConnector:182", e); }
     return null;
   }
 
@@ -202,7 +203,7 @@ export class ShopAppConnector extends BaseConnector {
           let parsed = null;
           try {
             parsed = JSON.parse(proxyRes.text);
-          } catch (_) {}
+          } catch (e) { logDiag("shopAppConnector:206", e); }
           if (this._isAuthenticatedPayload(path, parsed)) {
             const origin = proxyRes.origin || tabOrigin;
             this.lastWorkingOrigin = origin;
@@ -217,7 +218,7 @@ export class ShopAppConnector extends BaseConnector {
             };
           }
         }
-      } catch (_) {}
+      } catch (e) { logDiag("shopAppConnector:221", e); }
     }
     return null;
   }
@@ -259,7 +260,7 @@ export class ShopAppConnector extends BaseConnector {
             };
           }
         }
-      } catch (_) {}
+      } catch (e) { logDiag("shopAppConnector:263", e); }
     }
 
     // Safari strips SameSite=Lax cookies on cross-origin POST/GET to shop.com / shop.app;
@@ -278,7 +279,7 @@ export class ShopAppConnector extends BaseConnector {
       await browserAPI?.storage?.local?.set?.({
         shop_app_diag: { ...diag, checkedAt: new Date().toISOString() },
       });
-    } catch (_) {}
+    } catch (e) { logDiag("shopAppConnector:282", e); }
   }
 
   async checkAuthStatus() {
@@ -461,7 +462,7 @@ export class ShopAppConnector extends BaseConnector {
         : giftCardAmount && totalAmount > giftCardAmount
           ? Math.round((totalAmount - giftCardAmount) * 100) / 100
           : null;
-    const orderDate = o.created_at || o.createdAt || o.order_date || new Date().toISOString();
+    const orderDate = o.created_at || o.createdAt || o.order_date || null;
     const orderId = String(o.id || o.order_number || o.orderNumber || o.uuid || Date.now());
 
     return new NormalizedReceipt({
@@ -481,7 +482,7 @@ export class ShopAppConnector extends BaseConnector {
     });
   }
 
-  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null }) {
+  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
     const receipts = [];
     const seenIds = new Set();
     let rawOrders = [];
@@ -497,6 +498,7 @@ export class ShopAppConnector extends BaseConnector {
         let cursor = null;
         const maxPages = 15;
         for (let page = 0; page < maxPages && rawOrders.length < orderLimit; page++) {
+          throwIfAborted(signal);
           const payload = cursor ? { status: "all", after: cursor } : { status: "all" };
           const webResp = await this._fetchShopEndpoint("/web/api/orders", {
             method: "POST",
@@ -525,7 +527,7 @@ export class ShopAppConnector extends BaseConnector {
         if (rawOrders.length > 0) {
           onProgress?.(`Shop Pay: /web/api/orders returned ${rawOrders.length} order(s).`);
         }
-      } catch (_) {}
+      } catch (e) { logDiag("shopAppConnector:530", e); }
 
       // 2. Fallback to legacy GraphQL endpoint
       if (rawOrders.length === 0) {
@@ -549,7 +551,7 @@ export class ShopAppConnector extends BaseConnector {
             rawOrders = this._extractOrdersFromPayload(gqlData);
             onProgress?.(`Shop Pay: GraphQL returned ${rawOrders.length} raw order(s).`);
           }
-        } catch (_) {}
+        } catch (e) { logDiag("shopAppConnector:554", e); }
       }
 
       // 3. Fallback to legacy REST /api/orders endpoint

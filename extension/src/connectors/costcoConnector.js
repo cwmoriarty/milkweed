@@ -7,6 +7,7 @@
 import { BaseConnector } from "./baseConnector.js";
 import { NormalizedReceipt, NormalizedItem, parseValidDate } from "../engine/models.js";
 import { parseHtmlDocument } from "../utils/htmlParser.js";
+import { logDiag, throwIfAborted } from "../utils/diag.js";
 
 const COSTCO_GQL_URL = "https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql";
 
@@ -82,7 +83,7 @@ export class CostcoConnector extends BaseConnector {
           return c.value;
         }
       }
-    } catch (_) {}
+    } catch (e) { logDiag("costcoConnector:86", e); }
     return null;
   }
 
@@ -154,7 +155,7 @@ export class CostcoConnector extends BaseConnector {
         sourcePlatform: "costco",
         merchantName: "Costco Wholesale",
         orderId,
-        orderDate: o.orderPlacedDate || o.transactionDateTime || o.transactionDate || new Date().toISOString(),
+        orderDate: o.orderPlacedDate || o.transactionDateTime || o.transactionDate || null,
         totalAmount,
         subtotal: o.subTotal != null ? Number(o.subTotal) : null,
         tax: o.taxes != null ? Number(o.taxes) : null,
@@ -168,7 +169,7 @@ export class CostcoConnector extends BaseConnector {
     return out;
   }
 
-  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null }) {
+  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
     const receipts = [];
     const end = new Date();
     const start = new Date();
@@ -183,6 +184,7 @@ export class CostcoConnector extends BaseConnector {
         try {
           let windowEnd = new Date(end);
           while (windowEnd > start) {
+            throwIfAborted(signal);
             const windowStart = new Date(windowEnd);
             windowStart.setDate(windowStart.getDate() - 365);
             const effectiveStart = windowStart < start ? start : windowStart;
@@ -212,7 +214,7 @@ export class CostcoConnector extends BaseConnector {
             windowEnd = new Date(effectiveStart);
             windowEnd.setDate(windowEnd.getDate() - 1);
           }
-        } catch (_) {}
+        } catch (e) { logDiag("costcoConnector:217", e); }
       }
 
       // 2. Fallback to /AjaxOrderHistoryLookupView (JSON or server-rendered HTML)
@@ -243,7 +245,7 @@ export class CostcoConnector extends BaseConnector {
               const totalAmount = totalMatch ? parseFloat(totalMatch[1].replace(/,/g, "")) : 0;
 
               const dateText = row.querySelector(".order-date, td.order-date")?.textContent.trim() || "";
-              const orderDate = parseValidDate(dateText) || new Date();
+              const orderDate = parseValidDate(dateText);
 
               const items = [];
               const itemEls = row.querySelectorAll(".item-description, td.order-items span");

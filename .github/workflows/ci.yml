@@ -37,7 +37,7 @@ jobs:
 
       - name: Run JS Connector & Matcher Tests
         run: |
-          node --test tests/connectors/connectors.test.mjs
+          node --test tests/connectors/*.test.mjs
 
       - name: Validate Extension Manifest & Assets
         run: |

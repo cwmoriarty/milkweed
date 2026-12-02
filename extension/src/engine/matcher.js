@@ -797,5 +797,6 @@ export function findClosestCandidates(
     }
   }
 
-  return { nearMatches, orphanCharges };
+  const truncatedCount = Math.max(0, unmatchedTxs.length - nearMatches.length - orphanCharges.length);
+  return { nearMatches, orphanCharges, truncatedCount };
 }
