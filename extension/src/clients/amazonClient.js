@@ -43,26 +43,90 @@ function parseLabeledAmount(rawText, labelPattern) {
 export class AmazonClient {
   constructor() {
     this.baseUrl = "https://www.amazon.com";
+    this._preferTabProxy = false;
   }
 
   _isSigninHtml(url, html) {
     if (String(url || "").includes("/ap/signin")) return true;
-    const sample = String(html || "").slice(0, 8000);
-    return sample.includes('name="signIn"') || sample.includes("ap_signin_form");
+    const text = String(html || "");
+    // Check full HTML (Amazon's <head> assets often exceed 60KB before <body>/<form name="signIn"> appears)
+    return (
+      text.includes('name="signIn"') ||
+      text.includes("name='signIn'") ||
+      text.includes("ap_signin_form") ||
+      text.includes('id="ap_email"') ||
+      text.includes('id="ap_password"') ||
+      /<title>[^<]*Amazon\s+Sign-In[^<]*<\/title>/i.test(text)
+    );
+  }
+
+  async _tryTabProxyFetch(url) {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!browserAPI?.tabs?.query || !browserAPI?.tabs?.sendMessage) {
+      return null;
+    }
+    try {
+      const tabs = await browserAPI.tabs.query({ url: ["*://www.amazon.com/*", "*://*.amazon.com/*"] });
+      const sortedTabs = (tabs || [])
+        .filter(t => t?.id)
+        .sort((a, b) => {
+          const aOrders = String(a.url || "").includes("/your-orders") ? 0 : 1;
+          const bOrders = String(b.url || "").includes("/your-orders") ? 0 : 1;
+          return aOrders - bOrders;
+        });
+      for (const tab of sortedTabs) {
+        try {
+          const res = await browserAPI.tabs.sendMessage(tab.id, {
+            type: "AMAZON_FETCH_PROXY",
+            url,
+          });
+          if (res?.ok && (res.html || (Array.isArray(res.parsedOrders) && res.parsedOrders.length > 0))) {
+            this._preferTabProxy = true;
+            return {
+              ok: true,
+              html: res.html || "",
+              parsedOrders: Array.isArray(res.parsedOrders) ? res.parsedOrders : null,
+              rawOrderIdHits: res.rawOrderIdHits ?? null,
+              usedLiveDom: Boolean(res.usedLiveDom),
+              via: "tabProxy",
+              redirectedToSignin: false,
+            };
+          }
+          if (res?.redirectedToSignin) {
+            return { ok: false, html: "", parsedOrders: [], via: "tabProxy", redirectedToSignin: true };
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return null;
   }
 
   async _fetchHtmlWithTabFallback(url) {
-    const browserAPI = globalThis.browser || globalThis.chrome;
     let directRedirected = false;
+    const isOrdersPage = url.includes("/your-orders/orders") || url.includes("/order-history");
 
+    // Once Safari SameSite=Lax tab proxy has succeeded in this session, prefer it first to avoid wasted 65KB sign-in fetches
+    if (this._preferTabProxy) {
+      const proxiedFirst = await this._tryTabProxyFetch(url);
+      if (proxiedFirst?.ok) return proxiedFirst;
+      if (proxiedFirst?.redirectedToSignin) directRedirected = true;
+    }
+
+    let directHtmlFallback = null;
     try {
       const resp = await fetch(url, { credentials: "include" });
       if (resp.ok && !String(resp.url || "").includes("/ap/signin")) {
         const html = await resp.text();
         if (!this._isSigninHtml(resp.url, html)) {
-          return { ok: true, html, via: "direct", redirectedToSignin: false };
+          // On order history pages, verify direct fetch actually contains order IDs before trusting it over tab proxy
+          const hasOrderId = /\b(\d{3}-\d{7}-\d{7}|D\d{2}-\d{7}-\d{7})\b/.test(html);
+          if (!isOrdersPage || hasOrderId) {
+            return { ok: true, html, parsedOrders: null, via: "direct", redirectedToSignin: false };
+          }
+          directHtmlFallback = html;
+        } else {
+          directRedirected = true;
         }
-        directRedirected = true;
       } else if (String(resp.url || "").includes("/ap/signin")) {
         directRedirected = true;
       }
@@ -70,28 +134,15 @@ export class AmazonClient {
 
     // Safari strips SameSite=Lax Amazon cookies on cross-origin extension fetch();
     // proxy through any open https://www.amazon.com/* tab when available.
-    if (browserAPI?.tabs?.query && browserAPI?.tabs?.sendMessage) {
-      try {
-        const tabs = await browserAPI.tabs.query({ url: ["*://www.amazon.com/*", "*://*.amazon.com/*"] });
-        for (const tab of tabs || []) {
-          if (!tab?.id) continue;
-          try {
-            const res = await browserAPI.tabs.sendMessage(tab.id, {
-              type: "AMAZON_FETCH_PROXY",
-              url,
-            });
-            if (res?.ok && res.html) {
-              return { ok: true, html: res.html, via: "tabProxy", redirectedToSignin: false };
-            }
-            if (res?.redirectedToSignin) {
-              directRedirected = true;
-            }
-          } catch (_) {}
-        }
-      } catch (_) {}
+    const proxied = await this._tryTabProxyFetch(url);
+    if (proxied?.ok) return proxied;
+    if (proxied?.redirectedToSignin) directRedirected = true;
+
+    if (directHtmlFallback !== null) {
+      return { ok: true, html: directHtmlFallback, parsedOrders: null, via: "direct", redirectedToSignin: false };
     }
 
-    return { ok: false, html: "", via: "none", redirectedToSignin: directRedirected };
+    return { ok: false, html: "", parsedOrders: null, via: "none", redirectedToSignin: directRedirected };
   }
 
   /**
@@ -111,7 +162,7 @@ export class AmazonClient {
   /**
    * Fetch recent physical and digital Amazon orders across all calendar years in the lookback window.
    */
-  async fetchRecentOrders({ lookbackDays = 60, includeDigital = true } = {}) {
+  async fetchRecentOrders({ lookbackDays = 60, includeDigital = true, onProgress = null } = {}) {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - lookbackDays);
 
@@ -121,6 +172,7 @@ export class AmazonClient {
     for (let y = currentYear; y >= startYear; y--) {
       years.push(y);
     }
+    onProgress?.(`Amazon: scanning order years [${years.join(", ")}] since ${cutoff.toISOString().split("T")[0]}...`);
 
     const ordersById = new Map();
 
@@ -134,14 +186,31 @@ export class AmazonClient {
     };
 
     // 1. Fetch Physical Orders across relevant years with pagination
+    const maxPagesPerYear = lookbackDays > 90 ? 30 : 6;
     for (const year of years) {
-      for (let page = 0; page < 5; page++) {
+      let addedNewInYear = false;
+      for (let page = 0; page < maxPagesPerYear; page++) {
         const startIndex = page * 10;
         const url = `${this.baseUrl}/your-orders/orders?timeFilter=year-${year}&startIndex=${startIndex}`;
-        const pageOrders = await this._fetchOrdersPage(url, diag);
-        if (pageOrders.length === 0) break;
+        let pageOrders = await this._fetchOrdersPage(url, diag);
+        // Fallback on current-year page 0: try default `/your-orders/orders` without timeFilter if year filter returned 0
+        if (pageOrders.length === 0 && page === 0 && year === currentYear && !diag.redirectedToSignin) {
+          pageOrders = await this._fetchOrdersPage(`${this.baseUrl}/your-orders/orders`, diag);
+        }
+        if (pageOrders.length === 0) {
+          if (page === 0) {
+            onProgress?.(
+              diag.redirectedToSignin
+                ? `Amazon ${year}: redirected to sign-in (open amazon.com/your-orders in a tab & sign in).`
+                : `Amazon ${year}: 0 order cards returned on page 1.`
+            );
+          }
+          break;
+        }
+        onProgress?.(`Amazon ${year} page ${page + 1}: parsed ${pageOrders.length} order card(s)${diag.viaTabProxy ? " (via Safari tab proxy)" : ""}...`);
 
         let reachedCutoff = false;
+        let newOnThisPage = 0;
         for (const order of pageOrders) {
           if (order.orderDate && order.orderDate < cutoff) {
             reachedCutoff = true;
@@ -149,9 +218,12 @@ export class AmazonClient {
           }
           if (!ordersById.has(order.orderId)) {
             ordersById.set(order.orderId, order);
+            newOnThisPage++;
+            addedNewInYear = true;
           }
         }
-        if (reachedCutoff) break;
+        // Stop paging this year if we reached cutoff or Amazon looped back to duplicate cards
+        if (reachedCutoff || (page > 0 && newOnThisPage === 0 && addedNewInYear)) break;
       }
     }
 
@@ -179,8 +251,34 @@ export class AmazonClient {
       const res = await this._fetchHtmlWithTabFallback(url);
       if (diag && res.via === "tabProxy") diag.viaTabProxy = true;
       if (diag && res.redirectedToSignin) diag.redirectedToSignin = true;
-      if (!res.ok || !res.html) return orders;
+      if (diag && res.usedLiveDom) diag.usedLiveDom = true;
+      if (diag && typeof res.rawOrderIdHits === "number") {
+        diag.rawOrderIdHits = (diag.rawOrderIdHits || 0) + res.rawOrderIdHits;
+      }
+      if (!res.ok) return orders;
 
+      // Prefer native C++ DOMParser extraction performed directly inside amazonProxy.js when available
+      if (Array.isArray(res.parsedOrders) && res.parsedOrders.length > 0) {
+        return res.parsedOrders.map(raw => {
+          const items = (raw.items || []).map(
+            it => new AmazonItem({ title: it.title, price: it.unitPrice ?? it.price, quantity: it.quantity || 1 })
+          );
+          if (items.length === 1 && items[0].price === null && raw.totalAmount !== null) {
+            items[0].price = raw.totalAmount;
+            items[0].unitPrice = raw.totalAmount / (items[0].quantity || 1);
+          }
+          return new AmazonOrder({
+            orderId: raw.orderId,
+            orderDate: parseOrderDate(raw.orderDateStr) || new Date(),
+            totalAmount: raw.totalAmount,
+            giftCardAmount: raw.giftCardAmount,
+            tip: raw.tip,
+            items,
+          });
+        });
+      }
+
+      if (!res.html) return orders;
       return this._parseOrdersHtml(res.html);
     } catch (e) {
       console.error("Error fetching Amazon orders:", e);
@@ -263,12 +361,18 @@ export class AmazonClient {
    * to deterministically map per-shipment card charges and gift-card net charges to order IDs.
    * @returns {Promise<Array<{orderId: string, amount: number, isRefund: boolean, date: Date|null, last4: string|null, cardBrand: string|null}>>}
    */
-  async fetchPaymentsFeed() {
+  async fetchPaymentsFeed({ onProgress = null } = {}) {
     try {
+      onProgress?.("Amazon: fetching payment transactions feed (/cpe/yourpayments/transactions)...");
       const res = await this._fetchHtmlWithTabFallback(`${this.baseUrl}/cpe/yourpayments/transactions`);
-      if (!res.ok || !res.html) return [];
+      if (!res.ok || !res.html) {
+        onProgress?.("Amazon: payment transactions feed unavailable or signed out (continuing with order cards).");
+        return [];
+      }
 
-      return this._parsePaymentsFeedHtml(res.html);
+      const parsed = this._parsePaymentsFeedHtml(res.html);
+      onProgress?.(`Amazon: parsed ${parsed.length} payment swipe/refund entries.`);
+      return parsed;
     } catch (e) {
       console.warn("Could not parse payments transactions feed:", e);
       return [];
@@ -338,5 +442,118 @@ export class AmazonClient {
     }
 
     return entries;
+  }
+
+  /**
+   * Fetch and parse Amazon's printable order summary (`/gp/css/summary/print.html?orderID=...`)
+   * to recover exact per-item unit prices, tax, shipping, gift card deductions, and per-shipment
+   * credit card charges when summary cards omit item prices.
+   */
+  async fetchOrderInvoiceDetails(orderId) {
+    if (!orderId) return null;
+    const urls = [
+      `${this.baseUrl}/gp/css/summary/print.html?orderID=${encodeURIComponent(orderId)}`,
+      `${this.baseUrl}/gp/your-account/order-details?orderID=${encodeURIComponent(orderId)}`,
+    ];
+    for (const url of urls) {
+      try {
+        const res = await this._fetchHtmlWithTabFallback(url);
+        if (!res.ok || !res.html) continue;
+        const parsed = this._parseInvoiceHtml(res.html, orderId);
+        if (parsed && (parsed.items.length > 0 || parsed.totalAmount !== null || parsed.swipes.length > 0)) {
+          return parsed;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  _parseInvoiceHtml(html, orderId = "") {
+    if (!html) return null;
+    const doc = parseHtmlDocument(html);
+    const fullText = doc.textContent || html.replace(/<[^>]+>/g, " ");
+
+    const subtotal = parseLabeledAmount(fullText, "(?:Item\\(s\\)\\s*Subtotal|Subtotal)");
+    const shipping = parseLabeledAmount(fullText, "(?:Shipping\\s*&\\s*Handling|Shipping)");
+    const tax = parseLabeledAmount(fullText, "(?:Estimated\\s+tax\\s+to\\s+be\\s+collected|Total\\s+Tax|Tax\\s+Collected)");
+    const giftCardAmount = parseLabeledAmount(fullText, "(?:Gift\\s+Card\\s+Amount|Gift\\s+Card|Rewards\\s+Points)");
+    const totalAmount = parseLabeledAmount(fullText, "(?:Grand\\s+Total|Order\\s+Total)");
+    const tip = parseLabeledAmount(fullText, "(?:Delivery\\s+Tip|Driver\\s+Tip)");
+
+    const items = [];
+    // 1. Classic Amazon printable invoice rows ("1 of: Product Name" ... "$14.99")
+    const trNodes = doc.querySelectorAll("tr");
+    for (const tr of trNodes) {
+      const rowText = (tr.textContent || "").replace(/\s+/g, " ").trim();
+      const qtyTitleMatch = rowText.match(/\b(\d+)\s+of:\s+(.+?)(?:\s+Sold by:|\s+Supplied by:|\s+Condition:|\s+\$[0-9]|$)/i);
+      if (!qtyTitleMatch) continue;
+      const quantity = parseInt(qtyTitleMatch[1], 10) || 1;
+      const title = qtyTitleMatch[2].trim();
+      const priceMatches = rowText.match(/\$([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2}))/g);
+      const unitPrice = priceMatches && priceMatches.length > 0
+        ? parseFloat(priceMatches[priceMatches.length - 1].replace(/[$,]/g, ""))
+        : null;
+      if (title) {
+        items.push(new AmazonItem({ title, unitPrice, price: unitPrice, quantity }));
+      }
+    }
+
+    // 2. Modern CSA printable invoice item blocks ([data-component="purchasedItems"] / .a-fixed-left-grid)
+    if (items.length === 0) {
+      const itemBlocks = doc.querySelectorAll(
+        "[data-component='purchasedItems'] .a-fixed-left-grid, .od-shipments .a-fixed-left-grid, .yohtmlc-item"
+      );
+      for (const block of itemBlocks) {
+        const titleEl = block.querySelector("a.a-link-normal, .yohtmlc-product-title, [data-component='itemTitle']");
+        const title = titleEl ? titleEl.textContent.replace(/\s+/g, " ").trim() : "";
+        if (!title) continue;
+        const priceEl = block.querySelector(".a-price .a-offscreen, .a-color-price, .yohtmlc-item-price, [data-component='unitPrice']");
+        const unitPrice = parseMoney(priceEl?.textContent || block.textContent);
+        const qtyEl = block.querySelector(".od-item-view-qty, .item-view-qty, .product-image-qty");
+        const parsedQty = qtyEl ? parseInt(qtyEl.textContent.replace(/[^0-9]/g, ""), 10) : 1;
+        const quantity = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 1;
+        items.push(new AmazonItem({ title, unitPrice, price: unitPrice, quantity }));
+      }
+    }
+
+    // 3. Parse per-shipment credit card charges ("Visa ending in 4242: November 28, 2026: $24.18")
+    const swipes = [];
+    const swipeRegex = /(Visa|Mastercard|Amex|American Express|Discover|Prime Store Card|Card)[^\n$:]{0,40}?(?:ending in|digits:?)\s*(\d{4})\s*:\s*([A-Za-z]+\s+\d{1,2},\s+\d{4})\s*:\s*\$([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})/gi;
+    let m;
+    while ((m = swipeRegex.exec(fullText)) !== null) {
+      const amt = parseFloat(m[4].replace(/,/g, ""));
+      if (Number.isFinite(amt) && amt > 0) {
+        swipes.push({
+          orderId,
+          cardBrand: m[1],
+          last4: m[2],
+          date: parseOrderDate(m[3]),
+          amount: amt,
+        });
+      }
+    }
+
+    let paymentMethod = null;
+    if (swipes.length > 0) {
+      paymentMethod = { cardBrand: swipes[0].cardBrand, last4: swipes[0].last4 };
+    } else {
+      const pmMatch = fullText.match(/(Visa|Mastercard|Amex|American Express|Discover|Prime Store Card)[^\n\d]{0,30}(?:ending in|Last digits:?)\s*(\d{4})\b/i);
+      if (pmMatch) {
+        paymentMethod = { cardBrand: pmMatch[1], last4: pmMatch[2] };
+      }
+    }
+
+    return {
+      orderId,
+      subtotal,
+      shipping,
+      tax,
+      giftCardAmount,
+      totalAmount,
+      tip,
+      items,
+      swipes,
+      paymentMethod,
+    };
   }
 }

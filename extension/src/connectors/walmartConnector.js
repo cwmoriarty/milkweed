@@ -73,8 +73,12 @@ export class WalmartConnector extends BaseConnector {
         }
       }
 
-      const resp = await fetch(`${this.baseUrl}/orders`, { credentials: "include" });
-      const ok = resp.ok && !resp.url?.includes("/account/login");
+      const resp = await this._fetchWithTabProxy(
+        `${this.baseUrl}/orders`,
+        {},
+        { loginUrlSubstring: "/account/login" }
+      );
+      const ok = Boolean(resp?.ok) && !resp.url?.includes("/account/login");
       return {
         authenticated: ok,
         userIdentifier: ok ? "Walmart Session Active" : undefined,
@@ -112,27 +116,33 @@ export class WalmartConnector extends BaseConnector {
     return [];
   }
 
-  async fetchRecentReceipts({ lookbackDays = 60 }) {
+  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null }) {
     const receipts = [];
     let orders = [];
 
+    const orderLimit = lookbackDays > 1095 ? 250 : lookbackDays > 365 ? 120 : lookbackDays > 90 ? 60 : 25;
+    onProgress?.(`Walmart: querying purchase history (limit ${orderLimit})...`);
+
     try {
       // 1. Try Walmart Orchestra PurchaseHistory GraphQL / REST endpoint
-      const resp = await fetch(`${this.baseUrl}/orchestra/cph/graphql/PurchaseHistory`, {
-        method: "POST",
-        credentials: "include",
-        headers: {
-          "Accept": "application/json, text/html",
-          "Content-Type": "application/json",
-          "x-o-segment": "oaoh",
-          "x-o-platform": "rweb",
+      const resp = await this._fetchWithTabProxy(
+        `${this.baseUrl}/orchestra/cph/graphql/PurchaseHistory`,
+        {
+          method: "POST",
+          headers: {
+            "Accept": "application/json, text/html",
+            "Content-Type": "application/json",
+            "x-o-segment": "oaoh",
+            "x-o-platform": "rweb",
+          },
+          body: JSON.stringify({
+            operationName: "PurchaseHistory",
+            query: WALMART_PURCHASE_HISTORY_GQL,
+            variables: { limit: orderLimit },
+          }),
         },
-        body: JSON.stringify({
-          operationName: "PurchaseHistory",
-          query: WALMART_PURCHASE_HISTORY_GQL,
-          variables: { limit: 25 },
-        }),
-      });
+        { loginUrlSubstring: "/account/login" }
+      );
 
       if (resp.ok && !resp.url?.includes("/account/login")) {
         const contentType = resp.headers?.get?.("content-type") || "";
@@ -146,10 +156,11 @@ export class WalmartConnector extends BaseConnector {
 
       // 2. Fallback to /orders SSR page (__NEXT_DATA__) or /orchestra/orders JSON
       if (orders.length === 0) {
-        const fallbackResp = await fetch(`${this.baseUrl}/orders`, {
-          credentials: "include",
-          headers: { "Accept": "application/json, text/html" },
-        });
+        const fallbackResp = await this._fetchWithTabProxy(
+          `${this.baseUrl}/orders`,
+          { headers: { "Accept": "application/json, text/html" } },
+          { loginUrlSubstring: "/account/login" }
+        );
         if (fallbackResp.ok && !fallbackResp.url?.includes("/account/login")) {
           const ct = fallbackResp.headers?.get?.("content-type") || "";
           if (ct.includes("application/json")) {

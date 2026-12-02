@@ -35,6 +35,43 @@ manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 manifest.pop("browser_specific_settings", None)
 if (stage / "icons/icon-512.png").exists():
     manifest.setdefault("icons", {})["512"] = "icons/icon-512.png"
+
+# Promote optional_host_permissions into host_permissions for Safari so Safari's per-site
+# permission manager lists all retailers cleanly without popover-closing runtime sheet failures,
+# and register shopPayProxy.js on https://shop.com/* and https://shop.app/* for SameSite=Lax POST support.
+host_perms = list(manifest.get("host_permissions", []))
+for origin in manifest.pop("optional_host_permissions", []):
+    if origin not in host_perms:
+        host_perms.append(origin)
+for extra_origin in ("*://shop.com/*", "https://shop.com/*", "*://shop.app/*", "https://shop.app/*"):
+    if extra_origin not in host_perms:
+        host_perms.append(extra_origin)
+manifest["host_permissions"] = host_perms
+
+cs_list = list(manifest.get("content_scripts", []))
+if not any("shopPayProxy.js" in cs.get("js", []) for cs in cs_list):
+    cs_list.append({
+        "matches": [
+            "https://shop.com/*",
+            "https://*.shop.com/*",
+            "https://shop.app/*",
+            "https://*.shop.app/*",
+        ],
+        "js": ["src/content/shopPayProxy.js"],
+        "run_at": "document_idle",
+    })
+if not any("retailerProxy.js" in cs.get("js", []) for cs in cs_list):
+    cs_list.append({
+        "matches": [
+            "https://*.target.com/*",
+            "https://*.walmart.com/*",
+            "https://*.costco.com/*",
+        ],
+        "js": ["src/content/retailerProxy.js"],
+        "run_at": "document_idle",
+    })
+manifest["content_scripts"] = cs_list
+
 manifest["background"] = {
     "service_worker": "src/background/serviceWorker.js",
 }

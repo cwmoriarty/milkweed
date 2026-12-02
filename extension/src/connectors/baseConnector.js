@@ -46,24 +46,110 @@ export class BaseConnector {
   async hasPermissions() {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.permissions?.contains) return true;
-    return new Promise(resolve => {
-      browserAPI.permissions.contains({ origins: this.requiredOrigins }, result => {
-        resolve(Boolean(result));
+    try {
+      if (globalThis.browser?.permissions?.contains) {
+        const result = await globalThis.browser.permissions.contains({ origins: this.requiredOrigins });
+        return Boolean(result);
+      }
+      return await new Promise(resolve => {
+        browserAPI.permissions.contains({ origins: this.requiredOrigins }, result => {
+          resolve(Boolean(result));
+        });
       });
-    });
+    } catch (_) {
+      return false;
+    }
   }
 
   /**
    * Request host permissions for this connector interactively.
+   * NOTE: Must be invoked synchronously inside a user-gesture event handler before any `await`
+   * so Safari/Firefox preserve transient user activation!
    * @returns {Promise<boolean>}
    */
-  async requestPermissions() {
+  requestPermissions() {
     const browserAPI = globalThis.browser || globalThis.chrome;
-    if (!browserAPI?.permissions?.request) return true;
-    return new Promise(resolve => {
-      browserAPI.permissions.request({ origins: this.requiredOrigins }, granted => {
-        resolve(Boolean(granted));
+    if (!browserAPI?.permissions?.request) return Promise.resolve(true);
+    try {
+      if (globalThis.browser?.permissions?.request) {
+        return globalThis.browser.permissions
+          .request({ origins: this.requiredOrigins })
+          .then(Boolean)
+          .catch(() => false);
+      }
+      return new Promise(resolve => {
+        browserAPI.permissions.request({ origins: this.requiredOrigins }, granted => {
+          if (browserAPI.runtime?.lastError) {
+            resolve(false);
+            return;
+          }
+          resolve(Boolean(granted));
+        });
       });
-    });
+    } catch (_) {
+      return Promise.resolve(false);
+    }
+  }
+
+  /**
+   * Perform an authenticated retailer fetch with automatic fallback to an open retailer tab
+   * via `RETAILER_FETCH_PROXY` when Safari strips `SameSite=Lax` cookies on extension `fetch()`.
+   */
+  async _fetchWithTabProxy(url, options = {}, { tabUrlPatterns = null, loginUrlSubstring = null } = {}) {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    const isLoginRedirect = (candidateUrl) =>
+      Boolean(loginUrlSubstring && String(candidateUrl || "").includes(loginUrlSubstring));
+
+    let lastDirectResp = null;
+    try {
+      const resp = await fetch(url, { credentials: "include", ...options });
+      lastDirectResp = resp;
+      if (resp.ok && !isLoginRedirect(resp.url)) {
+        return resp;
+      }
+    } catch (_) {}
+
+    const queryPatterns = tabUrlPatterns || this.requiredOrigins;
+    if (browserAPI?.tabs?.query && browserAPI?.tabs?.sendMessage && Array.isArray(queryPatterns) && queryPatterns.length > 0) {
+      try {
+        const tabs = await browserAPI.tabs.query({ url: queryPatterns });
+        for (const tab of tabs || []) {
+          if (!tab?.id) continue;
+          try {
+            const proxyRes = await browserAPI.tabs.sendMessage(tab.id, {
+              type: "RETAILER_FETCH_PROXY",
+              url,
+              method: options.method || "GET",
+              headers: options.headers || undefined,
+              body: options.body || undefined,
+            });
+            if (proxyRes?.ok && !isLoginRedirect(proxyRes.url) && typeof proxyRes.text === "string") {
+              return {
+                ok: true,
+                status: proxyRes.status || 200,
+                url: proxyRes.url || url,
+                viaTabProxy: true,
+                headers: {
+                  get: (h) => (String(h || "").toLowerCase() === "content-type" ? (proxyRes.contentType || "") : null),
+                },
+                text: async () => proxyRes.text,
+                json: async () => JSON.parse(proxyRes.text),
+              };
+            }
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+
+    return (
+      lastDirectResp || {
+        ok: false,
+        status: 0,
+        url,
+        headers: { get: () => null },
+        text: async () => "",
+        json: async () => ({}),
+      }
+    );
   }
 }

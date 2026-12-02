@@ -10,6 +10,7 @@ export const MatchTier = Object.freeze({
   SUBSCRIPTION: "Subscription",
   REFUND_MATCH: "Refund Match",
   NEAR_MATCH: "Near Match",
+  MANUAL_MATCH: "Manual Match",
 });
 
 export function parseValidDate(value) {
@@ -167,7 +168,18 @@ export class TransactionUpdate {
 }
 
 export class MatchResult {
-  constructor({ order, transactions = [], tier, delta = 0.0, notes = "", categoryId = null, updates = [], reason = "" }) {
+  constructor({
+    order,
+    transactions = [],
+    tier,
+    delta = 0.0,
+    notes = "",
+    categoryId = null,
+    updates = [],
+    reason = "",
+    itemCategories = null,
+    customNotes = null,
+  }) {
     this.order = order instanceof NormalizedReceipt ? order : NormalizedReceipt.fromJSON(order);
     this.transactions = (transactions || []).map(t => Transaction.fromJSON(t));
     this.tier = tier;
@@ -175,6 +187,8 @@ export class MatchResult {
     this.notes = notes;
     this.categoryId = categoryId;
     this.reason = reason || "";
+    this.itemCategories = Array.isArray(itemCategories) ? [...itemCategories] : null;
+    this.customNotes = customNotes !== null && customNotes !== undefined ? String(customNotes) : null;
     this.updates = (updates || []).map(u => (u instanceof TransactionUpdate ? u : new TransactionUpdate(u)));
   }
 
