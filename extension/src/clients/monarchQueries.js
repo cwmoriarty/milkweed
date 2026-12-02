@@ -263,3 +263,61 @@ export const INTROSPECT_SCHEMA_QUERY = `
     }
   }
 `;
+
+export const OFFICIAL_RETAIL_ORDERS_QUERY = `
+  query RetailSync_GetHouseholdPaginatedRetailOrders($first: Int, $after: String) {
+    retailOrdersConnection(first: $first, after: $after) {
+      edges {
+        cursor
+        node {
+          id
+          vendor
+          vendorOrderId
+          date
+          displayStatus
+          inStorePurchase
+          totalForProducts
+          shipping
+          deliveryFee
+          additionalCharges
+          adjustmentsAmount
+          totalBeforeTax
+          tax
+          tip
+          giftCardAmount
+          grandTotal
+          retailLineItems {
+            id
+            title
+            quantity
+            price
+            total
+            shipped
+            refunded
+            isAssociatedToRetailTransaction
+            category {
+              id
+              name
+            }
+          }
+          retailTransactions {
+            id
+            date
+            total
+            transactionType
+            transactionUpdateSkipped
+            transaction {
+              id
+              amount
+              hasSplitTransactions
+            }
+          }
+        }
+      }
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+    }
+  }
+`;

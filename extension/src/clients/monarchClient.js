@@ -14,7 +14,12 @@ import {
   GET_TAGS_QUERY,
   ALL_TRANSACTIONS_MINIMAL_QUERY,
   INTROSPECT_SCHEMA_QUERY,
+  OFFICIAL_RETAIL_ORDERS_QUERY,
 } from "./monarchQueries.js";
+import {
+  isOfficialRetailOrderUnmatched,
+  normalizeOfficialRetailOrder,
+} from "../engine/officialRetailSync.js";
 import {
   extractOperationName,
   pinpointGraphQLErrors,
@@ -1097,5 +1102,59 @@ export class MonarchClient {
     }
 
     return result?.updateTransaction?.transaction;
+  }
+
+  /**
+   * Fetch unmatched retail orders from Monarch's official Retail Sync extension
+   * (`retailOrdersConnection` on `api.monarch.com/graphql`) within `daysBack`.
+   * Non-fatal: returns `[]` if the household has no Retail Sync orders or the field is unavailable.
+   */
+  async fetchUnmatchedOfficialRetailOrders({ daysBack = 60, onProgress = null, signal = null } = {}) {
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - daysBack);
+    const cutoffStr = cutoff.toISOString().slice(0, 10);
+
+    const receipts = [];
+    let after = null;
+    const maxPages = 5;
+
+    for (let page = 0; page < maxPages; page++) {
+      throwIfAborted(signal);
+      let data;
+      try {
+        data = await this._gql(OFFICIAL_RETAIL_ORDERS_QUERY, { first: 50, after });
+      } catch (err) {
+        logDiag("monarchClient.fetchUnmatchedOfficialRetailOrders", err);
+        return receipts;
+      }
+
+      const conn = data?.retailOrdersConnection;
+      const edges = Array.isArray(conn?.edges) ? conn.edges : [];
+      if (edges.length === 0) break;
+
+      let reachedOlderThanCutoff = false;
+      for (const edge of edges) {
+        const node = edge?.node;
+        if (!node) continue;
+        const orderDate = String(node.date || "").slice(0, 10);
+        if (orderDate && orderDate < cutoffStr) {
+          reachedOlderThanCutoff = true;
+          continue;
+        }
+        if (!isOfficialRetailOrderUnmatched(node)) continue;
+        const normalized = normalizeOfficialRetailOrder(node);
+        if (normalized) receipts.push(normalized);
+      }
+
+      if (reachedOlderThanCutoff || !conn?.pageInfo?.hasNextPage || !conn?.pageInfo?.endCursor) {
+        break;
+      }
+      after = conn.pageInfo.endCursor;
+    }
+
+    if (receipts.length > 0) {
+      onProgress?.(`Monarch Retail Sync: found ${receipts.length} unmatched official order(s) to reconcile.`);
+    }
+    return receipts;
   }
 }
