@@ -1,53 +1,82 @@
 /**
  * Costco Connector.
  * Ingests Costco Wholesale warehouse in-store register receipts and Costco.com delivery orders
- * via Costco GraphQL (ecom-api.costco.com) with /AjaxOrderHistoryLookupView fallback.
+ * via Costco's Order & Receipt GraphQL API (ecom-api.costco.com/ebusiness/order/v1/orders/graphql),
+ * reading active member session tokens from open costco.com tabs (localStorage/sessionStorage)
+ * with live Orders & Purchases DOM fallback.
  */
 
 import { BaseConnector } from "./baseConnector.js";
 import { NormalizedReceipt, NormalizedItem, parseValidDate } from "../engine/models.js";
-import { parseHtmlDocument } from "../utils/htmlParser.js";
 import { logDiag, throwIfAborted } from "../utils/diag.js";
 
 const COSTCO_GQL_URL = "https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql";
+const COSTCO_WEB_CLIENT_IDENTIFIER = "481b1aec-aa3b-454b-b81b-48187e28f205";
+const COSTCO_ORDERS_PAGE_URL = "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases";
+const COSTCO_DEFAULT_ECOM_WAREHOUSE = "847";
 
-const COSTCO_RECEIPTS_GQL = `
-  query GetCostcoReceipts($startDate: String!, $endDate: String!) {
-    receiptsWithCounts(startDate: $startDate, endDate: $endDate) {
+const COSTCO_WAREHOUSE_RECEIPTS_GQL = `
+  query receiptsWithCounts($startDate: String!, $endDate: String!, $documentType: String!, $documentSubType: String!) {
+    receiptsWithCounts(startDate: $startDate, endDate: $endDate, documentType: $documentType, documentSubType: $documentSubType) {
+      inWarehouse
+      gasStation
       receipts {
+        warehouseName
+        receiptType
+        documentType
         transactionBarcode
         transactionDateTime
-        warehouseName
+        transactionDate
         total
         subTotal
         taxes
         itemArray {
           itemNumber
           itemDescription01
+          itemDescription02
           unit
           amount
         }
         tenderArray {
-          tenderTypeName
+          tenderTypeCode
+          tenderDescription
           amountTender
           displayAccountNumber
         }
       }
     }
-    getOnlineOrders(startDate: $startDate, endDate: $endDate) {
+  }
+`;
+
+const COSTCO_ONLINE_ORDERS_GQL = `
+  query getOnlineOrders($startDate: String!, $endDate: String!, $pageNumber: Int, $pageSize: Int, $warehouseNumber: String!) {
+    getOnlineOrders(startDate: $startDate, endDate: $endDate, pageNumber: $pageNumber, pageSize: $pageSize, warehouseNumber: $warehouseNumber) {
+      pageNumber
+      pageSize
+      totalNumberOfRecords
       bcOrders {
-        orderNumber
-        orderPlacedDate
+        orderHeaderId
+        orderPlacedDate: orderedDate
+        orderNumber: sourceOrderNumber
         orderTotal
+        status
         orderLineItems {
+          itemNumber
           itemDescription
-          quantity
-          unitPrice
+          status
         }
       }
     }
   }
 `;
+
+function fmtSlashDate(d) {
+  return `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}/${d.getFullYear()}`;
+}
+
+function fmtIsoDate(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
 
 export class CostcoConnector extends BaseConnector {
   constructor() {
@@ -67,32 +96,135 @@ export class CostcoConnector extends BaseConnector {
       supportsReverseLookup: false,
     });
     this.baseUrl = "https://www.costco.com";
+    this.ordersUrl = COSTCO_ORDERS_PAGE_URL;
+  }
+
+  async _queryCostcoTabs() {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!browserAPI?.tabs?.query) return [];
+    try {
+      const tabs = await browserAPI.tabs.query({ url: this.requiredOrigins });
+      return (tabs || [])
+        .filter(t => t?.id && !/signin-ui\.costco\.com|\/LogonForm/i.test(String(t.url || "")))
+        .sort((a, b) => {
+          const aAcct = /myaccount|orders/i.test(String(a.url || "")) ? 0 : 1;
+          const bAcct = /myaccount|orders/i.test(String(b.url || "")) ? 0 : 1;
+          return aAcct - bAcct;
+        });
+    } catch (e) {
+      logDiag("costcoConnector:queryTabs", e);
+      return [];
+    }
+  }
+
+  /**
+   * Retrieve Costco GraphQL session credentials (`idToken`, `clientID`, `warehouseNumber`)
+   * primarily from `localStorage` / `sessionStorage` on an open `costco.com` tab,
+   * with cookie fallback if present.
+   */
+  async _getSessionCredentials() {
+    let idToken = null;
+    let clientID = null;
+    let warehouseNumber = null;
+
+    const tabs = await this._queryCostcoTabs();
+    for (const tab of tabs) {
+      try {
+        const res = await this._sendTabMessageWithEnsure(tab.id, { type: "COSTCO_SESSION_SYNC" });
+        if (res?.ok) {
+          if (!idToken && res.idToken) idToken = res.idToken;
+          if (!clientID && res.clientID) clientID = res.clientID;
+          if (!warehouseNumber && res.warehouseNumber) warehouseNumber = res.warehouseNumber;
+          if (idToken) break;
+        }
+      } catch (e) {
+        logDiag("costcoConnector:sessionSync", e);
+      }
+    }
+
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (browserAPI?.cookies?.getAll && (!idToken || !clientID)) {
+      try {
+        const cookies = await browserAPI.cookies.getAll({ domain: "costco.com" });
+        for (const c of cookies || []) {
+          const name = String(c?.name || "");
+          const val = String(c?.value || "");
+          if (
+            !idToken &&
+            (name.includes("idToken") || name.includes("costcoAuth") || name.includes("userToken") || name === "jwt_token") &&
+            val.length > 20
+          ) {
+            idToken = val;
+          }
+          if (!clientID && /C_WCS_CLIENT_ID|clientID|client_id/i.test(name) && val.length >= 8) {
+            clientID = val;
+          }
+        }
+      } catch (e) {
+        logDiag("costcoConnector:cookies", e);
+      }
+    }
+
+    return {
+      idToken,
+      clientID,
+      warehouseNumber: warehouseNumber || COSTCO_DEFAULT_ECOM_WAREHOUSE,
+    };
   }
 
   async _getIdToken() {
-    const browserAPI = globalThis.browser || globalThis.chrome;
-    if (!browserAPI?.cookies?.getAll) return null;
+    const creds = await this._getSessionCredentials();
+    return creds.idToken;
+  }
+
+  _buildGraphqlHeaders({ idToken, clientID }) {
+    const headers = {
+      "Accept": "*/*",
+      "Content-Type": "application/json-patch+json",
+      "client-identifier": COSTCO_WEB_CLIENT_IDENTIFIER,
+      "costco-x-authorization": `Bearer ${idToken}`,
+      "costco.env": "ecom",
+      "costco.service": "restOrders",
+    };
+    if (clientID) {
+      headers["costco-x-wcs-clientid"] = clientID;
+    }
+    return headers;
+  }
+
+  async _postCostcoGraphql(headers, payload, signal = null) {
+    throwIfAborted(signal);
+    const resp = await this._fetchWithTabProxy(
+      COSTCO_GQL_URL,
+      {
+        method: "POST",
+        credentials: "omit",
+        headers,
+        body: JSON.stringify(payload),
+        ...(signal ? { signal } : {}),
+      },
+      { loginUrlSubstring: "/LogonForm" }
+    );
+    if (!resp?.ok) return null;
     try {
-      const cookies = await browserAPI.cookies.getAll({ domain: "costco.com" });
-      for (const c of cookies || []) {
-        if (
-          (c.name.includes("idToken") || c.name.includes("costcoAuth") || c.name.includes("userToken")) &&
-          c.value &&
-          c.value.length > 15
-        ) {
-          return c.value;
-        }
-      }
-    } catch (e) { logDiag("costcoConnector:86", e); }
-    return null;
+      return await resp.json();
+    } catch (e) {
+      logDiag("costcoConnector:gqlJson", e);
+      return null;
+    }
   }
 
   async checkAuthStatus() {
     const browserAPI = globalThis.browser || globalThis.chrome;
     try {
+      const creds = await this._getSessionCredentials();
+      if (creds.idToken) {
+        return { authenticated: true, userIdentifier: "Costco Member Session" };
+      }
+
       if (browserAPI?.cookies?.getAll) {
         const cookies = await browserAPI.cookies.getAll({ domain: "costco.com" });
-        const hasSession = cookies.some(c =>
+        const hasSession = (cookies || []).some(c =>
           c.name.includes("Logon") ||
           c.name.includes("costcoAuth") ||
           c.name.includes("userToken") ||
@@ -103,17 +235,13 @@ export class CostcoConnector extends BaseConnector {
         }
       }
 
-      const resp = await this._fetchWithTabProxy(
-        `${this.baseUrl}/OrderStatusView`,
-        {},
-        { loginUrlSubstring: "/LogonForm" }
-      );
-      const ok = Boolean(resp?.ok) && !resp.url?.includes("/LogonForm");
-      return {
-        authenticated: ok,
-        userIdentifier: ok ? "Costco Session Active" : undefined,
-      };
-    } catch (_) {
+      const tabs = await this._queryCostcoTabs();
+      if (tabs.some(t => /myaccount/i.test(String(t.url || "")))) {
+        return { authenticated: true, userIdentifier: "Costco Account Tab Open" };
+      }
+      return { authenticated: false };
+    } catch (e) {
+      logDiag("costcoConnector:checkAuth", e);
       return { authenticated: false };
     }
   }
@@ -121,13 +249,22 @@ export class CostcoConnector extends BaseConnector {
   _normalizeRawOrders(orders = []) {
     const out = [];
     for (const o of orders) {
-      const orderId = String(o.orderNumber || o.transactionBarcode || o.id || Date.now());
+      if (!o || typeof o !== "object") continue;
+      const orderId = String(
+        o.orderNumber || o.sourceOrderNumber || o.transactionBarcode || o.orderHeaderId || o.id || ""
+      ).trim();
+      if (!orderId) continue;
+
       const rawItems = o.items || o.itemArray || o.orderLineItems || [];
       const items = rawItems.map(it => {
         const qty = Number(it.unit || it.quantity || 1) || 1;
         const rawAmt = it.unitPrice ?? (it.amount != null ? Number(it.amount) / qty : null);
+        const descParts = [it.itemDescription, it.itemDescription01, it.itemDescription02, it.description, it.name]
+          .map(s => String(s || "").trim())
+          .filter(Boolean);
+        const name = descParts[0] || "Costco Item";
         return new NormalizedItem({
-          name: it.itemDescription || it.itemDescription01 || it.description || it.name || "Costco Item",
+          name,
           quantity: qty,
           unitPrice: rawAmt != null && Number.isFinite(Number(rawAmt)) ? Number(rawAmt) : null,
           sku: it.itemNumber || null,
@@ -135,148 +272,182 @@ export class CostcoConnector extends BaseConnector {
       });
 
       const tenders = Array.isArray(o.tenderArray) ? o.tenderArray : [];
-      const cardTender = tenders.find(t => !/cash|shop card|rebate|certificate/i.test(String(t?.tenderTypeName || "")));
+      const tenderLabel = (t) => String(t?.tenderDescription || t?.tenderTypeName || t?.tenderType || "");
+      const tenderAmt = (t) => Number(t?.amountTender ?? t?.amount ?? 0);
+
+      const cardTender = tenders.find(t => !/cash|shop card|rebate|certificate/i.test(tenderLabel(t)));
       const shopCardSum = tenders
-        .filter(t => /shop card|rebate|certificate/i.test(String(t?.tenderTypeName || "")))
-        .reduce((acc, t) => acc + (Number(t?.amountTender) || 0), 0);
+        .filter(t => /shop card|rebate|certificate/i.test(tenderLabel(t)))
+        .reduce((acc, t) => acc + (tenderAmt(t) || 0), 0);
 
       const totalAmount = Number(o.total ?? o.orderTotal ?? 0);
       const giftCardAmount = shopCardSum > 0 ? shopCardSum : null;
+      const cardCharged = cardTender ? tenderAmt(cardTender) : null;
       const netChargedAmount =
-        cardTender?.amountTender != null && Number(cardTender.amountTender) < totalAmount - 0.01
-          ? Number(cardTender.amountTender)
+        cardCharged != null && cardCharged > 0 && cardCharged < totalAmount - 0.01
+          ? cardCharged
           : giftCardAmount && totalAmount > giftCardAmount
             ? Math.round((totalAmount - giftCardAmount) * 100) / 100
             : null;
 
       const last4Match = String(cardTender?.displayAccountNumber || "").match(/(\d{4})$/);
+      const rawDate = o.orderPlacedDate || o.orderedDate || o.transactionDateTime || o.transactionDate || null;
+      const parsedDate = parseValidDate(rawDate);
 
       out.push(new NormalizedReceipt({
         sourcePlatform: "costco",
-        merchantName: "Costco Wholesale",
+        merchantName: o.receiptType && /gas/i.test(String(o.receiptType)) ? "Costco Gas" : "Costco Wholesale",
         orderId,
-        orderDate: o.orderPlacedDate || o.transactionDateTime || o.transactionDate || null,
+        orderDate: parsedDate,
         totalAmount,
         subtotal: o.subTotal != null ? Number(o.subTotal) : null,
         tax: o.taxes != null ? Number(o.taxes) : null,
         giftCardAmount,
         netChargedAmount,
-        paymentMethod: last4Match ? { cardBrand: cardTender?.tenderTypeName, last4: last4Match[1] } : null,
+        paymentMethod: last4Match
+          ? { cardBrand: tenderLabel(cardTender) || "Card", last4: last4Match[1] }
+          : null,
         lineItems: items.length > 0 ? items : [new NormalizedItem({ name: "Costco Warehouse Purchase" })],
-        rawRef: `${this.baseUrl}/OrderStatusView?orderNumber=${orderId}`,
+        rawRef: this.ordersUrl,
       }));
     }
     return out;
   }
 
+  async _scrapeOpenTabOrders(signal = null) {
+    const tabs = await this._queryCostcoTabs();
+    const collected = [];
+    for (const tab of tabs) {
+      throwIfAborted(signal);
+      try {
+        const res = await this._sendTabMessageWithEnsure(tab.id, { type: "COSTCO_DOM_SCRAPE" });
+        if (res?.ok && Array.isArray(res.orders) && res.orders.length > 0) {
+          collected.push(...this._normalizeRawOrders(res.orders));
+        }
+      } catch (e) {
+        logDiag("costcoConnector:domScrape", e);
+      }
+    }
+    return collected;
+  }
+
   async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
-    const receipts = [];
+    const receiptsById = new Map();
+    const addReceipts = (list) => {
+      for (const r of list || []) {
+        if (r?.orderId && !receiptsById.has(r.orderId)) {
+          receiptsById.set(r.orderId, r);
+        }
+      }
+    };
+
     const end = new Date();
     const start = new Date();
     start.setDate(end.getDate() - lookbackDays);
-    const fmt = d => `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}/${d.getFullYear()}`;
-    onProgress?.(`Costco: querying warehouse & online orders (${fmt(start)} – ${fmt(end)})...`);
+    onProgress?.(`Costco: querying warehouse & online orders (${fmtSlashDate(start)} – ${fmtSlashDate(end)})...`);
 
     try {
-      // 1. Try Costco GraphQL API (warehouse in-store receipts + online orders, chunked by 365d for 1-5yr lookbacks)
-      const idToken = await this._getIdToken();
-      if (idToken) {
+      const creds = await this._getSessionCredentials();
+      if (creds.idToken) {
+        const headers = this._buildGraphqlHeaders(creds);
+
+        // 1. Warehouse & Gas Station digital receipts (chunked in 90-day windows per Costco API limits)
         try {
           let windowEnd = new Date(end);
-          while (windowEnd > start) {
+          while (windowEnd >= start) {
             throwIfAborted(signal);
             const windowStart = new Date(windowEnd);
-            windowStart.setDate(windowStart.getDate() - 365);
+            windowStart.setDate(windowStart.getDate() - 89);
             const effectiveStart = windowStart < start ? start : windowStart;
 
-            const gqlResp = await this._fetchWithTabProxy(
-              COSTCO_GQL_URL,
+            const whJson = await this._postCostcoGraphql(
+              headers,
               {
-                method: "POST",
-                headers: {
-                  "Accept": "application/json",
-                  "Content-Type": "application/json",
-                  "costco-x-authorization": `Bearer ${idToken}`,
+                query: COSTCO_WAREHOUSE_RECEIPTS_GQL,
+                variables: {
+                  startDate: fmtSlashDate(effectiveStart),
+                  endDate: fmtSlashDate(windowEnd),
+                  documentType: "all",
+                  documentSubType: "all",
                 },
-                body: JSON.stringify({
-                  query: COSTCO_RECEIPTS_GQL,
-                  variables: { startDate: fmt(effectiveStart), endDate: fmt(windowEnd) },
-                }),
               },
-              { loginUrlSubstring: "/LogonForm" }
+              signal
             );
-            if (gqlResp.ok) {
-              const gqlJson = await gqlResp.json();
-              const whReceipts = gqlJson?.data?.receiptsWithCounts?.receipts || [];
-              const onlineOrders = gqlJson?.data?.getOnlineOrders?.bcOrders || [];
-              receipts.push(...this._normalizeRawOrders([...whReceipts, ...onlineOrders]));
-            }
+            const rwc = whJson?.data?.receiptsWithCounts;
+            const whReceipts = Array.isArray(rwc?.receipts)
+              ? rwc.receipts
+              : Array.isArray(rwc?.inWarehouse?.receipts)
+                ? rwc.inWarehouse.receipts
+                : [];
+            addReceipts(this._normalizeRawOrders(whReceipts));
+
             windowEnd = new Date(effectiveStart);
             windowEnd.setDate(windowEnd.getDate() - 1);
           }
-        } catch (e) { logDiag("costcoConnector:217", e); }
+        } catch (e) {
+          if (signal?.aborted) throw e;
+          logDiag("costcoConnector:warehouseGql", e);
+        }
+
+        // 2. Costco.com online delivery orders (chunked in 180-day windows, paged)
+        try {
+          let windowEnd = new Date(end);
+          while (windowEnd >= start) {
+            throwIfAborted(signal);
+            const windowStart = new Date(windowEnd);
+            windowStart.setDate(windowStart.getDate() - 179);
+            const effectiveStart = windowStart < start ? start : windowStart;
+
+            const pageSize = 50;
+            for (let pageNumber = 1; pageNumber <= 10; pageNumber++) {
+              throwIfAborted(signal);
+              const onlineJson = await this._postCostcoGraphql(
+                headers,
+                {
+                  query: COSTCO_ONLINE_ORDERS_GQL,
+                  variables: {
+                    startDate: fmtIsoDate(effectiveStart),
+                    endDate: fmtIsoDate(windowEnd),
+                    pageNumber,
+                    pageSize,
+                    warehouseNumber: creds.warehouseNumber,
+                  },
+                },
+                signal
+              );
+              const onlineBlock = onlineJson?.data?.getOnlineOrders;
+              const bcOrders = Array.isArray(onlineBlock?.bcOrders) ? onlineBlock.bcOrders : [];
+              addReceipts(this._normalizeRawOrders(bcOrders));
+
+              const totalRecords = Number(onlineBlock?.totalNumberOfRecords || 0);
+              if (bcOrders.length < pageSize || (totalRecords > 0 && pageNumber * pageSize >= totalRecords)) {
+                break;
+              }
+            }
+
+            windowEnd = new Date(effectiveStart);
+            windowEnd.setDate(windowEnd.getDate() - 1);
+          }
+        } catch (e) {
+          if (signal?.aborted) throw e;
+          logDiag("costcoConnector:onlineGql", e);
+        }
+      } else {
+        logDiag("costcoConnector:noIdToken", "No Costco idToken found in open costco.com tabs or cookies");
       }
 
-      // 2. Fallback to /AjaxOrderHistoryLookupView (JSON or server-rendered HTML)
-      if (receipts.length === 0) {
-        const resp = await this._fetchWithTabProxy(
-          `${this.baseUrl}/AjaxOrderHistoryLookupView`,
-          { headers: { "Accept": "application/json, text/html" } },
-          { loginUrlSubstring: "/LogonForm" }
-        );
-        if (resp.ok && !resp.url?.includes("/LogonForm")) {
-          const contentType = resp.headers?.get?.("content-type") || "";
-          if (contentType.includes("application/json")) {
-            const data = await resp.json();
-            const orders =
-              data.orders ||
-              data.receipts ||
-              data.data?.receiptsWithCounts?.receipts ||
-              [];
-            receipts.push(...this._normalizeRawOrders(orders));
-          } else {
-            const html = await resp.text();
-            const doc = parseHtmlDocument(html);
-            const rows = doc.querySelectorAll(".order-history-row, tr.myaccount-orders");
-            for (const row of rows) {
-              const orderId = row.querySelector(".order-number, td.order-num")?.textContent.trim() || String(Date.now());
-              const totalText = row.querySelector(".order-total, td.order-total")?.textContent || "";
-              const totalMatch = totalText.match(/\$([0-9]{1,3}(?:,[0-9]{3})*(?:\.\d{2})?)/);
-              const totalAmount = totalMatch ? parseFloat(totalMatch[1].replace(/,/g, "")) : 0;
-
-              const dateText = row.querySelector(".order-date, td.order-date")?.textContent.trim() || "";
-              const orderDate = parseValidDate(dateText);
-
-              const items = [];
-              const itemEls = row.querySelectorAll(".item-description, td.order-items span");
-              for (const itemEl of itemEls) {
-                const title = itemEl.textContent.trim();
-                if (title) items.push(new NormalizedItem({ name: title }));
-              }
-
-              if (items.length === 0) {
-                items.push(new NormalizedItem({ name: "Costco Warehouse Purchase" }));
-              }
-
-              receipts.push(new NormalizedReceipt({
-                sourcePlatform: "costco",
-                merchantName: "Costco Wholesale",
-                orderId,
-                orderDate,
-                totalAmount,
-                lineItems: items,
-                rawRef: `${this.baseUrl}/OrderStatusView?orderNumber=${orderId}`,
-              }));
-            }
-          }
-        }
+      // 3. Zero-404 fallback: scrape visible orders from an already-open Costco Orders & Purchases tab
+      if (receiptsById.size === 0) {
+        const domReceipts = await this._scrapeOpenTabOrders(signal);
+        addReceipts(domReceipts);
       }
     } catch (e) {
-      console.warn("Costco ingestion non-fatal error:", e);
+      if (signal?.aborted) throw e;
+      logDiag("costcoConnector:fetchRecent", e);
     }
 
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - lookbackDays);
-    return receipts.filter(r => r.orderDate && r.orderDate >= cutoff);
+    return Array.from(receiptsById.values()).filter(r => r.orderDate && r.orderDate >= cutoff);
   }
 }

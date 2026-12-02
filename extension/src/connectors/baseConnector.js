@@ -94,6 +94,36 @@ export class BaseConnector {
   }
 
   /**
+   * Send a message to an open retailer tab, dynamically injecting `retailerProxy.js`
+   * via `scripting.executeScript` on Chrome/Firefox if the content script is not yet loaded.
+   */
+  async _sendTabMessageWithEnsure(tabId, message, scriptFile = "src/content/retailerProxy.js") {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!browserAPI?.tabs?.sendMessage || !tabId) return null;
+    try {
+      const res = await browserAPI.tabs.sendMessage(tabId, message);
+      if (res !== undefined) return res;
+    } catch (firstErr) {
+      if (!browserAPI?.scripting?.executeScript) {
+        logDiag("baseConnector:sendMessage", firstErr);
+        return null;
+      }
+    }
+    if (browserAPI?.scripting?.executeScript) {
+      try {
+        await browserAPI.scripting.executeScript({
+          target: { tabId },
+          files: [scriptFile],
+        });
+        return await browserAPI.tabs.sendMessage(tabId, message);
+      } catch (injectErr) {
+        logDiag("baseConnector:injectProxy", injectErr);
+      }
+    }
+    return null;
+  }
+
+  /**
    * Perform an authenticated retailer fetch with automatic fallback to an open retailer tab
    * via `RETAILER_FETCH_PROXY` when Safari strips `SameSite=Lax` cookies on extension `fetch()`.
    */
@@ -118,10 +148,11 @@ export class BaseConnector {
         for (const tab of tabs || []) {
           if (!tab?.id) continue;
           try {
-            const proxyRes = await browserAPI.tabs.sendMessage(tab.id, {
+            const proxyRes = await this._sendTabMessageWithEnsure(tab.id, {
               type: "RETAILER_FETCH_PROXY",
               url,
               method: options.method || "GET",
+              credentials: options.credentials || undefined,
               headers: options.headers || undefined,
               body: options.body || undefined,
             });

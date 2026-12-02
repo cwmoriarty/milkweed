@@ -636,7 +636,7 @@ const RETAILER_ORDERS_URLS = {
   amazon: { label: "Amazon Orders", url: "https://www.amazon.com/your-orders/orders" },
   target: { label: "Target Orders", url: "https://www.target.com/orders" },
   walmart: { label: "Walmart Orders", url: "https://www.walmart.com/orders" },
-  costco: { label: "Costco Orders", url: "https://www.costco.com/OrderStatusCmd" },
+  costco: { label: "Costco Orders", url: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases" },
   shop_app: { label: "Shop Pay Orders", url: "https://shop.com/orders" },
 };
 
