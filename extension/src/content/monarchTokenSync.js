@@ -140,7 +140,6 @@
       documentCookieNames: cookieNames.slice(0, 30),
       extractedTokenFound: Boolean(token),
       extractedTokenLength: token ? token.length : 0,
-      extractedTokenPrefix: token ? token.slice(0, 4) : null,
     };
   }
 

@@ -5,20 +5,15 @@
  */
 
 import { ConnectorRegistry } from "../connectors/registry.js";
-import { MonarchClient, mergeReceiptNoteWithExisting } from "../clients/monarchClient.js";
+import { MonarchClient } from "../clients/monarchClient.js";
+import { mergeReceiptNoteWithExisting } from "../clients/monarchUtils.js";
 import { MatchResult, NormalizedReceipt, Transaction, TransactionUpdate, MatchTier } from "../engine/models.js";
-import {
-  matchDirect,
-  matchSplitShipments,
-  matchDeliveryTips,
-  matchRefunds,
-  findClosestCandidates,
-  findMatchingCategory,
-  buildSplitsForOrder,
-  formatReceiptNote,
-  inferItemCategory,
-} from "../engine/matcher.js";
+import { findMatchingCategory, buildSplitsForOrder, formatReceiptNote, inferItemCategory } from "../engine/matcher.js";
+import { runReconciliationScan } from "../engine/scanPipeline.js";
 import { computeQuickActionStores } from "../utils/quickActions.js";
+import { pushUndoEntry, peekUndoEntry, popUndoEntry } from "../utils/undoStack.js";
+import { logDiag, isAbortError } from "../utils/diag.js";
+import { escapeHtml, safeHttpUrl, copyTextWithFeedback, getExtensionVersion, buildMatchesCsv } from "./helpers.js";
 
 const browserAPI = globalThis.browser || globalThis.chrome;
 const SCAN_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
@@ -94,17 +89,6 @@ let lastRetailerChecks = [];
 let lastScanState = null;
 let currentView = "main";
 
-async function copyTextWithFeedback(btn, text, defaultLabel) {
-  if (!btn) return;
-  try {
-    await navigator.clipboard.writeText(text || "");
-    btn.textContent = "Copied!";
-    setTimeout(() => { btn.textContent = defaultLabel; }, 1800);
-  } catch (_) {
-    btn.textContent = "Select & copy below";
-  }
-}
-
 async function refreshDebugPanel() {
   const enabled = debugModeToggle ? debugModeToggle.checked : true;
   if (debugPanel) debugPanel.hidden = !enabled;
@@ -120,27 +104,34 @@ async function refreshDebugPanel() {
       "shop_app_diag",
       "monarch_token",
       "enabled_connectors",
+      "error_log",
     ]);
+    const version = getExtensionVersion();
+    const recentErrors = Array.isArray(data.error_log) ? data.error_log.slice(-25) : [];
+    const errorsFor = (re) => recentErrors.filter(e => re.test(e.scope || ""));
     const monarchReport = {
-      version: "2.2.2",
+      version,
       hasStoredToken: Boolean(data.monarch_token),
       storedTokenLen: data.monarch_token ? String(data.monarch_token).length : 0,
       contentScriptDiag: data.monarch_sync_diag || "NOT_INJECTED_YET",
       clientDetectDiag: data.monarch_client_diag || null,
       lastGqlErrorDiag: data.monarch_gql_diag || null,
+      recentErrors: errorsFor(/monarch/i),
     };
     const retailerReport = {
-      version: "2.2.2",
+      version,
       enabledConnectors: Array.isArray(data.enabled_connectors) ? data.enabled_connectors : ["amazon"],
       connectorChecks: lastRetailerChecks,
       amazonDiag: data.amazon_diag || null,
       shopAppDiag: data.shop_app_diag || null,
+      recentErrors: errorsFor(/registry|amazon|target|shop|walmart|costco|connector/i),
     };
     const fullReport = {
-      version: "2.2.2",
+      version,
       ua: navigator.userAgent,
       monarch: monarchReport,
       retailers: retailerReport,
+      recentErrors,
     };
     if (monarchDebugOutput) monarchDebugOutput.textContent = JSON.stringify(monarchReport, null, 2);
     if (retailerDebugOutput) retailerDebugOutput.textContent = JSON.stringify(retailerReport, null, 2);
@@ -163,6 +154,9 @@ const pinBadgeTextEl = document.getElementById("pin-badge-text");
 
 let settingsInitPromise = null;
 let activeScanRunId = 0;
+let popupScanAbort = null;
+let currentOrphanTruncated = 0;
+const BADGE_CACHE_MAX_AGE_MS = 10 * 60 * 1000;
 let bgPollTimer = null;
 
 function stopBgPoll() {
@@ -221,9 +215,9 @@ async function ignoreOrphanCharge(txId, summaryLabel = "") {
       await browserAPI.storage.local.set({ last_scan_state: nextState });
       renderPinBadgeBar(nextState.untaggedTxCount, nextState.lookbackDays || parseInt(lookbackSelect.value, 10));
     }
-  } catch (_) {}
+  } catch (e) { logDiag("popup:218", e); }
 
-  refreshPinBadgeCount();
+  refreshPinBadgeCount({ force: true });
   statusMessageEl.textContent = summaryLabel
     ? `Ignored ${summaryLabel}. Restore anytime in Settings.`
     : "Charge ignored. Restore anytime in Settings.";
@@ -233,7 +227,7 @@ async function clearIgnoredCharges() {
   ignoredTxIds = [];
   await browserAPI.storage.local.set({ ignored_tx_ids: [] });
   refreshIgnoredSummary();
-  await refreshPinBadgeCount();
+  await refreshPinBadgeCount({ force: true });
   statusMessageEl.textContent = "Restored all ignored charges. Re-scan to include them.";
 }
 
@@ -274,13 +268,19 @@ function renderQuickActionBar(state, orphanCharges = []) {
 async function handleCancelScan() {
   activeScanRunId += 1;
   stopBgPoll();
+  popupScanAbort?.abort();
+  popupScanAbort = null;
 
   try {
     await browserAPI.runtime.sendMessage?.({ type: "CANCEL_SCAN" });
-  } catch (_) {}
+  } catch (e) {
+    logDiag("popup.cancelScan", e);
+  }
   try {
     await browserAPI.storage.local.remove?.("last_scan_state");
-  } catch (_) {}
+  } catch (e) {
+    logDiag("popup.cancelScan.clearState", e);
+  }
 
   scanBtn.disabled = false;
   scanBtn.textContent = "Scan receipts";
@@ -322,13 +322,28 @@ function renderPinBadgeBar(count, lookbackDays = null) {
   pinBadgeBarEl.hidden = false;
 }
 
-async function refreshPinBadgeCount() {
+async function refreshPinBadgeCount({ force = false } = {}) {
+  const lookback = parseInt(lookbackSelect.value, 10);
   try {
+    if (!force) {
+      const cached = (await browserAPI.storage.local.get("last_badge_state"))?.last_badge_state;
+      const fresh =
+        cached &&
+        typeof cached.count === "number" &&
+        Number(cached.lookbackDays) === lookback &&
+        Date.now() - Number(cached.updatedAt || 0) < BADGE_CACHE_MAX_AGE_MS;
+      if (fresh) {
+        renderPinBadgeBar(cached.count, lookback);
+        return;
+      }
+    }
     const res = await browserAPI.runtime.sendMessage?.({ type: "UPDATE_BADGE" });
     if (res && typeof res.count === "number") {
-      renderPinBadgeBar(res.count, parseInt(lookbackSelect.value, 10));
+      renderPinBadgeBar(res.count, lookback);
     }
-  } catch (_) {}
+  } catch (e) {
+    logDiag("popup.refreshPinBadgeCount", e);
+  }
 }
 
 function showView(viewName = "main") {
@@ -376,28 +391,11 @@ function renderRetailerStatusList(checks = []) {
     .join("");
 }
 
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function safeHttpUrl(url) {
-  if (!url) return "";
-  try {
-    const parsed = new URL(String(url));
-    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : "";
-  } catch (_) {
-    return "";
-  }
-}
-
 document.addEventListener("DOMContentLoaded", async () => {
   // Attach event listeners synchronously FIRST so the very first click on Scan or Settings always fires!
   setupEventListeners();
+  const versionEl = document.querySelector(".header-version");
+  if (versionEl) versionEl.textContent = getExtensionVersion() ? `v${getExtensionVersion()}` : "";
   settingsInitPromise = initSettings();
   await settingsInitPromise;
   await checkUndoState();
@@ -488,7 +486,7 @@ async function checkSessions() {
       if (Array.isArray(cats) && cats.length > 0) {
         monarchAuthed = true;
       }
-    } catch (_) {}
+    } catch (e) { logDiag("popup:489", e); }
   }
 
   if (monarchAuthed) {
@@ -525,6 +523,9 @@ async function checkSessions() {
       })
     );
     lastRetailerChecks = checks;
+    browserAPI.storage.local
+      .set({ retailer_auth_state: { checkedAt: Date.now(), authed: checks.filter(c => c.authenticated).map(c => c.id) } })
+      ?.catch?.(e => logDiag("popup.saveAuthState", e));
     renderRetailerStatusList(checks);
     renderQuickActionBar(lastScanState, currentOrphanCharges);
     const authedCount = checks.filter(c => c.authenticated).length;
@@ -536,7 +537,8 @@ async function checkSessions() {
       retailersStatusEl.innerHTML = `Retailers (0) <span class="status-dot dot-warning"></span>`;
       retailersStatusEl.title = "No retail sessions currently logged in — click to configure";
     }
-  } catch (_) {
+  } catch (e) {
+    logDiag("popup.checkSessions.retailers", e);
     retailersStatusEl.innerHTML = `Retailers (0) <span class="status-dot dot-neutral"></span>`;
   }
 
@@ -574,7 +576,7 @@ async function restoreCachedScanIfFresh() {
       let bgStatus = null;
       try {
         bgStatus = await browserAPI.runtime.sendMessage?.({ type: "GET_SCAN_STATUS" });
-      } catch (_) {}
+      } catch (e) { logDiag("popup:579", e); }
 
       const ageMs = state.startedAt ? Date.now() - state.startedAt : Infinity;
       const isActuallyRunning = Boolean(bgStatus?.inProgress) && ageMs < 3 * 60 * 1000;
@@ -583,7 +585,7 @@ async function restoreCachedScanIfFresh() {
         // Clear orphaned/stale inProgress state left behind by a suspended worker or reload
         try {
           await browserAPI.storage.local.remove?.("last_scan_state");
-        } catch (_) {}
+        } catch (e) { logDiag("popup:588", e); }
         scanBtn.disabled = false;
         scanBtn.textContent = "Scan receipts";
         if (cancelScanBtn) cancelScanBtn.hidden = true;
@@ -658,7 +660,7 @@ async function restoreCachedScanIfFresh() {
         presentScanOutcome(state, exact, near, orphans, unmatchedRecs);
       }
     }
-  } catch (_) {}
+  } catch (e) { logDiag("popup:663", e); }
 }
 
 function displayScanSummary(counts, total) {
@@ -673,15 +675,13 @@ function displayScanSummary(counts, total) {
 }
 
 async function checkUndoState() {
-  const data = await browserAPI.storage.local.get("last_sync_backup");
-  if (data.last_sync_backup && data.last_sync_backup.items?.length > 0) {
-    const ageHours = (Date.now() - data.last_sync_backup.timestamp) / (1000 * 60 * 60);
-    if (ageHours < 24) {
-      undoBtn.textContent = `Undo last sync (${data.last_sync_backup.items.length} items)`;
-      undoBtn.hidden = false;
-      if (appFooterEl) appFooterEl.hidden = false;
-      return;
-    }
+  const top = await peekUndoEntry();
+  if (top) {
+    const label = top.source === "auto" ? "Undo auto-sync" : "Undo last sync";
+    undoBtn.textContent = `${label} (${top.items.length} items)`;
+    undoBtn.hidden = false;
+    if (appFooterEl) appFooterEl.hidden = currentView !== "main";
+    return;
   }
   undoBtn.hidden = true;
   if (appFooterEl) appFooterEl.hidden = true;
@@ -854,94 +854,40 @@ function setupEventListeners() {
 }
 
 async function runVerbosePopupScan(lookback, tolerance, onProgress, verboseLog = []) {
-  const [receipts, basePatterns] = await Promise.all([
-    registry.fetchAllReceipts({ lookbackDays: lookback, onProgress }),
-    registry.getActiveMerchantPatterns(),
-  ]);
-
-  const discoveredMerchants = receipts
-    .map(r => (r.merchantName || "").toLowerCase().trim())
-    .filter(Boolean);
-  const patterns = Array.from(new Set([...basePatterns, ...discoveredMerchants]));
-
-  const transactions = await monarchClient.fetchUntaggedRetailTransactions({
-    daysBack: lookback,
-    merchantPatterns: patterns,
+  popupScanAbort = new AbortController();
+  const result = await runReconciliationScan({
+    registry,
+    monarchClient,
+    lookbackDays: lookback,
+    tolerance,
+    learnedRules: learnedCategoryRules,
     onProgress,
-  });
-  onProgress?.(`Monarch: ${transactions.length} untagged retail charge(s) match active merchant patterns.`);
-
-  renderPinBadgeBar(transactions.length, lookback);
-  browserAPI.runtime.sendMessage?.({
-    type: "UPDATE_BADGE",
-    count: transactions.length,
-    lookbackDays: lookback,
-  });
-
-  onProgress?.("Matcher: running Tier 1–4 reconciliation + closest near-match analysis...");
-  const tier1 = matchDirect(receipts, transactions, tolerance, 14, learnedCategoryRules);
-  const tier2 = matchSplitShipments(receipts, transactions, tier1.matchedOrderIds, tier1.matchedTxIds, tolerance, 28, learnedCategoryRules);
-  const tierTip = matchDeliveryTips(receipts, transactions, tier2.matchedOrderIds, tier2.matchedTxIds, tolerance, tier1.tipConsumedOrderIds, learnedCategoryRules);
-  const tierRefund = matchRefunds(receipts, transactions, tierTip.matchedOrderIds, tierTip.matchedTxIds, tolerance, learnedCategoryRules);
-
-  const matches = [...tier1.matches, ...tier2.matches, ...tierTip.matches, ...tierRefund.matches];
-  const closest = findClosestCandidates(
-    receipts,
-    transactions,
-    tierRefund.matchedOrderIds,
-    tierRefund.matchedTxIds,
-    learnedCategoryRules,
-    50
-  );
-  const unmatchedReceipts = receipts
-    .filter(r => !tierRefund.matchedOrderIds.has(r.orderId))
-    .slice(0, 150);
-  onProgress?.(
-    `Result: ${tier1.matches.length} direct, ${tier2.matches.length} split, ${tierTip.matches.length} tip, ${tierRefund.matches.length} refund, ${closest.nearMatches.length} near-match, ${closest.orphanCharges.length} unmatched.`
-  );
-
-  const stripRaw = (k, v) => (k === "rawData" || k === "rawHtml" || k === "raw" ? undefined : v);
-  const state = {
-    inProgress: false,
-    timestamp: Date.now(),
-    lookbackDays: lookback,
-    receiptCount: receipts.length,
-    untaggedTxCount: transactions.length,
-    counts: {
-      direct: tier1.matches.length,
-      split: tier2.matches.length,
-      tip: tierTip.matches.length,
-      refund: tierRefund.matches.length,
-      near: closest.nearMatches.length,
-      orphan: closest.orphanCharges.length,
+    signal: popupScanAbort.signal,
+    authedPlatforms: lastRetailerChecks.filter(c => c.authenticated).map(c => c.id),
+    onUntaggedCount: count => {
+      renderPinBadgeBar(count, lookback);
+      browserAPI.runtime.sendMessage?.({ type: "UPDATE_BADGE", count, lookbackDays: lookback });
     },
-    verboseLog: verboseLog.slice(-60),
-    matches: JSON.parse(JSON.stringify(matches, stripRaw)),
-    nearMatches: JSON.parse(JSON.stringify(closest.nearMatches, stripRaw)),
-    orphanCharges: closest.orphanCharges,
-    unmatchedReceipts: JSON.parse(JSON.stringify(unmatchedReceipts, stripRaw)),
-  };
+  });
+  popupScanAbort = null;
+
+  const state = { ...result.state, verboseLog: verboseLog.slice(-60) };
   try {
-    const serialized = JSON.stringify(state);
     const toStore =
-      serialized.length > 1_500_000
+      JSON.stringify(state).length > 1_500_000
         ? { ...state, matches: [], nearMatches: [], unmatchedReceipts: [], cacheTruncated: true }
         : state;
-    await browserAPI.storage.local.remove?.("last_scan_state").catch?.(() => {});
+    await browserAPI.storage.local.remove?.("last_scan_state")?.catch?.(e => logDiag("popup.scan.clearState", e));
     await browserAPI.storage.local.set({ last_scan_state: toStore });
   } catch (cacheErr) {
+    logDiag("popup.scan.cacheState", cacheErr);
     try {
       await browserAPI.storage.local.remove?.("last_scan_state");
-    } catch (_) {}
-    console.warn("Milkweed: skipped persisting scan cache due to storage quota:", cacheErr?.message || cacheErr);
+    } catch (e) {
+      logDiag("popup.scan.clearState", e);
+    }
   }
-  return {
-    state,
-    matches,
-    nearMatches: closest.nearMatches,
-    orphanCharges: closest.orphanCharges,
-    unmatchedReceipts,
-  };
+  return { ...result, state };
 }
 
 function linkOrphanChargeToReceipt(ch, receipt) {
@@ -1010,7 +956,10 @@ function renderOrphanCharges(orphanCharges = [], expandByDefault = false) {
 
   const canManualMatch = currentUnmatchedReceipts.length > 0;
   const authedIds = new Set(lastRetailerChecks.filter(c => c.authenticated).map(c => c.id));
-  unmatchedSummaryEl.textContent = `Unmatched bank charges to check (${currentOrphanCharges.length})`;
+  unmatchedSummaryEl.textContent =
+    currentOrphanTruncated > 0
+      ? `Unmatched bank charges to check (${currentOrphanCharges.length} of ${currentOrphanCharges.length + currentOrphanTruncated} shown)`
+      : `Unmatched bank charges to check (${currentOrphanCharges.length})`;
   unmatchedListEl.innerHTML = currentOrphanCharges
     .map((ch, idx) => {
       const sign = ch.isCredit ? "+" : "-";
@@ -1119,6 +1068,7 @@ function renderOrphanCharges(orphanCharges = [], expandByDefault = false) {
 
 function presentScanOutcome(state, exactMatches = [], nearMatches = [], orphanCharges = [], unmatchedReceipts = null) {
   lastScanState = state || null;
+  currentOrphanTruncated = Number(state?.orphanTruncatedCount || 0);
   currentMatches = [...exactMatches, ...nearMatches];
   if (Array.isArray(unmatchedReceipts)) {
     currentUnmatchedReceipts = unmatchedReceipts;
@@ -1238,7 +1188,7 @@ async function handleScan() {
             markVerboseHistoryAvailable();
           }
         }
-      } catch (_) {}
+      } catch (e) { logDiag("popup:1191", e); }
     }, 800);
 
     try {
@@ -1296,7 +1246,8 @@ async function handleScan() {
 
     presentScanOutcome(state, exactMatches, nearMatches, orphanCharges, unmatchedReceipts);
   } catch (err) {
-    if (runId !== activeScanRunId) return;
+    if (runId !== activeScanRunId || isAbortError(err)) return;
+    logDiag("popup.handleScan", err);
     appendLog(`ERROR: ${err?.message || String(err)}`);
     statusMessageEl.textContent = `Reconciliation error: ${err.message}`;
   } finally {
@@ -1322,7 +1273,7 @@ async function persistLearnedCategoryOverride(match, categoryName) {
       learnedCategoryRules[`merchant:${match.order.merchantName.toLowerCase()}`] = categoryName;
     }
     await browserAPI.storage.local.set({ learned_category_rules: learnedCategoryRules });
-  } catch (_) {}
+  } catch (e) { logDiag("popup:1276", e); }
 }
 
 async function persistLearnedItemCategoryOverride(item, categoryName) {
@@ -1333,7 +1284,7 @@ async function persistLearnedItemCategoryOverride(item, categoryName) {
       learnedCategoryRules[titleKey] = categoryName;
       await browserAPI.storage.local.set({ learned_category_rules: learnedCategoryRules });
     }
-  } catch (_) {}
+  } catch (e) { logDiag("popup:1287", e); }
 }
 
 function renderMatchesTable(matches) {
@@ -1587,37 +1538,11 @@ function updateApplyButton() {
 
 function handleExportCsv() {
   if (currentMatches.length === 0) return;
-
-  const headers = ["Bank Date", "Bank Amount", "Merchant", "Order ID", "Tier", "Category", "Items", "Order URL"];
-  const rows = [headers.join(",")];
-
-  currentMatches.forEach(match => {
-    const dateStr = match.transactions.map(t => (t.date ? t.date.toISOString().split("T")[0] : "")).join("; ");
-    const amtStr = match.transactions.map(t => (t.isCredit ? "+" : "-") + t.absAmount.toFixed(2)).join("; ");
-    const itemsStr = match.order.items
-      .map(i => `${i.quantity}x ${(i.name || i.title || "").replace(/"/g, '""')} ($${i.unitPrice ?? i.price ?? 0})`)
-      .join("; ");
-    const cat = (match.selectedCategoryName || match.categoryId || "Shopping").replace(/"/g, '""');
-    const merch = (match.order.merchantName || "Retail").replace(/"/g, '""');
-
-    rows.push([
-      `"${dateStr}"`,
-      `"${amtStr}"`,
-      `"${merch}"`,
-      `"${String(match.order.orderId).replace(/"/g, '""')}"`,
-      `"${match.tier}"`,
-      `"${cat}"`,
-      `"${itemsStr}"`,
-      `"${safeHttpUrl(match.order.orderUrl)}"`
-    ].join(","));
-  });
-
-  const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const blob = new Blob([buildMatchesCsv(currentMatches)], { type: "text/csv;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
-  const dateStr = new Date().toISOString().split("T")[0];
   a.href = url;
-  a.download = `milkweed-sync-${dateStr}.csv`;
+  a.download = `milkweed-sync-${new Date().toISOString().split("T")[0]}.csv`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -1745,20 +1670,16 @@ async function handleApply() {
 
   if (backupItems.length > 0) {
     try {
-      await browserAPI.storage.local.remove("last_scan_state").catch?.(() => {});
-      await browserAPI.storage.local.set({
-        last_sync_backup: {
-          timestamp: Date.now(),
-          items: backupItems,
-        },
-      });
+      await browserAPI.storage.local.remove("last_scan_state")?.catch?.(e => logDiag("popup.apply.clearState", e));
+      await pushUndoEntry({ source: "manual", items: backupItems });
     } catch (backupErr) {
+      logDiag("popup.apply.undoBackup", backupErr);
       console.warn("Milkweed: could not persist undo backup:", backupErr?.message || backupErr);
     }
     await checkUndoState();
   }
 
-  refreshPinBadgeCount();
+  refreshPinBadgeCount({ force: true });
 
   if (failedCount > 0) {
     statusMessageEl.textContent = `Applied ${appliedCount} updates (${failedCount} failed: ${lastErrorMsg}).`;
@@ -1771,9 +1692,8 @@ async function handleApply() {
 }
 
 async function handleUndo() {
-  const data = await browserAPI.storage.local.get("last_sync_backup");
-  const backup = data.last_sync_backup;
-  if (!backup || !backup.items || backup.items.length === 0) return;
+  const backup = await peekUndoEntry();
+  if (!backup) return;
 
   const confirmed = confirm(`Revert ${backup.items.length} transaction updates in Monarch Money back to their previous notes and categories?`);
   if (!confirmed) return;
@@ -1801,12 +1721,12 @@ async function handleUndo() {
   }
 
   if (failed === 0) {
-    await browserAPI.storage.local.remove("last_sync_backup");
+    await popUndoEntry();
   }
   await checkUndoState();
   undoBtn.disabled = false;
 
-  refreshPinBadgeCount();
+  refreshPinBadgeCount({ force: true });
 
   statusMessageEl.textContent =
     failed > 0

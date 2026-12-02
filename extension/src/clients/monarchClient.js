@@ -3,362 +3,31 @@
  */
 
 import { Transaction } from "../engine/models.js";
+import { logDiag, throwIfAborted } from "../utils/diag.js";
+import {
+  ALL_TRANSACTIONS_QUERY,
+  UPDATE_TRANSACTION_MUTATION,
+  SET_TRANSACTION_TAGS_MUTATION,
+  CREATE_TAG_MUTATION,
+  UPDATE_TRANSACTION_SPLIT_MUTATION,
+  GET_CATEGORIES_QUERY,
+  GET_TAGS_QUERY,
+  ALL_TRANSACTIONS_MINIMAL_QUERY,
+  INTROSPECT_SCHEMA_QUERY,
+} from "./monarchQueries.js";
+import {
+  extractOperationName,
+  pinpointGraphQLErrors,
+  sleepMs,
+  isTransientHttpStatus,
+  formatCompactCount,
+  computeMinimalSearchRoots,
+  mergeReceiptNoteWithExisting,
+} from "./monarchUtils.js";
+
 
 const GRAPHQL_URL = "https://api.monarch.com/graphql";
 const MAX_TRANSACTIONS_TO_SCAN = 2000;
-
-const ALL_TRANSACTIONS_QUERY = `
-  query GetRetailTransactions(
-    $offset: Int
-    $limit: Int
-    $filters: TransactionFilterInput
-    $orderBy: TransactionOrdering
-  ) {
-    allTransactions(filters: $filters) {
-      totalCount
-      results(offset: $offset, limit: $limit, orderBy: $orderBy) {
-        id
-        amount
-        date
-        pending
-        isSplitTransaction
-        hasSplitTransactions
-        notes
-        merchant {
-          id
-          name
-        }
-        category {
-          id
-          name
-        }
-        account {
-          id
-          displayName
-        }
-        tags {
-          id
-          name
-        }
-        plaidName
-      }
-    }
-  }
-`;
-
-const UPDATE_TRANSACTION_MUTATION = `
-  mutation UpdateTransaction(
-    $input: UpdateTransactionMutationInput!
-  ) {
-    updateTransaction(input: $input) {
-      transaction {
-        id
-        notes
-        category {
-          id
-          name
-        }
-      }
-      errors {
-        message
-        code
-        fieldErrors {
-          field
-          messages
-        }
-      }
-    }
-  }
-`;
-
-const SET_TRANSACTION_TAGS_MUTATION = `
-  mutation SetTransactionTags($input: SetTransactionTagsInput!) {
-    setTransactionTags(input: $input) {
-      transaction {
-        id
-        tags {
-          id
-          name
-        }
-      }
-      errors {
-        message
-        code
-        fieldErrors {
-          field
-          messages
-        }
-      }
-    }
-  }
-`;
-
-const CREATE_TAG_MUTATION = `
-  mutation CreateTag($input: CreateTransactionTagInput!) {
-    createTransactionTag(input: $input) {
-      tag {
-        id
-        name
-      }
-      errors {
-        message
-        code
-        fieldErrors {
-          field
-          messages
-        }
-      }
-    }
-  }
-`;
-
-const UPDATE_TRANSACTION_SPLIT_MUTATION = `
-  mutation UpdateTransactionSplit($input: UpdateTransactionSplitMutationInput!) {
-    updateTransactionSplit(input: $input) {
-      transaction {
-        id
-        hasSplitTransactions
-        splitTransactions {
-          id
-          amount
-          notes
-          merchant {
-            id
-            name
-          }
-          category {
-            id
-            name
-          }
-        }
-      }
-      errors {
-        message
-        code
-        fieldErrors {
-          field
-          messages
-        }
-      }
-    }
-  }
-`;
-
-const GET_CATEGORIES_QUERY = `
-  query GetCategories {
-    categories {
-      id
-      name
-      group {
-        name
-      }
-    }
-  }
-`;
-
-const GET_TAGS_QUERY = `
-  query GetHouseholdTransactionTags {
-    householdTransactionTags {
-      id
-      name
-      color
-    }
-  }
-`;
-
-const ALL_TRANSACTIONS_MINIMAL_QUERY = `
-  query GetRetailTransactionsMinimal(
-    $offset: Int
-    $limit: Int
-    $filters: TransactionFilterInput
-  ) {
-    allTransactions(filters: $filters) {
-      totalCount
-      results(offset: $offset, limit: $limit) {
-        id
-        amount
-        date
-        pending
-        isSplitTransaction
-        notes
-        merchant {
-          id
-          name
-        }
-        category {
-          id
-          name
-        }
-        account {
-          id
-          displayName
-        }
-        tags {
-          id
-          name
-        }
-        plaidName
-      }
-    }
-  }
-`;
-
-const INTROSPECT_SCHEMA_QUERY = `
-  query IntrospectMonarchSchema {
-    queryType: __type(name: "Query") {
-      fields {
-        name
-        args {
-          name
-          type {
-            name
-            kind
-            ofType { name kind }
-          }
-        }
-        type {
-          name
-          kind
-          fields {
-            name
-            args {
-              name
-              type { name kind ofType { name kind } }
-            }
-          }
-          ofType {
-            name
-            kind
-            fields {
-              name
-              args {
-                name
-                type { name kind ofType { name kind } }
-              }
-            }
-          }
-        }
-      }
-    }
-    allTxConn: __type(name: "TransactionConnection") {
-      fields {
-        name
-        args {
-          name
-          type { name kind ofType { name kind } }
-        }
-      }
-    }
-    txType: __type(name: "Transaction") {
-      fields {
-        name
-      }
-    }
-    filterInput: __type(name: "TransactionFilterInput") {
-      inputFields {
-        name
-        type { name kind ofType { name kind } }
-      }
-    }
-    updateInput: __type(name: "UpdateTransactionMutationInput") {
-      inputFields {
-        name
-        type { name kind ofType { name kind } }
-      }
-    }
-  }
-`;
-
-function extractOperationName(query) {
-  const m = String(query || "").match(/(?:query|mutation)\s+([A-Za-z0-9_]+)/);
-  return m ? m[1] : null;
-}
-
-function pinpointGraphQLErrors(query, responseText) {
-  const lines = String(query || "").split("\n");
-  const pinpointed = [];
-  try {
-    const parsed = JSON.parse(responseText || "{}");
-    for (const err of parsed?.errors || []) {
-      const msg = err?.message || "GraphQL error";
-      const locs = Array.isArray(err?.locations) ? err.locations : [];
-      if (locs.length === 0) {
-        pinpointed.push(msg);
-        continue;
-      }
-      for (const loc of locs) {
-        const ln = Number(loc?.line || 0);
-        const col = Number(loc?.column || 0);
-        const srcLine = ln >= 1 && ln <= lines.length ? lines[ln - 1].trim() : "<out-of-range>";
-        pinpointed.push(`L${ln}:${col} [${srcLine}] -> ${msg}`);
-      }
-    }
-  } catch (_) {}
-  return pinpointed;
-}
-
-function sleepMs(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function isTransientHttpStatus(status) {
-  return status === 0 || status === 429 || status === 502 || status === 503 || status === 504;
-}
-
-function formatCompactCount(n) {
-  const num = Number(n) || 0;
-  if (num >= 10000) return `~${Math.round(num / 1000)}k`;
-  if (num >= 1000) return `~${(num / 1000).toFixed(1).replace(/\.0$/, "")}k`;
-  return String(num);
-}
-
-/**
- * Compute a minimal set of substring search roots from merchant patterns so multi-year
- * Monarch scans can filter server-side instead of paging through tens of thousands of rows.
- */
-export function computeMinimalSearchRoots(patterns = []) {
-  const cleaned = [];
-  for (const raw of patterns || []) {
-    const s = String(raw || "")
-      .toLowerCase()
-      .replace(/[*]/g, "")
-      .trim();
-    if (s.length < 3) continue;
-    cleaned.push(s);
-  }
-  cleaned.sort((a, b) => a.length - b.length || a.localeCompare(b));
-
-  const roots = [];
-  for (const cand of cleaned) {
-    if (roots.some(r => cand.includes(r))) continue;
-    roots.push(cand);
-  }
-  return roots;
-}
-
-/**
- * Preserve any handwritten user note in Monarch above a `---` divider when syncing a receipt note.
- */
-export function mergeReceiptNoteWithExisting(existingNotes = "", receiptNote = "") {
-  const existing = String(existingNotes || "").trim();
-  const incoming = String(receiptNote || "").trim();
-  if (!existing) return incoming;
-  if (!incoming) return existing;
-  if (existing.includes(incoming)) return existing;
-
-  const dividerIdx = existing.indexOf("\n---\n");
-  if (dividerIdx !== -1) {
-    const userPrefix = existing.slice(0, dividerIdx).trim();
-    return userPrefix ? `${userPrefix}\n---\n${incoming}` : incoming;
-  }
-
-  const looksAutoGenerated =
-    /^(?:\d+\s*x\s+|Shipment\s+\d+\s+of\s+\d+:|Refund\s*\/\s*Return:|Delivery\s+Tip:)/i.test(existing);
-  if (looksAutoGenerated) {
-    return incoming;
-  }
-  return `${existing}\n---\n${incoming}`;
-}
 
 export class MonarchClient {
   constructor(token = null) {
@@ -385,7 +54,7 @@ export class MonarchClient {
         const cookies = await browserAPI.cookies.getAll({ domain });
         const csrf = (cookies || []).find(c => c.name.toLowerCase() === "csrftoken" && c.value);
         if (csrf?.value) return csrf.value;
-      } catch (_) {}
+      } catch (e) { logDiag("monarchClient:57", e); }
     }
     return null;
   }
@@ -424,7 +93,7 @@ export class MonarchClient {
         await browserAPI?.storage?.local?.set({ monarch_client_diag: diag }).catch?.(() => {});
         return this.token;
       }
-    } catch (_) {}
+    } catch (e) { logDiag("monarchClient:96", e); }
 
     // 2. Query any open app.monarch.com / app.monarchmoney.com tab directly via content script message
     try {
@@ -630,11 +299,13 @@ export class MonarchClient {
       let lastResp = null;
       for (let i = 0; i < delays.length; i++) {
         if (delays[i] > 0) await sleepMs(delays[i]);
+        throwIfAborted(this._signal);
         lastResp = await fetch(GRAPHQL_URL, {
           method: "POST",
           credentials: "include",
           headers,
           body: JSON.stringify(payload),
+          signal: this._signal || undefined,
         });
         if (!isTransientHttpStatus(lastResp.status) || i === delays.length - 1) {
           return lastResp;
@@ -672,7 +343,7 @@ export class MonarchClient {
       let bodySnippet = "";
       try {
         bodySnippet = (await resp.clone().text()).slice(0, 300);
-      } catch (_) {}
+      } catch (e) { logDiag("monarchClient:346", e); }
       await browserAPI?.storage?.local?.set({
         monarch_gql_diag: {
           at: new Date().toISOString(),
@@ -695,7 +366,7 @@ export class MonarchClient {
       let bodyText = "";
       try {
         bodyText = await resp.clone().text();
-      } catch (_) {}
+      } catch (e) { logDiag("monarchClient:369", e); }
       const pinpointedLines = pinpointGraphQLErrors(query, bodyText);
       await browserAPI?.storage?.local?.set({
         monarch_gql_diag: {
@@ -943,7 +614,7 @@ export class MonarchClient {
           liveSchemaDiag,
         },
       });
-    } catch (_) {}
+    } catch (e) { logDiag("monarchClient:617", e); }
 
     throw lastError || new Error("Monarch transaction query failed across all retry variants");
   }
@@ -1098,162 +769,183 @@ export class MonarchClient {
     return resolvedIds;
   }
 
-  async _fetchRetailViaServerSearch({ startDate, endDate, roots, pageSize = 200, onProgress = null }) {
-    const byId = new Map();
-    const maxPerRoot = 1200;
+  /**
+   * Page through allTransactions (optionally filtered by `search`) until `totalCount` is reached.
+   * Stops at `maxTransactions` and reports `truncated: true` when rows were left unread.
+   */
+  async _fetchAllPages({ startDate, endDate, search = "", pageSize = 200, maxTransactions = 25000, signal = null, onPage = null, initialData = null }) {
+    const rows = [];
+    let offset = 0;
+    let total = null;
+    let truncated = false;
+    let first = initialData;
+    while (true) {
+      throwIfAborted(signal);
+      if (offset >= maxTransactions) {
+        truncated = total === null || offset < total;
+        break;
+      }
+      const data =
+        first ||
+        (await this._fetchTransactionsPageWithRetry({ startDate, endDate, limit: pageSize, offset, search }));
+      first = null;
+      const block = data?.allTransactions;
+      const batch = block?.results || [];
+      total = block?.totalCount ?? total ?? batch.length;
+      rows.push(...batch);
+      offset += batch.length;
+      onPage?.(rows.length, total);
+      if (batch.length === 0 || offset >= total) break;
+    }
+    return { rows, total, truncated };
+  }
 
-    // Probe first root to confirm server-side search filter is respected (not returning full 20k+ household ledger)
-    const probeRoot = roots[0];
+  /**
+   * Fetch candidate retail rows using Monarch's server-side `search` filter, one request stream per root.
+   * Returns null when the server ignores `search` (probe returns the whole ledger) so callers can fall back.
+   */
+  async _fetchRetailViaServerSearch({ startDate, endDate, roots, fullTotal, pageSize = 200, maxTransactions = 25000, signal = null, onProgress = null }) {
+    const byId = new Map();
+    let truncated = false;
+
     const probeData = await this._fetchTransactionsPageWithRetry({
       startDate,
       endDate,
       limit: pageSize,
       offset: 0,
-      search: probeRoot,
+      search: roots[0],
     });
-    const probeBlock = probeData?.allTransactions;
-    const probeBatch = probeBlock?.results || [];
-    const probeTotal = probeBlock?.totalCount ?? probeBatch.length;
-    if (probeTotal > 4000 && roots.length > 1) {
-      return null; // Fallback to single-pass pagination if server search wasn't applied
+    const probeTotal = probeData?.allTransactions?.totalCount ?? null;
+    if (probeTotal !== null && fullTotal > pageSize && probeTotal >= fullTotal) {
+      return null; // Server returned the whole ledger for a merchant search: search filter not applied
     }
-
-    const ingestRootPages = async (root, initialData = null) => {
-      let offset = 0;
-      while (offset < maxPerRoot) {
-        const data =
-          offset === 0 && initialData
-            ? initialData
-            : await this._fetchTransactionsPageWithRetry({
-                startDate,
-                endDate,
-                limit: pageSize,
-                offset,
-                search: root,
-              });
-        const block = data?.allTransactions;
-        const batch = block?.results || [];
-        const total = block?.totalCount ?? batch.length;
-        for (const t of batch) {
-          if (t?.id && !byId.has(t.id)) {
-            byId.set(t.id, t);
-          }
-        }
-        offset += batch.length;
-        if (batch.length === 0 || offset >= total) break;
-      }
-    };
 
     let completed = 0;
-    await ingestRootPages(probeRoot, probeData);
-    completed += 1;
-    onProgress?.(
-      `Fetched ${Math.round((completed / roots.length) * 100)}% of Monarch retail filters (${byId.size} candidate charges)`
-    );
+    const ingestRoot = async (root, initialData = null) => {
+      const res = await this._fetchAllPages({ startDate, endDate, search: root, pageSize, maxTransactions, signal, initialData });
+      if (res.truncated) truncated = true;
+      for (const t of res.rows) {
+        if (t?.id && !byId.has(t.id)) byId.set(t.id, t);
+      }
+      completed += 1;
+      const pct = Math.min(100, Math.round((completed / roots.length) * 100));
+      onProgress?.(`Fetched ${pct}% of Monarch retail filters (${byId.size} candidate charges)`);
+    };
 
+    await ingestRoot(roots[0], probeData);
     const remaining = roots.slice(1);
-    const concurrency = 3;
+    const concurrency = 4;
     for (let i = 0; i < remaining.length; i += concurrency) {
-      const slice = remaining.slice(i, i + concurrency);
-      await Promise.all(
-        slice.map(async (root) => {
-          await ingestRootPages(root);
-          completed += 1;
-          const pct = Math.min(100, Math.round((completed / roots.length) * 100));
-          onProgress?.(`Fetched ${pct}% of Monarch retail filters (${byId.size} candidate charges)`);
-        })
-      );
+      throwIfAborted(signal);
+      await Promise.all(remaining.slice(i, i + concurrency).map(root => ingestRoot(root)));
     }
-
-    return Array.from(byId.values());
+    return { rows: Array.from(byId.values()), truncated };
   }
 
   /**
    * Fetch untagged retail transactions for reconciliation across supported merchants.
-   * Paginates across the full lookback window (using server-side merchant search roots on
-   * multi-year windows) and excludes pending, synced, and user-ignored charges.
+   * For lookbacks over 90 days, chooses server-side merchant search whenever it needs fewer requests
+   * than paging the whole ledger. Excludes pending, synced, and user-ignored charges.
+   * Sets `this.lastFetchTruncated` when the transaction cap stopped the fetch early.
    * @param {Object} options
    * @param {number} [options.daysBack=60]
    * @param {string[]} [options.merchantPatterns=[]] - Substrings to filter against merchant/plaidName
    * @param {string[]|Set<string>} [options.ignoredTxIds=null] - Optional ignored transaction IDs
+   * @param {AbortSignal} [options.signal=null] - Cancels pagination and in-flight direct requests
    */
   async fetchUntaggedRetailTransactions({
     daysBack = 60,
     merchantPatterns = [],
     ignoredTxIds = null,
     onProgress = null,
+    signal = null,
   } = {}) {
     const browserAPI = globalThis.browser || globalThis.chrome;
-    const end = new Date();
-    const start = new Date();
-    start.setDate(end.getDate() - daysBack);
+    this._signal = signal;
+    this.lastFetchTruncated = false;
+    try {
+      const end = new Date();
+      const start = new Date();
+      start.setDate(end.getDate() - daysBack);
 
-    const startDate = start.toISOString().split("T")[0];
-    const endDate = end.toISOString().split("T")[0];
-    const pageSize = 200;
-    const maxTransactions =
-      daysBack > 1095 ? 25000 : daysBack > 365 ? 15000 : daysBack > 90 ? 6000 : MAX_TRANSACTIONS_TO_SCAN;
+      const startDate = start.toISOString().split("T")[0];
+      const endDate = end.toISOString().split("T")[0];
+      const pageSize = 200;
+      const maxTransactions =
+        daysBack > 1095 ? 25000 : daysBack > 365 ? 15000 : daysBack > 90 ? 6000 : MAX_TRANSACTIONS_TO_SCAN;
 
-    let ignoredSet = new Set();
-    if (ignoredTxIds instanceof Set) {
-      ignoredSet = ignoredTxIds;
-    } else if (Array.isArray(ignoredTxIds)) {
-      ignoredSet = new Set(ignoredTxIds.map(String));
-    } else {
-      try {
-        const storedIgnored = await browserAPI?.storage?.local?.get?.("ignored_tx_ids");
-        if (Array.isArray(storedIgnored?.ignored_tx_ids)) {
-          ignoredSet = new Set(storedIgnored.ignored_tx_ids.map(String));
+      let ignoredSet = new Set();
+      if (ignoredTxIds instanceof Set) {
+        ignoredSet = ignoredTxIds;
+      } else if (Array.isArray(ignoredTxIds)) {
+        ignoredSet = new Set(ignoredTxIds.map(String));
+      } else {
+        try {
+          const storedIgnored = await browserAPI?.storage?.local?.get?.("ignored_tx_ids");
+          if (Array.isArray(storedIgnored?.ignored_tx_ids)) {
+            ignoredSet = new Set(storedIgnored.ignored_tx_ids.map(String));
+          }
+        } catch (e) {
+          logDiag("monarchClient.ignoredTxIds", e);
         }
-      } catch (_) {}
-    }
+      }
 
-    const searchRoots = computeMinimalSearchRoots(merchantPatterns);
-    let allResults = null;
+      onProgress?.(`Monarch: querying transactions from ${startDate} to ${endDate}...`);
 
-    onProgress?.(`Monarch: querying transactions from ${startDate} to ${endDate}...`);
+      let allResults = null;
+      let truncated = false;
+      const searchRoots = computeMinimalSearchRoots(merchantPatterns);
 
-    // On multi-year lookbacks (> 90 days), filter server-side by minimal merchant search roots
-    // so we fetch ~200 retail rows instead of paging through ~22,000 household transactions.
-    if (daysBack > 90 && searchRoots.length > 0 && searchRoots.length <= 18) {
-      try {
-        allResults = await this._fetchRetailViaServerSearch({
+      if (daysBack > 90 && searchRoots.length > 0) {
+        try {
+          const countData = await this._fetchTransactionsPageWithRetry({ startDate, endDate, limit: 1, offset: 0 });
+          const fullTotal = countData?.allTransactions?.totalCount ?? null;
+          const pagesNeeded = fullTotal ? Math.ceil(Math.min(fullTotal, maxTransactions) / pageSize) : 0;
+          if (fullTotal && searchRoots.length < pagesNeeded) {
+            const searched = await this._fetchRetailViaServerSearch({
+              startDate,
+              endDate,
+              roots: searchRoots,
+              fullTotal,
+              pageSize,
+              maxTransactions,
+              signal,
+              onProgress,
+            });
+            if (searched) {
+              allResults = searched.rows;
+              truncated = searched.truncated;
+            }
+          }
+        } catch (e) {
+          if (e?.name === "AbortError") throw e;
+          logDiag("monarchClient.serverSearch", e);
+          allResults = null;
+        }
+      }
+
+      if (!allResults) {
+        const res = await this._fetchAllPages({
           startDate,
           endDate,
-          roots: searchRoots,
           pageSize,
-          onProgress,
+          maxTransactions,
+          signal,
+          onPage: (loaded, total) => {
+            const effectiveTotal = Math.max(total || 0, loaded);
+            const pct = effectiveTotal > 0 ? Math.min(100, Math.round((loaded / effectiveTotal) * 100)) : 100;
+            onProgress?.(`Fetched ${pct}% of ${formatCompactCount(effectiveTotal)} Monarch transactions`);
+          },
         });
-      } catch (_) {
-        allResults = null;
+        allResults = res.rows;
+        truncated = res.truncated;
       }
-    }
 
-    if (!allResults) {
-      allResults = [];
-      let offset = 0;
-      while (offset < maxTransactions) {
-        const data = await this._fetchTransactionsPageWithRetry({
-          startDate,
-          endDate,
-          limit: pageSize,
-          offset,
-        });
-        const block = data?.allTransactions;
-        const batch = block?.results || [];
-        const totalCount = block?.totalCount ?? batch.length;
-
-        allResults.push(...batch);
-        offset += batch.length;
-        const effectiveTotal = Math.max(totalCount || 0, allResults.length);
-        const pct = effectiveTotal > 0 ? Math.min(100, Math.round((allResults.length / effectiveTotal) * 100)) : 100;
-        onProgress?.(`Fetched ${pct}% of ${formatCompactCount(effectiveTotal)} Monarch transactions`);
-
-        if (batch.length === 0 || offset >= totalCount) {
-          break;
-        }
+      if (truncated) {
+        this.lastFetchTruncated = true;
+        onProgress?.(`Warning: stopped at ${maxTransactions.toLocaleString()} Monarch transactions; older charges in this window were not checked.`);
+        logDiag("monarchClient.truncated", `Transaction cap ${maxTransactions} reached for ${daysBack}d lookback`);
       }
-    }
 
     const normalizedPatterns = merchantPatterns.map(p => p.toLowerCase()).filter(Boolean);
 
@@ -1292,8 +984,11 @@ export class MonarchClient {
       );
     }
 
-    await browserAPI?.storage?.local?.remove?.("monarch_gql_diag")?.catch?.(() => {});
+    await browserAPI?.storage?.local?.remove?.("monarch_gql_diag")?.catch?.(e => logDiag("monarchClient.clearDiag", e));
     return untagged;
+    } finally {
+      this._signal = null;
+    }
   }
 
   /**

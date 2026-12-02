@@ -3,6 +3,8 @@
  * Standard interface for all retail platform connectors.
  */
 
+import { logDiag } from "../utils/diag.js";
+
 export class BaseConnector {
   /**
    * @param {Object} options
@@ -107,7 +109,7 @@ export class BaseConnector {
       if (resp.ok && !isLoginRedirect(resp.url)) {
         return resp;
       }
-    } catch (_) {}
+    } catch (e) { logDiag("baseConnector:110", e); }
 
     const queryPatterns = tabUrlPatterns || this.requiredOrigins;
     if (browserAPI?.tabs?.query && browserAPI?.tabs?.sendMessage && Array.isArray(queryPatterns) && queryPatterns.length > 0) {
@@ -136,9 +138,9 @@ export class BaseConnector {
                 json: async () => JSON.parse(proxyRes.text),
               };
             }
-          } catch (_) {}
+          } catch (e) { logDiag("baseConnector:139", e); }
         }
-      } catch (_) {}
+      } catch (e) { logDiag("baseConnector:141", e); }
     }
 
     return (

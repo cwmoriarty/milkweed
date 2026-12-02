@@ -8,6 +8,7 @@ import { TargetConnector } from "./targetConnector.js";
 import { ShopAppConnector } from "./shopAppConnector.js";
 import { WalmartConnector } from "./walmartConnector.js";
 import { CostcoConnector } from "./costcoConnector.js";
+import { logDiag, throwIfAborted, isAbortError } from "../utils/diag.js";
 
 function getBrowserAPI() {
   return globalThis.browser || globalThis.chrome;
@@ -62,7 +63,9 @@ export class ConnectorRegistry {
       if (Array.isArray(data?.enabled_connectors)) {
         return data.enabled_connectors;
       }
-    } catch (_) {}
+    } catch (e) {
+      logDiag("registry.getEnabledConnectorIds", e);
+    }
     return ["amazon"];
   }
 
@@ -99,13 +102,14 @@ export class ConnectorRegistry {
   /**
    * Ingest recent receipts across all active connectors in parallel.
    */
-  async fetchAllReceipts({ lookbackDays = 60, onProgress = null }) {
+  async fetchAllReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
     const active = await this.getActiveConnectors();
     onProgress?.(`Active retail connectors (${active.length}): ${active.map(c => c.displayName).join(", ") || "none"}`);
     const results = await Promise.allSettled(
       active.map(async c => {
         onProgress?.(`${c.displayName}: starting receipt fetch (${lookbackDays}d lookback)...`);
-        const list = await c.fetchRecentReceipts({ lookbackDays, onProgress });
+        throwIfAborted(signal);
+        const list = await c.fetchRecentReceipts({ lookbackDays, onProgress, signal });
         onProgress?.(`${c.displayName}: finished (${Array.isArray(list) ? list.length : 0} receipt(s) in window).`);
         return list;
       })
@@ -115,8 +119,9 @@ export class ConnectorRegistry {
     results.forEach((res, index) => {
       if (res.status === "fulfilled" && Array.isArray(res.value)) {
         allReceipts.push(...res.value);
-      } else {
+      } else if (!isAbortError(res.reason)) {
         onProgress?.(`${active[index].displayName}: error — ${res.reason?.message || res.reason}`);
+        logDiag(`registry.${active[index].id}`, res.reason);
         console.warn(`Connector ${active[index].id} failed:`, res.reason);
       }
     });

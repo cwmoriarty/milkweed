@@ -6,32 +6,18 @@
 
 import { ConnectorRegistry } from "../connectors/registry.js";
 import { MonarchClient } from "../clients/monarchClient.js";
-import {
-  matchDirect,
-  matchSplitShipments,
-  matchDeliveryTips,
-  matchRefunds,
-  findClosestCandidates,
-  buildSplitsForOrder,
-} from "../engine/matcher.js";
+import { matchDirect, buildSplitsForOrder } from "../engine/matcher.js";
+import { runReconciliationScan, getRecentAuthedPlatforms } from "../engine/scanPipeline.js";
+import { pushUndoEntry } from "../utils/undoStack.js";
+import { logDiag, isAbortError } from "../utils/diag.js";
 
 const browserAPI = globalThis.browser || globalThis.chrome;
 
 const AUTO_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
-const CONNECTOR_PATTERNS = {
-  amazon: ["amazon", "amzn", "prime video", "kindle", "audible", "whole foods", "amazon fresh", "aws"],
-  target: ["target", "target.com", "tgt", "target circle", "target store", "target t-", "shipt"],
-  shop_app: [
-    "shop pay", "shopify", "shop.com", "shop.app", "sp *", "sp ", "quince", "vuori", "allbirds", "brooklinen",
-    "glossier", "oura", "cotopaxi", "ruggable", "rothys", "blueland", "gymshark",
-    "bombas", "chubbies", "caraway", "our place"
-  ],
-  walmart: ["walmart", "wal-mart", "wm supercenter", "walmart.com", "walmart grocery"],
-  costco: ["costco", "costco wholesale", "costco.com", "costco gas", "costco whse"],
-};
 
 let activeScanPromise = null;
+let activeScanAbort = null;
 let activeScanGeneration = 0;
 let activeScanStartedAt = null;
 let activeScanLog = [];
@@ -99,12 +85,16 @@ browserAPI?.runtime?.onMessage?.addListener((message, _sender, sendResponse) => 
   if (message?.type === "CANCEL_SCAN") {
     const run = async () => {
       activeScanGeneration += 1;
+      activeScanAbort?.abort();
+      activeScanAbort = null;
       activeScanPromise = null;
       activeScanStartedAt = null;
       activeScanLog = [];
       try {
         await browserAPI?.storage?.local?.remove?.("last_scan_state");
-      } catch (_) {}
+      } catch (e) {
+        logDiag("serviceWorker.cancelScan", e);
+      }
       return { ok: true };
     };
     if (typeof globalThis.browser !== "undefined") {
@@ -138,15 +128,6 @@ browserAPI?.runtime?.onMessage?.addListener((message, _sender, sendResponse) => 
  */
 const MAX_SCAN_CACHE_CHARS = 1_500_000;
 
-function stripBulkyFields(key, value) {
-  if (key === "rawData" || key === "rawHtml" || key === "raw") return undefined;
-  return value;
-}
-
-function serializeMatchesCompact(matches) {
-  return JSON.parse(JSON.stringify(matches || [], stripBulkyFields));
-}
-
 async function saveScanStateSafely(state) {
   if (!browserAPI?.storage?.local?.set) return;
   try {
@@ -155,14 +136,16 @@ async function saveScanStateSafely(state) {
     if (serialized.length > MAX_SCAN_CACHE_CHARS) {
       toStore = { ...state, matches: [], nearMatches: [], unmatchedReceipts: [], cacheTruncated: true };
     }
-    await browserAPI.storage.local.remove?.("last_scan_state").catch?.(() => {});
+    await browserAPI.storage.local.remove?.("last_scan_state")?.catch?.(e => logDiag("serviceWorker.clearScanState", e));
     await browserAPI.storage.local.set({ last_scan_state: toStore });
   } catch (cacheErr) {
     // Non-fatal: Safari enforces tighter storage.local quotas than Chrome/Firefox.
     // Clear stale cache and store a tiny summary so reconciliation still succeeds.
     try {
       await browserAPI.storage.local.remove?.("last_scan_state");
-    } catch (_) {}
+    } catch (e) {
+      logDiag("serviceWorker.clearScanState", e);
+    }
     console.warn("Milkweed: skipped persisting scan cache due to storage quota:", cacheErr?.message || cacheErr);
   }
 }
@@ -173,6 +156,8 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
   }
 
   const myGen = ++activeScanGeneration;
+  const abortController = new AbortController();
+  activeScanAbort = abortController;
   const startedAt = Date.now();
   activeScanStartedAt = startedAt;
   activeScanLog = [];
@@ -184,162 +169,55 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
     if (activeScanLog.length > 60) activeScanLog = activeScanLog.slice(-60);
     try {
       browserAPI?.runtime
-        ?.sendMessage?.({
-          type: "SCAN_PROGRESS",
-          message: msg,
-          line,
-          verboseLog: activeScanLog.slice(-60),
-        })
-        ?.catch?.(() => {});
-    } catch (_) {}
+        ?.sendMessage?.({ type: "SCAN_PROGRESS", message: msg, line, verboseLog: activeScanLog.slice(-60) })
+        ?.catch?.(() => {}); // No popup open to receive progress: expected
+    } catch (e) {
+      logDiag("serviceWorker.progress", e);
+    }
   };
 
   activeScanPromise = (async () => {
     appendLog(`Background scan started (lookback: ${lookbackDays}d, tolerance: ±$${Number(tolerance).toFixed(2)}).`);
-    await saveScanStateSafely({
-      inProgress: true,
-      startedAt,
-      verboseLog: activeScanLog.slice(-60),
-    });
+    await saveScanStateSafely({ inProgress: true, startedAt, verboseLog: activeScanLog.slice(-60) });
 
     try {
       const stored = await browserAPI?.storage?.local?.get(["monarch_token", "learned_category_rules"]);
-      const learnedRules = stored?.learned_category_rules || {};
-
-      const registry = new ConnectorRegistry();
       const monarchClient = new MonarchClient(stored?.monarch_token || null);
       if (!monarchClient.token) {
         await monarchClient.autoDetectToken();
       }
-      if (myGen !== activeScanGeneration) return { cancelled: true };
 
-      const receipts = await registry.fetchAllReceipts({ lookbackDays, onProgress: appendLog });
-      if (myGen !== activeScanGeneration) return { cancelled: true };
-
-      const basePatterns = await registry.getActiveMerchantPatterns();
-      const discoveredMerchants = receipts
-        .map(r => (r.merchantName || "").toLowerCase().trim())
-        .filter(Boolean);
-      const patterns = Array.from(new Set([...basePatterns, ...discoveredMerchants]));
-
-      const transactions = await monarchClient.fetchUntaggedRetailTransactions({
-        daysBack: lookbackDays,
-        merchantPatterns: patterns,
+      const { state } = await runReconciliationScan({
+        registry: new ConnectorRegistry(),
+        monarchClient,
+        lookbackDays,
+        tolerance,
+        learnedRules: stored?.learned_category_rules || {},
         onProgress: appendLog,
+        signal: abortController.signal,
+        authedPlatforms: await getRecentAuthedPlatforms(),
+        onUntaggedCount: count => setBadge(count, lookbackDays),
       });
       if (myGen !== activeScanGeneration) return { cancelled: true };
 
-      setBadge(transactions.length, lookbackDays);
-      appendLog(`Monarch: ${transactions.length} untagged retail charge(s) match active merchant patterns.`);
-      appendLog("Matcher: running Tier 1–4 reconciliation + closest near-match analysis...");
-
-      const tier1 = matchDirect(receipts, transactions, tolerance, 14, learnedRules);
-      const tier2 = matchSplitShipments(
-        receipts,
-        transactions,
-        tier1.matchedOrderIds,
-        tier1.matchedTxIds,
-        tolerance,
-        28,
-        learnedRules
-      );
-      const tierTip = matchDeliveryTips(
-        receipts,
-        transactions,
-        tier2.matchedOrderIds,
-        tier2.matchedTxIds,
-        tolerance,
-        tier1.tipConsumedOrderIds,
-        learnedRules
-      );
-      const tierRefund = matchRefunds(
-        receipts,
-        transactions,
-        tierTip.matchedOrderIds,
-        tierTip.matchedTxIds,
-        tolerance,
-        learnedRules
-      );
-
-      const allMatches = [
-        ...tier1.matches,
-        ...tier2.matches,
-        ...tierTip.matches,
-        ...tierRefund.matches,
-      ];
-
-      const activeConnectors = await registry.getActiveConnectors();
-      const authChecks = await Promise.all(
-        activeConnectors.map(async c => {
-          try {
-            const st = await c.checkAuthStatus();
-            return st?.authenticated ? c.id : null;
-          } catch (_) {
-            return null;
-          }
-        })
-      );
-      const authedPlatforms = new Set(authChecks.filter(Boolean));
-
-      const closest = findClosestCandidates(
-        receipts,
-        transactions,
-        tierRefund.matchedOrderIds,
-        tierRefund.matchedTxIds,
-        learnedRules,
-        50,
-        authedPlatforms
-      );
-
-      const unmatchedReceipts = serializeMatchesCompact(
-        receipts
-          .filter(r => !tierRefund.matchedOrderIds.has(r.orderId))
-          .slice(0, 150)
-      );
-
-      appendLog(
-        `Result: ${tier1.matches.length} direct, ${tier2.matches.length} split, ${tierTip.matches.length} tip, ${tierRefund.matches.length} refund, ${closest.nearMatches.length} near-match, ${closest.orphanCharges.length} unmatched.`
-      );
-
-      const state = {
-        inProgress: false,
-        timestamp: Date.now(),
-        lookbackDays,
-        tolerance,
-        receiptCount: receipts.length,
-        untaggedTxCount: transactions.length,
-        counts: {
-          direct: tier1.matches.length,
-          split: tier2.matches.length,
-          tip: tierTip.matches.length,
-          refund: tierRefund.matches.length,
-          near: closest.nearMatches.length,
-          orphan: closest.orphanCharges.length,
-        },
-        verboseLog: activeScanLog.slice(-60),
-        matches: serializeMatchesCompact(allMatches),
-        nearMatches: serializeMatchesCompact(closest.nearMatches),
-        orphanCharges: closest.orphanCharges,
-        unmatchedReceipts,
-      };
-
-      if (myGen !== activeScanGeneration) return { cancelled: true };
-      await saveScanStateSafely(state);
-      return state;
+      const finalState = { ...state, verboseLog: activeScanLog.slice(-60) };
+      await saveScanStateSafely(finalState);
+      return finalState;
     } catch (err) {
-      if (myGen !== activeScanGeneration) return { cancelled: true };
-      const errorState = {
+      if (myGen !== activeScanGeneration || isAbortError(err)) return { cancelled: true };
+      logDiag("serviceWorker.runBackgroundScan", err);
+      await saveScanStateSafely({
         inProgress: false,
         timestamp: Date.now(),
         error: err?.message || "Reconciliation scan failed",
         verboseLog: activeScanLog.slice(-60),
         matches: [],
-      };
-      await saveScanStateSafely(errorState);
+      });
       throw err;
     } finally {
       if (myGen === activeScanGeneration) {
         activeScanPromise = null;
+        activeScanAbort = null;
         activeScanStartedAt = null;
       }
     }
@@ -443,36 +321,27 @@ async function updateBadgeAndMaybeAutoSync() {
           previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
           wasSplit,
         });
-      } catch (_) {}
+      } catch (e) {
+        logDiag("serviceWorker.autoSyncItem", e);
+      }
     }
 
     if (backupItems.length > 0) {
-      await browserAPI.storage.local.set({
-        last_sync_backup: {
-          timestamp: Date.now(),
-          items: backupItems,
-        },
-        last_auto_sync_at: Date.now(),
-      });
+      await pushUndoEntry({ source: "auto", items: backupItems });
+      await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
       await updateBadge();
     } else {
       await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
     }
-  } catch (_) {}
+  } catch (e) {
+    logDiag("serviceWorker.autoSync", e);
+  }
 }
 
 async function updateBadge() {
   try {
-    const data = await browserAPI?.storage?.local?.get(["monarch_token", "lookback_days", "enabled_connectors"]);
-    const enabledIds = Array.isArray(data?.enabled_connectors) && data.enabled_connectors.length > 0
-      ? data.enabled_connectors
-      : ["amazon"];
-    const activePatterns = [];
-    for (const id of enabledIds) {
-      if (CONNECTOR_PATTERNS[id]) {
-        activePatterns.push(...CONNECTOR_PATTERNS[id]);
-      }
-    }
+    const data = await browserAPI?.storage?.local?.get(["monarch_token", "lookback_days"]);
+    const activePatterns = await new ConnectorRegistry().getActiveMerchantPatterns();
 
     const daysBack = Number(data?.lookback_days || 60);
     const client = new MonarchClient(data?.monarch_token || null);
@@ -483,8 +352,8 @@ async function updateBadge() {
 
     setBadge(untagged.length, daysBack);
     return untagged.length;
-  } catch (_) {
-    // Fail silently in background
+  } catch (e) {
+    logDiag("serviceWorker.updateBadge", e);
     return null;
   }
 }
@@ -509,5 +378,5 @@ function setBadge(count, lookbackDays = null) {
         updatedAt: Date.now(),
       },
     })
-    ?.catch?.(() => {});
+    ?.catch?.(e => logDiag("serviceWorker.setBadge", e));
 }

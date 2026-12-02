@@ -208,7 +208,19 @@
           const onOrdersTab =
             globalThis.location?.pathname?.includes("/your-orders") ||
             globalThis.location?.pathname?.includes("/order-history");
-          if (parsedOrders.length === 0 && isFirstPage && onOrdersTab) {
+          // Only reuse the live tab DOM when it shows the same year that was requested
+          const yearOf = (u) => {
+            const m = String(u || "").match(/timeFilter=year-(\d{4})/);
+            return m ? Number(m[1]) : null;
+          };
+          const requestedYear = yearOf(targetUrl);
+          const liveYear = yearOf(globalThis.location?.search);
+          const currentYear = new Date().getFullYear();
+          const sameYear =
+            requestedYear === liveYear ||
+            (requestedYear === null && liveYear === null) ||
+            (liveYear === null && requestedYear === currentYear);
+          if (parsedOrders.length === 0 && isFirstPage && onOrdersTab && sameYear) {
             const liveOrders = extractOrdersFromDom(globalThis.document);
             if (liveOrders.length > 0) {
               parsedOrders = liveOrders;
