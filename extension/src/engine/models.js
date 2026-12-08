@@ -71,6 +71,21 @@ export class NormalizedItem {
   }
 }
 
+export function buildDefaultAmazonOrderUrl(orderId) {
+  const cleanId = String(orderId || "").trim().replace(/^#/, "");
+  if (!cleanId) return "";
+  if (/^D\d{2}-\d{7}-\d{7}$/i.test(cleanId)) {
+    return `https://www.amazon.com/gp/digital/your-account/order-summary.html?orderID=${encodeURIComponent(cleanId)}`;
+  }
+  if (/^\d{3}-\d{7}-\d{7}$/.test(cleanId)) {
+    return `https://www.amazon.com/your-orders/order-details?orderID=${encodeURIComponent(cleanId)}`;
+  }
+  if (/^imported-/i.test(cleanId)) {
+    return "https://www.amazon.com/your-orders/orders";
+  }
+  return `https://www.amazon.com/your-orders/orders?search=${encodeURIComponent(cleanId)}`;
+}
+
 export class NormalizedReceipt {
   constructor({
     sourcePlatform = "amazon",
@@ -96,7 +111,7 @@ export class NormalizedReceipt {
   }) {
     this.sourcePlatform = sourcePlatform;
     this.merchantName = merchantName;
-    this.orderId = String(orderId || "");
+    this.orderId = String(orderId || "").trim().replace(/^#/, "");
     this.orderDate = parseValidDate(orderDate);
     this.settlementDates = settlementDates;
     this.totalAmount = totalAmount !== null && totalAmount !== undefined ? Number(totalAmount) : null;
@@ -136,11 +151,20 @@ export class NormalizedReceipt {
 
     const defaultAmazonUrl =
       this.sourcePlatform === "amazon" && this.orderId
-        ? `https://www.amazon.com/gp/your-account/order-details?orderID=${this.orderId}`
+        ? buildDefaultAmazonOrderUrl(this.orderId)
         : "";
     const isHttpUrl = (u) => typeof u === "string" && /^https?:\/\//i.test(u.trim());
+    const normalizeCandidateUrl = (u) => {
+      if (!isHttpUrl(u)) return "";
+      const trimmed = u.trim();
+      // Self-heal cached legacy /gp/your-account/order-details links (e.g. D01-* digital orders or unencoded # IDs)
+      if (this.sourcePlatform === "amazon" && /amazon\.com\/gp\/your-account\/order-details\?orderID=/i.test(trimmed)) {
+        return defaultAmazonUrl || trimmed;
+      }
+      return trimmed;
+    };
     this.rawRef = rawRef || orderUrl || defaultAmazonUrl;
-    this.orderUrl = isHttpUrl(orderUrl) ? orderUrl.trim() : (isHttpUrl(rawRef) ? rawRef.trim() : defaultAmazonUrl);
+    this.orderUrl = normalizeCandidateUrl(orderUrl) || normalizeCandidateUrl(rawRef) || defaultAmazonUrl;
     this.status = status;
   }
 

@@ -764,6 +764,24 @@ function setupEventListeners() {
     }
   });
 
+  // Open external http(s) links via browserAPI.tabs.create on primary click so links work
+  // reliably across Safari (extension tabs & popovers), Chrome, and Firefox while keeping
+  // native Cmd/Ctrl+click, middle-click, and right-click Copy Link intact.
+  document.addEventListener("click", (e) => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+      return;
+    }
+    const anchor = e.target?.closest?.('a[href^="https://"], a[href^="http://"]');
+    if (!anchor || !anchor.href) return;
+    if (browserAPI?.tabs?.create) {
+      e.preventDefault();
+      Promise.resolve(browserAPI.tabs.create({ url: anchor.href })).catch((err) => {
+        logDiag("popup.openExternalLink", err);
+        globalThis.open?.(anchor.href, "_blank", "noopener,noreferrer");
+      });
+    }
+  });
+
   recheckMonarchBtn?.addEventListener("click", async () => {
     recheckMonarchBtn.disabled = true;
     recheckMonarchBtn.textContent = "Checking...";
@@ -899,9 +917,12 @@ function setupEventListeners() {
       });
     }
     drawerTr.hidden = !willOpen;
-    expandBtn.setAttribute("aria-expanded", String(willOpen));
-    const chevron = expandBtn.querySelector(".chevron-toggle");
-    if (chevron) chevron.classList.toggle("expanded", willOpen);
+    const rowTr = expandBtn.closest("tr");
+    (rowTr ? rowTr.querySelectorAll(".row-expand-btn") : [expandBtn]).forEach(btn => {
+      btn.setAttribute("aria-expanded", String(willOpen));
+      const ch = btn.querySelector(".chevron-toggle");
+      if (ch) ch.classList.toggle("expanded", willOpen);
+    });
   });
 
   matchesTbody?.addEventListener("change", (e) => {

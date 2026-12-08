@@ -28,6 +28,24 @@ function parseOrderIdFromCard(card) {
   return idMatch ? idMatch[1] : null;
 }
 
+function parseOrderUrlFromCard(card, baseUrl = "https://www.amazon.com") {
+  const anchors = card.querySelectorAll(
+    'a[href*="order-details"], a[href*="order-summary"], a[href*="orderID="], a[href*="orderId="]'
+  );
+  for (const a of anchors || []) {
+    const href = a?.getAttribute?.("href") || "";
+    if (!href || href.includes("print.html") || href.includes("/dp/") || href.includes("/gp/product/")) {
+      continue;
+    }
+    try {
+      return new URL(href, baseUrl).href;
+    } catch (e) {
+      logDiag("amazonClient.parseOrderUrl", e);
+    }
+  }
+  return "";
+}
+
 function parseMoney(rawText) {
   if (!rawText) return null;
   const match = String(rawText).match(/\$([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)/);
@@ -276,6 +294,7 @@ export class AmazonClient {
           }
           return new AmazonOrder({
             orderId: raw.orderId,
+            orderUrl: raw.orderUrl || "",
             orderDate: parseOrderDate(raw.orderDateStr),
             totalAmount: raw.totalAmount,
             giftCardAmount: raw.giftCardAmount,
@@ -351,6 +370,7 @@ export class AmazonClient {
       orders.push(
         new AmazonOrder({
           orderId,
+          orderUrl: parseOrderUrlFromCard(card, this.baseUrl),
           orderDate,
           totalAmount,
           giftCardAmount,

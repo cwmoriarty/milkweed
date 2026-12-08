@@ -127,6 +127,12 @@ export function populateMatchDrawer(drawerTr, match, index, ctx) {
     drawerDiv.appendChild(emptyLine);
   }
 
+  const drawerTotalsEl = buildOrderSummaryTotalsEl(match.order);
+  if (drawerTotalsEl) {
+    drawerTotalsEl.classList.add("drawer-summary-totals");
+    drawerDiv.appendChild(drawerTotalsEl);
+  }
+
   const baseReceiptNote = match.updates?.[0]?.notes || match.notes || "";
   const defaultMergedNote =
     match.transactions.length === 1 && primaryTx?.notes
@@ -154,6 +160,140 @@ export function populateMatchDrawer(drawerTr, match, index, ctx) {
   drawerTr.dataset.rendered = "1";
 }
 
+function formatMoney(val) {
+  return `$${Number(val || 0).toFixed(2)}`;
+}
+
+function resolveOrderGrandTotal(order) {
+  if (order.totalAmount !== null && Number.isFinite(order.totalAmount)) {
+    return order.totalAmount;
+  }
+  if (
+    order.netChargedAmount !== null &&
+    Number.isFinite(order.netChargedAmount) &&
+    order.giftCardAmount !== null &&
+    Number.isFinite(order.giftCardAmount)
+  ) {
+    return Math.round((order.netChargedAmount + order.giftCardAmount) * 100) / 100;
+  }
+  if (order.netChargedAmount !== null && Number.isFinite(order.netChargedAmount)) {
+    return order.netChargedAmount;
+  }
+  const pricedItems = (order.items || []).filter(i => i.totalPrice !== null && Number.isFinite(i.totalPrice));
+  if (pricedItems.length > 0) {
+    return Math.round(pricedItems.reduce((acc, i) => acc + i.totalPrice, 0) * 100) / 100;
+  }
+  return null;
+}
+
+function isSyntheticOrderStubItem(item, order) {
+  const title = String(item?.name || item?.title || "").trim();
+  if (!title) return true;
+  if (!order?.orderId) return false;
+  const escapedId = String(order.orderId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`order\\s*#?${escapedId}$`, "i").test(title);
+}
+
+function buildOrderSummaryTotalsEl(order) {
+  const grandTotal = resolveOrderGrandTotal(order);
+  const parts = [];
+
+  if (grandTotal !== null) {
+    const gt = document.createElement("span");
+    gt.className = "order-grand-total";
+    gt.textContent = `Grand total ${formatMoney(grandTotal)}`;
+    parts.push(gt);
+  }
+
+  if (
+    order.subtotal !== null &&
+    order.subtotal > 0 &&
+    (grandTotal === null || Math.abs(order.subtotal - grandTotal) >= 0.01)
+  ) {
+    const sp = document.createElement("span");
+    sp.className = "order-summary-chip";
+    sp.textContent = `Subtotal ${formatMoney(order.subtotal)}`;
+    parts.push(sp);
+  }
+
+  if (order.tax !== null && order.tax > 0) {
+    const tx = document.createElement("span");
+    tx.className = "order-summary-chip";
+    tx.textContent = `Tax ${formatMoney(order.tax)}`;
+    parts.push(tx);
+  }
+
+  if (order.shipping !== null && order.shipping > 0) {
+    const sh = document.createElement("span");
+    sh.className = "order-summary-chip";
+    sh.textContent = `Shipping ${formatMoney(order.shipping)}`;
+    parts.push(sh);
+  }
+
+  if (order.tip !== null && order.tip > 0) {
+    const tp = document.createElement("span");
+    tp.className = "order-summary-chip";
+    tp.textContent = `Tip ${formatMoney(order.tip)}`;
+    parts.push(tp);
+  }
+
+  if (order.giftCardAmount !== null && order.giftCardAmount > 0) {
+    const gc = document.createElement("span");
+    gc.className = "order-summary-chip order-summary-deduction";
+    gc.textContent = `Gift card -${formatMoney(order.giftCardAmount)}`;
+    parts.push(gc);
+  }
+
+  if (
+    order.netChargedAmount !== null &&
+    order.netChargedAmount > 0 &&
+    grandTotal !== null &&
+    Math.abs(order.netChargedAmount - grandTotal) >= 0.01
+  ) {
+    const net = document.createElement("span");
+    net.className = "order-summary-chip order-net-charged";
+    net.textContent = `Net charged ${formatMoney(order.netChargedAmount)}`;
+    parts.push(net);
+  }
+
+  if (order.refundAmount !== null && order.refundAmount > 0) {
+    const rf = document.createElement("span");
+    rf.className = "order-summary-chip order-summary-refund";
+    rf.textContent = `Refund ${formatMoney(order.refundAmount)}`;
+    parts.push(rf);
+  }
+
+  if (Array.isArray(order.shipments) && order.shipments.length > 1) {
+    const amts = order.shipments
+      .filter(s => Number.isFinite(s?.amount) && s.amount > 0)
+      .slice(0, 4)
+      .map(s => formatMoney(s.amount));
+    const sh = document.createElement("span");
+    sh.className = "order-summary-chip";
+    sh.textContent =
+      amts.length > 1
+        ? `${order.shipments.length} shipments (${amts.join(" + ")})`
+        : `${order.shipments.length} shipments`;
+    parts.push(sh);
+  }
+
+  if (parts.length === 0) return null;
+
+  const wrap = document.createElement("div");
+  wrap.className = "order-summary-totals tabular";
+  parts.forEach((el, idx) => {
+    if (idx > 0) {
+      const sep = document.createElement("span");
+      sep.className = "order-meta-sep";
+      sep.setAttribute("aria-hidden", "true");
+      sep.textContent = "·";
+      wrap.appendChild(sep);
+    }
+    wrap.appendChild(el);
+  });
+  return wrap;
+}
+
 export function renderMatchesRows(matchesTbody, matches, ctx) {
   const { availableCategories, categorySelectTemplateRef } = ctx;
   categorySelectTemplateRef.node = null;
@@ -173,13 +313,16 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       match.selectedCategoryName = matchedCat.name;
     }
 
-    const merchantName = match.order.merchantName || "Retail";
-    const safeUrl = safeHttpUrl(match.order.orderUrl);
-    const orderIdText = `#${match.order.orderId}`;
+    const order = match.order;
+    const merchantName = order.merchantName || "Retail";
+    const safeUrl = safeHttpUrl(order.orderUrl);
+    const orderIdText = `#${order.orderId}`;
+    const orderDateIso = order.orderDate ? order.orderDate.toISOString().split("T")[0] : "";
+    const grandTotal = resolveOrderGrandTotal(order);
 
     const tr = document.createElement("tr");
     tr.dataset.index = String(index);
-    tr.dataset.search = `${merchantName} ${match.order.orderId} ${match.transactions.map(t => t.absAmount).join(" ")} ${match.order.items.map(i => i.name || i.title).join(" ")} ${matchedCat?.name || match.categoryId}`.toLowerCase();
+    tr.dataset.search = `${merchantName} ${order.orderId} ${orderDateIso} ${grandTotal ?? ""} ${match.transactions.map(t => t.absAmount).join(" ")} ${order.items.map(i => i.name || i.title).join(" ")} ${matchedCat?.name || match.categoryId}`.toLowerCase();
 
     // Col 1: Checkbox
     const tdCheck = document.createElement("td");
@@ -190,12 +333,12 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
     cb.dataset.index = String(index);
     cb.dataset.near = isNear ? "1" : "0";
     cb.checked = !isNear;
-    cb.setAttribute("aria-label", `Select match for order ${match.order.orderId}`);
+    cb.setAttribute("aria-label", `Select match for order ${order.orderId}`);
     tdCheck.appendChild(cb);
 
     // Col 2: Bank charge
     const tdCharge = document.createElement("td");
-    tdCharge.className = "tabular";
+    tdCharge.className = "tabular charge-cell";
     const amtSpan = document.createElement("span");
     amtSpan.className = "charge-amount";
     match.transactions.forEach((t, i) => {
@@ -227,15 +370,20 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       );
     }
 
-    // Col 3: Receipt / Order (keyboard-accessible expand buttons)
+    // Col 3: Receipt / Order (header + order summary details incl. Grand Total + inline item preview)
     const tdOrder = document.createElement("td");
+    tdOrder.className = "order-cell";
+
+    const headerLine = document.createElement("div");
+    headerLine.className = "order-cell-header";
+
     const expandBtn = document.createElement("button");
     expandBtn.type = "button";
     expandBtn.className = "row-expand-btn";
     expandBtn.dataset.index = String(index);
     expandBtn.setAttribute("aria-expanded", "false");
     expandBtn.setAttribute("aria-controls", `drawer-${index}`);
-    expandBtn.title = "Toggle order items and note";
+    expandBtn.title = "Toggle itemized splits and Monarch note";
     const chevron = document.createElement("span");
     chevron.className = "chevron-toggle";
     chevron.setAttribute("aria-hidden", "true");
@@ -244,17 +392,78 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
     badge.className = "merchant-badge";
     badge.textContent = merchantName;
     expandBtn.append(chevron, badge);
-    tdOrder.appendChild(expandBtn);
+    headerLine.appendChild(expandBtn);
 
     if (safeUrl) {
-      tdOrder.appendChild(createExtLink(safeUrl, orderIdText, "order-link"));
+      headerLine.appendChild(
+        createExtLink(safeUrl, `${orderIdText} ↗`, "order-link", `Open order ${orderIdText} on ${merchantName}`)
+      );
     } else {
       const orderSpan = document.createElement("span");
-      orderSpan.className = "order-link";
+      orderSpan.className = "order-id";
       orderSpan.textContent = orderIdText;
-      tdOrder.appendChild(orderSpan);
+      headerLine.appendChild(orderSpan);
     }
-    tdOrder.appendChild(document.createElement("br"));
+
+    if (orderDateIso) {
+      const sep = document.createElement("span");
+      sep.className = "order-meta-sep";
+      sep.setAttribute("aria-hidden", "true");
+      sep.textContent = "·";
+      const dSpan = document.createElement("span");
+      dSpan.className = "order-meta-date tabular";
+      dSpan.textContent = orderDateIso;
+      headerLine.append(sep, dSpan);
+    }
+
+    if (order.paymentMethod?.last4) {
+      const sep = document.createElement("span");
+      sep.className = "order-meta-sep";
+      sep.setAttribute("aria-hidden", "true");
+      sep.textContent = "·";
+      const cardSpan = document.createElement("span");
+      cardSpan.className = "order-meta-card tabular";
+      const brand = order.paymentMethod.cardBrand ? `${order.paymentMethod.cardBrand} ` : "";
+      cardSpan.textContent = `${brand}••${order.paymentMethod.last4}`;
+      headerLine.append(sep, cardSpan);
+    }
+
+    tdOrder.appendChild(headerLine);
+
+    const totalsEl = buildOrderSummaryTotalsEl(order);
+    if (totalsEl) {
+      tdOrder.appendChild(totalsEl);
+    }
+
+    // Inline purchased item summary (up to 3 items visible directly, full titles preserved in DOM)
+    const realItems = (order.items || []).filter(it => !isSyntheticOrderStubItem(it, order));
+    const previewLimit = 3;
+    if (realItems.length > 0) {
+      const previewList = document.createElement("div");
+      previewList.className = "order-items-preview";
+      realItems.slice(0, previewLimit).forEach(it => {
+        const row = document.createElement("div");
+        row.className = "order-preview-item";
+
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "order-preview-item-name";
+        const qtyPrefix = Number(it.quantity || 1) > 1 ? `${it.quantity}× ` : "";
+        nameSpan.textContent = `${qtyPrefix}${it.name || it.title}`;
+        row.appendChild(nameSpan);
+
+        const unitVal = it.unitPrice !== null ? it.unitPrice : it.price;
+        if (unitVal !== null && Number.isFinite(unitVal)) {
+          const lineAmt = Number(it.quantity || 1) > 1 ? unitVal * Number(it.quantity || 1) : unitVal;
+          const priceSpan = document.createElement("span");
+          priceSpan.className = "order-preview-item-price tabular";
+          priceSpan.textContent = formatMoney(lineAmt);
+          row.appendChild(priceSpan);
+        }
+
+        previewList.appendChild(row);
+      });
+      tdOrder.appendChild(previewList);
+    }
 
     const itemsBtn = document.createElement("button");
     itemsBtn.type = "button";
@@ -262,7 +471,8 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
     itemsBtn.dataset.index = String(index);
     itemsBtn.setAttribute("aria-expanded", "false");
     itemsBtn.setAttribute("aria-controls", `drawer-${index}`);
-    itemsBtn.textContent = `${match.order.items.length} item(s)`;
+    const extraCount = realItems.length > previewLimit ? `+${realItems.length - previewLimit} more · ` : "";
+    itemsBtn.textContent = `${extraCount}${order.items.length} item(s) · splits & note`;
     tdOrder.appendChild(itemsBtn);
 
     if (isNear && match.reason) {
@@ -288,7 +498,7 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       matchedCat?.id || null,
       match.categoryId || "Shopping",
       "category-select",
-      `Category for order ${match.order.orderId}`
+      `Category for order ${order.orderId}`
     );
     catSel.dataset.matchIndex = String(index);
     tdCat.appendChild(catSel);

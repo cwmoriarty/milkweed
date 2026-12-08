@@ -271,14 +271,43 @@ test("NormalizedReceipt: generates default Amazon orderUrl when not explicitly p
   const receipt = new NormalizedReceipt({
     sourcePlatform: "amazon",
     merchantName: "Amazon",
-    orderId: "113-1234567-7654321",
+    orderId: "#113-1234567-7654321",
     orderDate: "2026-11-10",
     totalAmount: 29.99,
   });
 
+  assert.equal(receipt.orderId, "113-1234567-7654321");
   assert.equal(
     receipt.orderUrl,
-    "https://www.amazon.com/gp/your-account/order-details?orderID=113-1234567-7654321"
+    "https://www.amazon.com/your-orders/order-details?orderID=113-1234567-7654321"
+  );
+
+  // Digital D01-* orders link to Amazon's digital order summary route (including self-healing cached legacy links)
+  const digitalReceipt = new NormalizedReceipt({
+    sourcePlatform: "amazon",
+    merchantName: "Amazon",
+    orderId: "D01-9876543-1234567",
+    orderDate: "2026-11-12",
+    totalAmount: 4.99,
+    orderUrl: "https://www.amazon.com/gp/your-account/order-details?orderID=D01-9876543-1234567",
+  });
+  assert.equal(
+    digitalReceipt.orderUrl,
+    "https://www.amazon.com/gp/digital/your-account/order-summary.html?orderID=D01-9876543-1234567"
+  );
+
+  // Scraped special routes (e.g. Whole Foods / Amazon Fresh /uff/ order-details) are preserved
+  const freshReceipt = new NormalizedReceipt({
+    sourcePlatform: "amazon",
+    merchantName: "Whole Foods",
+    orderId: "114-5555555-6666666",
+    orderDate: "2026-11-14",
+    totalAmount: 64.12,
+    orderUrl: "https://www.amazon.com/uff/your-account/order-details?orderID=114-5555555-6666666",
+  });
+  assert.equal(
+    freshReceipt.orderUrl,
+    "https://www.amazon.com/uff/your-account/order-details?orderID=114-5555555-6666666"
   );
 });
 

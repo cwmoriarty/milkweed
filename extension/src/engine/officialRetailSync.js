@@ -53,7 +53,7 @@ export function isOfficialRetailOrderUnmatched(orderNode) {
  */
 export function normalizeOfficialRetailOrder(orderNode) {
   if (!orderNode || typeof orderNode !== "object") return null;
-  const orderId = String(orderNode.vendorOrderId || orderNode.id || "").trim();
+  const orderId = String(orderNode.vendorOrderId || orderNode.id || "").trim().replace(/^#/, "");
   if (!orderId) return null;
 
   const { sourcePlatform, merchantName } = mapOfficialVendorToPlatform(orderNode.vendor);
@@ -109,6 +109,7 @@ export function normalizeOfficialRetailOrder(orderNode) {
     refundAmount: refundedTotal || null,
     items,
     shipments: shipments.length > 1 ? shipments : [],
+    orderUrl: typeof orderNode.orderUrl === "string" ? orderNode.orderUrl : (typeof orderNode.url === "string" ? orderNode.url : ""),
     rawRef: `monarch-retail-sync:${orderNode.id || orderId}`,
   });
 }

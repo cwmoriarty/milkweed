@@ -391,3 +391,40 @@ test("Deep audit fixes: security guards, no PII bodySnippet, no hardcoded 7416, 
   assert.equal(top.items.length, 1);
   assert.equal(top.items[0].transactionId, "tx-2");
 });
+
+test("Receipt / Order column & Amazon card scraping: preserves scraped orderUrl and renders Grand total, breakdown, and item previews", () => {
+  // 1. AmazonClient._parseOrdersHtml preserves the actual scraped order-details href (e.g. Fresh/Whole Foods /uff/)
+  const client = new AmazonClient();
+  const parsedOrders = client._parseOrdersHtml(`
+    <div class="order-card">
+      <a href="/uff/your-account/order-details?orderID=114-7777777-8888888">View order details</a>
+      <span class="order-date-invoice-item"><span>November 23, 2026</span></span>
+      <span class="yohtmlc-order-total"><span class="value">$78.45</span></span>
+      <div class="yohtmlc-item">
+        <a class="yohtmlc-product-title" href="/dp/B001">Counter Culture Whole Bean Coffee</a>
+        <span class="yohtmlc-item-price">$18.49</span>
+      </div>
+    </div>
+  `);
+  assert.equal(parsedOrders.length, 1);
+  assert.equal(
+    parsedOrders[0].orderUrl,
+    "https://www.amazon.com/uff/your-account/order-details?orderID=114-7777777-8888888"
+  );
+
+  // 2. tableRenderer.js surfaces Grand total, gift card/net breakdown, order date, card last4, and item lines in Col 3
+  const rendererSrc = fs.readFileSync(
+    path.resolve(__dirname, "../../extension/src/popup/tableRenderer.js"),
+    "utf8"
+  );
+  const popupJs = fs.readFileSync(
+    path.resolve(__dirname, "../../extension/src/popup/popup.js"),
+    "utf8"
+  );
+  assert.match(rendererSrc, /Grand total \$\{formatMoney\(grandTotal\)\}/);
+  assert.match(rendererSrc, /Gift card -\$\{formatMoney\(order\.giftCardAmount\)\}/);
+  assert.match(rendererSrc, /Net charged \$\{formatMoney\(order\.netChargedAmount\)\}/);
+  assert.match(rendererSrc, /order-items-preview/);
+  assert.match(rendererSrc, /order-preview-item-name/);
+  assert.match(popupJs, /browserAPI\.tabs\.create\(\{\s*url:\s*anchor\.href\s*\}\)/);
+});

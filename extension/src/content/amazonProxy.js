@@ -85,12 +85,30 @@
 
     for (const card of candidateCards) {
       const cardText = (card.textContent || "").replace(/\s+/g, " ").trim();
-      const linkHref =
-        card.querySelector("a[href*='orderID='], a[href*='orderId=']")?.getAttribute("href") || "";
+      const detailAnchors = Array.from(
+        card.querySelectorAll(
+          "a[href*='order-details'], a[href*='order-summary'], a[href*='orderID='], a[href*='orderId=']"
+        )
+      );
+      const bestAnchor =
+        detailAnchors.find(a => {
+          const h = a.getAttribute("href") || "";
+          return h && !h.includes("print.html") && !h.includes("/dp/") && !h.includes("/gp/product/");
+        }) || detailAnchors[0];
+      const linkHref = bestAnchor?.getAttribute("href") || "";
       const idMatch = linkHref.match(ORDER_ID_RE) || cardText.match(ORDER_ID_RE);
       if (!idMatch) continue;
       const orderId = idMatch[1];
       if (resultsById.has(orderId)) continue;
+
+      let orderUrl = "";
+      if (linkHref) {
+        try {
+          orderUrl = new URL(linkHref, "https://www.amazon.com").href;
+        } catch (_) {
+          orderUrl = "";
+        }
+      }
 
       const dateEl = card.querySelector(
         ".order-date-invoice-item, [data-component='orderDate'], .order-header .a-color-secondary"
@@ -145,6 +163,7 @@
 
       resultsById.set(orderId, {
         orderId,
+        orderUrl,
         orderDateStr,
         totalAmount,
         giftCardAmount,
