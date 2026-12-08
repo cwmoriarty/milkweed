@@ -6,7 +6,7 @@
 
 import { BaseConnector } from "./baseConnector.js";
 import { NormalizedReceipt, NormalizedItem } from "../engine/models.js";
-import { logDiag, throwIfAborted } from "../utils/diag.js";
+import { logDiag, throwIfAborted, fetchWithTimeout } from "../utils/diag.js";
 
 const SHOP_ORDERS_GQL = `
   query ShopOrderHistory($first: Int!) {
@@ -243,7 +243,7 @@ export class ShopAppConnector extends BaseConnector {
     let lastStatus = 0;
     for (const url of candidateUrls) {
       try {
-        const resp = await fetch(url, { credentials: "include", ...options });
+        const resp = await fetchWithTimeout(url, { credentials: "include", ...options }, 20_000);
         lastStatus = resp?.status || 0;
         if (resp?.ok) {
           const parsed = await this._parseResponseJson(resp);

@@ -13,7 +13,9 @@
     return h === "shop.com" || h.endsWith(".shop.com") || h === "shop.app" || h.endsWith(".shop.app");
   }
 
-  browserAPI.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  browserAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (sender?.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
+    if (sender?.tab) return false;
     if (message?.type !== "SHOP_APP_FETCH_PROXY") {
       return false;
     }
@@ -43,8 +45,13 @@
           return { ok: false, status: 400, error: "Invalid Shop Pay URL" };
         }
 
+        const method = String(message.method || "GET").toUpperCase();
+        if (method !== "GET" && method !== "POST") {
+          return { ok: false, status: 405, error: "Disallowed HTTP method in Shop Pay proxy" };
+        }
+
         const opts = {
-          method: message.method || "GET",
+          method,
           credentials: "include",
           headers: message.headers || { Accept: "application/json" },
         };

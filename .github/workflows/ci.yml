@@ -37,7 +37,7 @@ jobs:
 
       - name: Run JS Connector & Matcher Tests
         run: |
-          node --test tests/connectors/*.test.mjs
+          node --test tests/*.test.mjs tests/connectors/*.test.mjs
 
       - name: Validate Extension Manifest & Assets
         run: |
@@ -53,8 +53,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build Zip Package
+      - name: Build Store Zip Packages
         run: |
+          python3 scripts/package_stores.py
           cd extension
           zip -r ../milkweed-extension.zip manifest.json icons/ src/ PRIVACY.md README.md
           cd ..
@@ -63,13 +64,19 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: milkweed-extension
-          path: milkweed-extension.zip
+          path: |
+            milkweed-extension.zip
+            dist/milkweed-chrome.zip
+            dist/milkweed-firefox.zip
 
       - name: Publish GitHub Release (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: milkweed-extension.zip
+          files: |
+            milkweed-extension.zip
+            dist/milkweed-chrome.zip
+            dist/milkweed-firefox.zip
           draft: false
           prerelease: false
         env:

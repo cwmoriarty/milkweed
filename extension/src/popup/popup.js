@@ -11,9 +11,10 @@ import { MatchResult, NormalizedReceipt, Transaction, TransactionUpdate, MatchTi
 import { findMatchingCategory, buildSplitsForOrder, formatReceiptNote, inferItemCategory } from "../engine/matcher.js";
 import { runReconciliationScan } from "../engine/scanPipeline.js";
 import { computeQuickActionStores } from "../utils/quickActions.js";
-import { pushUndoEntry, peekUndoEntry, popUndoEntry } from "../utils/undoStack.js";
+import { pushUndoEntry, peekUndoEntry, popUndoEntry, replaceTopUndoEntry } from "../utils/undoStack.js";
 import { logDiag, isAbortError } from "../utils/diag.js";
-import { escapeHtml, safeHttpUrl, copyTextWithFeedback, getExtensionVersion, buildMatchesCsv } from "./helpers.js";
+import { safeHttpUrl, copyTextWithFeedback, getExtensionVersion, buildMatchesCsv, setStatusPill, createExtLink } from "./helpers.js";
+import { populateMatchDrawer, renderMatchesRows } from "./tableRenderer.js";
 
 const browserAPI = globalThis.browser || globalThis.chrome;
 const SCAN_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
@@ -66,6 +67,7 @@ const monarchDebugPanel = document.getElementById("monarch-debug-panel");
 const monarchDebugOutput = document.getElementById("monarch-debug-output");
 const copyMonarchDebugBtn = document.getElementById("copy-monarch-debug-btn");
 const retailerStatusListEl = document.getElementById("retailer-status-list");
+const recheckMonarchBtn = document.getElementById("recheck-monarch-btn");
 const recheckRetailersBtn = document.getElementById("recheck-retailers-btn");
 const retailerDebugPanel = document.getElementById("retailer-debug-panel");
 const retailerDebugOutput = document.getElementById("retailer-debug-output");
@@ -89,8 +91,12 @@ let lastRetailerChecks = [];
 let lastScanState = null;
 let currentView = "main";
 
+const IS_SAFARI =
+  typeof navigator !== "undefined" &&
+  /^((?!chrome|android|crios|fxios).)*safari/i.test(navigator.userAgent || "");
+
 async function refreshDebugPanel() {
-  const enabled = debugModeToggle ? debugModeToggle.checked : true;
+  const enabled = debugModeToggle ? debugModeToggle.checked : false;
   if (debugPanel) debugPanel.hidden = !enabled;
   if (monarchDebugPanel) monarchDebugPanel.hidden = !enabled;
   if (retailerDebugPanel) retailerDebugPanel.hidden = !enabled;
@@ -242,26 +248,28 @@ function renderQuickActionBar(state, orphanCharges = []) {
 
   if (stores.length === 0) {
     quickActionBarEl.hidden = true;
-    quickActionBarEl.innerHTML = "";
+    quickActionBarEl.replaceChildren();
     return;
   }
 
-  const buttonsHtml = stores
-    .map(s => {
-      const safe = safeHttpUrl(s.url);
-      if (!safe) return "";
-      return `<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-xs">Open ${escapeHtml(s.label)} ↗</a>`;
-    })
-    .filter(Boolean)
-    .join("");
+  const links = [];
+  for (const s of stores) {
+    const safe = safeHttpUrl(s.url);
+    if (!safe) continue;
+    links.push(createExtLink(safe, `Open ${s.label} ↗`, "btn btn-secondary btn-xs"));
+  }
 
-  if (!buttonsHtml) {
+  if (links.length === 0) {
     quickActionBarEl.hidden = true;
-    quickActionBarEl.innerHTML = "";
+    quickActionBarEl.replaceChildren();
     return;
   }
 
-  quickActionBarEl.innerHTML = `<span>Sign in or open a tab so Safari can read receipts:</span> ${buttonsHtml}`;
+  const promptSpan = document.createElement("span");
+  promptSpan.textContent = IS_SAFARI
+    ? "Sign in or open a tab so Safari can read receipts:"
+    : "Sign in to your store to read receipts:";
+  quickActionBarEl.replaceChildren(promptSpan, ...links);
   quickActionBarEl.hidden = false;
 }
 
@@ -364,31 +372,47 @@ function showView(viewName = "main") {
 
   if (currentView !== "main") {
     refreshDebugPanel();
+    const activeSection =
+      currentView === "monarch"
+        ? viewMonarchEl
+        : currentView === "retailers"
+          ? viewRetailersEl
+          : viewSettingsEl;
+    activeSection?.querySelector("h2")?.focus?.();
   }
 }
 
 function renderRetailerStatusList(checks = []) {
   if (!retailerStatusListEl) return;
   if (!Array.isArray(checks) || checks.length === 0) {
-    retailerStatusListEl.innerHTML = "";
+    retailerStatusListEl.replaceChildren();
     return;
   }
-  retailerStatusListEl.innerHTML = checks
-    .map(item => {
-      const dotClass = item.authenticated ? "dot-ready" : "dot-warning";
-      const statusText = item.authenticated ? "Connected" : (item.reason || "Sign in required");
-      const openUrl = safeHttpUrl(RETAILER_SIGNIN_URLS[item.id]);
-      const linkHtml = openUrl
-        ? `<a href="${escapeHtml(openUrl)}" target="_blank" rel="noopener noreferrer" class="inline-ext-link">Open ↗</a>`
-        : "";
-      return `
-        <div class="retailer-status-row">
-          <span class="retailer-status-name">${escapeHtml(item.displayName)} <span class="status-dot ${dotClass}"></span></span>
-          <span class="retailer-status-meta">${escapeHtml(statusText)} ${linkHtml}</span>
-        </div>
-      `;
-    })
-    .join("");
+  const frag = document.createDocumentFragment();
+  for (const item of checks) {
+    const dotClass = item.authenticated ? "dot-ready" : "dot-warning";
+    const statusText = item.authenticated ? "Connected" : (item.reason || "Sign in required");
+    const openUrl = safeHttpUrl(RETAILER_SIGNIN_URLS[item.id]);
+
+    const row = document.createElement("div");
+    row.className = "retailer-status-row";
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "retailer-status-name";
+    setStatusPill(nameSpan, item.displayName, dotClass);
+
+    const metaSpan = document.createElement("span");
+    metaSpan.className = "retailer-status-meta";
+    metaSpan.appendChild(document.createTextNode(statusText));
+    if (openUrl) {
+      metaSpan.appendChild(document.createTextNode(" "));
+      metaSpan.appendChild(createExtLink(openUrl, "Open ↗"));
+    }
+
+    row.append(nameSpan, metaSpan);
+    frag.appendChild(row);
+  }
+  retailerStatusListEl.replaceChildren(frag);
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -398,9 +422,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (versionEl) versionEl.textContent = getExtensionVersion() ? `v${getExtensionVersion()}` : "";
   settingsInitPromise = initSettings();
   await settingsInitPromise;
-  await checkUndoState();
-  await restoreCachedScanIfFresh();
-  await checkSessions();
+  await Promise.all([checkUndoState(), restoreCachedScanIfFresh(), checkSessions()]);
 });
 
 async function initSettings() {
@@ -436,7 +458,7 @@ async function initSettings() {
   if (data.split_mode) splitModeSelect.value = data.split_mode;
   if (autoSyncToggle) autoSyncToggle.checked = Boolean(data.auto_sync_tier1);
   if (debugModeToggle) {
-    debugModeToggle.checked = data.debug_mode !== undefined ? Boolean(data.debug_mode) : true;
+    debugModeToggle.checked = data.debug_mode !== undefined ? Boolean(data.debug_mode) : false;
   }
   if (data.last_badge_state && typeof data.last_badge_state.count === "number") {
     renderPinBadgeBar(
@@ -454,14 +476,15 @@ async function initSettings() {
     ? data.enabled_connectors
     : ["amazon"];
 
-  const verifiedIds = [];
-  for (const id of storedIds) {
-    const connector = registry.get(id);
-    if (!connector) continue;
-    if (id === "amazon" || (await connector.hasPermissions())) {
-      verifiedIds.push(id);
-    }
-  }
+  const permChecks = await Promise.all(
+    storedIds.map(async (id) => {
+      const connector = registry.get(id);
+      if (!connector) return null;
+      if (id === "amazon" || (await connector.hasPermissions())) return id;
+      return null;
+    })
+  );
+  const verifiedIds = permChecks.filter(Boolean);
   if (verifiedIds.length === 0) {
     verifiedIds.push("amazon");
   }
@@ -480,31 +503,34 @@ async function checkSessions() {
   }
 
   let monarchAuthed = Boolean(monarchClient.token);
+  let prefetchedCategories = null;
   if (!monarchAuthed) {
     try {
       const cats = await monarchClient.loadCategoriesList();
       if (Array.isArray(cats) && cats.length > 0) {
         monarchAuthed = true;
+        prefetchedCategories = cats;
       }
     } catch (e) { logDiag("popup:489", e); }
   }
 
   if (monarchAuthed) {
-    monarchStatusEl.innerHTML = `Monarch <span class="status-dot dot-ready"></span>`;
+    setStatusPill(monarchStatusEl, "Monarch", "dot-ready");
     monarchStatusEl.title = "Monarch connected — click for auth & debug";
     if (monarchAuthSummaryEl) {
       monarchAuthSummaryEl.textContent = monarchClient.token
         ? "Connected to Monarch Money via detected API token."
         : "Connected to Monarch Money via active browser session.";
     }
-    await loadMetadata();
+    await loadMetadata(prefetchedCategories);
     refreshPinBadgeCount();
   } else {
-    monarchStatusEl.innerHTML = `Monarch <span class="status-dot dot-alert"></span>`;
+    setStatusPill(monarchStatusEl, "Monarch", "dot-alert");
     monarchStatusEl.title = "Monarch not connected — click to configure auth or view debug";
     if (monarchAuthSummaryEl) {
-      monarchAuthSummaryEl.textContent =
-        "Not connected. Open or refresh app.monarch.com (in Safari, allow Milkweed on app.monarch.com under Safari → Settings → Extensions), or paste your token below.";
+      monarchAuthSummaryEl.textContent = IS_SAFARI
+        ? "Not connected. Open or refresh app.monarch.com (and allow Milkweed on app.monarch.com under Safari → Settings → Extensions), or paste your token below."
+        : "Not connected. Open or refresh app.monarch.com in a browser tab, or paste a manual API token below.";
     }
   }
 
@@ -531,27 +557,35 @@ async function checkSessions() {
     const authedCount = checks.filter(c => c.authenticated).length;
 
     if (authedCount > 0) {
-      retailersStatusEl.innerHTML = `Retailers (${authedCount}) <span class="status-dot dot-ready"></span>`;
+      setStatusPill(retailersStatusEl, `Retailers (${authedCount})`, "dot-ready");
       retailersStatusEl.title = `${authedCount} of ${activeConnectors.length} active retail sources authenticated — click to configure`;
     } else {
-      retailersStatusEl.innerHTML = `Retailers (0) <span class="status-dot dot-warning"></span>`;
+      setStatusPill(retailersStatusEl, "Retailers (0)", "dot-warning");
       retailersStatusEl.title = "No retail sessions currently logged in — click to configure";
     }
   } catch (e) {
     logDiag("popup.checkSessions.retailers", e);
-    retailersStatusEl.innerHTML = `Retailers (0) <span class="status-dot dot-neutral"></span>`;
+    setStatusPill(retailersStatusEl, "Retailers (0)", "dot-neutral");
   }
 
   await refreshDebugPanel();
 }
 
-async function loadMetadata() {
+async function loadMetadata(prefetchedCategories = null) {
   try {
-    availableCategories = await monarchClient.loadCategoriesList();
-    availableTags = await monarchClient.loadHouseholdTags();
+    const [cats, tags, data] = await Promise.all([
+      Array.isArray(prefetchedCategories) ? Promise.resolve(prefetchedCategories) : monarchClient.loadCategoriesList(),
+      monarchClient.loadHouseholdTags(),
+      browserAPI.storage.local.get("custom_tag"),
+    ]);
+    availableCategories = cats;
+    availableTags = tags;
 
-    const data = await browserAPI.storage.local.get("custom_tag");
-    customTagSelect.innerHTML = '<option value="">None</option>';
+    const noneOpt = document.createElement("option");
+    noneOpt.value = "";
+    noneOpt.textContent = "None";
+    const frag = document.createDocumentFragment();
+    frag.appendChild(noneOpt);
     availableTags.forEach(tag => {
       const opt = document.createElement("option");
       opt.value = tag.name;
@@ -559,8 +593,9 @@ async function loadMetadata() {
       if (data.custom_tag && data.custom_tag === tag.name) {
         opt.selected = true;
       }
-      customTagSelect.appendChild(opt);
+      frag.appendChild(opt);
     });
+    customTagSelect.replaceChildren(frag);
   } catch (_) {
     // Non-fatal if metadata query fails
   }
@@ -640,8 +675,21 @@ async function restoreCachedScanIfFresh() {
       Date.now() - state.timestamp < SCAN_CACHE_TTL_MS &&
       (Array.isArray(state.matches) || Array.isArray(state.nearMatches) || Array.isArray(state.orphanCharges))
     ) {
+      const currentLookback = parseInt(lookbackSelect?.value || "60", 10);
+      const currentTolerance = parseFloat(toleranceSelect?.value || "0.01");
+      if (state.cacheTruncated) {
+        statusMessageEl.textContent = "Previous scan had too many results to cache. Click Scan receipts to refresh.";
+        return;
+      }
+      if (
+        (state.lookbackDays && Number(state.lookbackDays) !== currentLookback) ||
+        (state.tolerance !== undefined && Math.abs(Number(state.tolerance) - currentTolerance) > 1e-6)
+      ) {
+        statusMessageEl.textContent = "Settings changed since last scan. Click Scan receipts to refresh.";
+        return;
+      }
       if (typeof state.untaggedTxCount === "number") {
-        renderPinBadgeBar(state.untaggedTxCount, state.lookbackDays || parseInt(lookbackSelect.value, 10));
+        renderPinBadgeBar(state.untaggedTxCount, state.lookbackDays || currentLookback);
       }
       if (Array.isArray(state.verboseLog) && state.verboseLog.length > 0 && scanVerboseLogEl) {
         scanVerboseLogEl.textContent = state.verboseLog.join("\n");
@@ -658,6 +706,8 @@ async function restoreCachedScanIfFresh() {
         : [];
       if (exact.length > 0 || near.length > 0 || orphans.length > 0) {
         presentScanOutcome(state, exact, near, orphans, unmatchedRecs);
+        const minsAgo = Math.max(1, Math.round((Date.now() - state.timestamp) / 60000));
+        statusMessageEl.textContent += ` (cached ${minsAgo} min ago)`;
       }
     }
   } catch (e) { logDiag("popup:663", e); }
@@ -706,6 +756,23 @@ function setupEventListeners() {
 
   document.querySelectorAll("[data-go-main]").forEach(btn => {
     btn.addEventListener("click", () => showView("main"));
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && currentView !== "main") {
+      showView("main");
+    }
+  });
+
+  recheckMonarchBtn?.addEventListener("click", async () => {
+    recheckMonarchBtn.disabled = true;
+    recheckMonarchBtn.textContent = "Checking...";
+    try {
+      await checkSessions();
+    } finally {
+      recheckMonarchBtn.disabled = false;
+      recheckMonarchBtn.textContent = "Recheck";
+    }
   });
 
   recheckRetailersBtn?.addEventListener("click", async () => {
@@ -799,6 +866,82 @@ function setupEventListeners() {
     }
   });
 
+  browserAPI.storage?.onChanged?.addListener?.((changes, areaName) => {
+    if (areaName !== "local") return;
+    if (changes.sync_backup_stack) {
+      checkUndoState().catch(e => logDiag("popup.storage.undo", e));
+    }
+    if (changes.last_badge_state?.newValue && typeof changes.last_badge_state.newValue.count === "number") {
+      const st = changes.last_badge_state.newValue;
+      renderPinBadgeBar(st.count, st.lookbackDays || parseInt(lookbackSelect?.value || "60", 10));
+    }
+    if (changes.monarch_token?.newValue && !monarchClient.token) {
+      monarchClient.setToken(changes.monarch_token.newValue);
+      checkSessions().catch(e => logDiag("popup.storage.monarch", e));
+    }
+  });
+
+  // Delegated listeners for matches table (avoids attaching hundreds of per-row/per-item listeners)
+  matchesTbody?.addEventListener("click", (e) => {
+    const expandBtn = e.target?.closest?.(".row-expand-btn");
+    if (!expandBtn) return;
+    const idx = parseInt(expandBtn.dataset.index, 10);
+    const drawerTr = document.getElementById(`drawer-${idx}`);
+    const match = currentMatches[idx];
+    if (!drawerTr || !match) return;
+    const willOpen = drawerTr.hidden;
+    if (willOpen && !drawerTr.dataset.rendered) {
+      populateMatchDrawer(drawerTr, match, idx, {
+        isSplitMode: splitModeSelect?.value === "split",
+        availableCategories,
+        learnedCategoryRules,
+        categorySelectTemplateRef,
+      });
+    }
+    drawerTr.hidden = !willOpen;
+    expandBtn.setAttribute("aria-expanded", String(willOpen));
+    const chevron = expandBtn.querySelector(".chevron-toggle");
+    if (chevron) chevron.classList.toggle("expanded", willOpen);
+  });
+
+  matchesTbody?.addEventListener("change", (e) => {
+    const target = e.target;
+    if (!target) return;
+    if (target.matches("input.match-checkbox")) {
+      updateApplyButton();
+      return;
+    }
+    if (target.matches("select.category-select")) {
+      const idx = parseInt(target.dataset.matchIndex, 10);
+      const match = currentMatches[idx];
+      if (!match) return;
+      match.selectedCategoryId = target.value;
+      match.selectedCategoryName = target.options[target.selectedIndex]?.text || "";
+      persistLearnedCategoryOverride(match, match.selectedCategoryName);
+      return;
+    }
+    if (target.matches("select.item-category-select")) {
+      const matchIdx = parseInt(target.dataset.matchIndex, 10);
+      const iIdx = parseInt(target.dataset.itemIndex, 10);
+      const match = currentMatches[matchIdx];
+      if (!match) return;
+      if (!Array.isArray(match.itemCategories)) match.itemCategories = [];
+      match.itemCategories[iIdx] = target.value;
+      const chosenName = target.options[target.selectedIndex]?.text || "";
+      persistLearnedItemCategoryOverride(match.order.items[iIdx], chosenName);
+    }
+  });
+
+  matchesTbody?.addEventListener("input", (e) => {
+    const target = e.target;
+    if (!target?.matches?.("textarea.drawer-note-input")) return;
+    const matchIdx = parseInt(target.dataset.matchIndex, 10);
+    const match = currentMatches[matchIdx];
+    if (match) {
+      match.customNotes = target.value;
+    }
+  });
+
   autoSyncToggle?.addEventListener("change", async (e) => {
     await browserAPI.storage.local.set({ auto_sync_tier1: Boolean(e.target.checked) });
   });
@@ -838,7 +981,9 @@ function setupEventListeners() {
             const alreadyHas = await connector.hasPermissions();
             if (!alreadyHas) {
               cb.checked = false;
-              statusMessageEl.textContent = `Host permission for ${connector.displayName} was declined (in Safari, check Safari → Settings → Websites → Extensions).`;
+              statusMessageEl.textContent = IS_SAFARI
+                ? `Host permission for ${connector.displayName} was declined (in Safari, check Safari → Settings → Websites → Extensions).`
+                : `Host permission for ${connector.displayName} was declined.`;
               return;
             }
           }
@@ -950,7 +1095,7 @@ function renderOrphanCharges(orphanCharges = [], expandByDefault = false) {
   currentOrphanCharges = Array.isArray(orphanCharges) ? orphanCharges : [];
   if (currentOrphanCharges.length === 0) {
     unmatchedDrawerEl.hidden = true;
-    unmatchedListEl.innerHTML = "";
+    unmatchedListEl.replaceChildren();
     return;
   }
 
@@ -960,108 +1105,119 @@ function renderOrphanCharges(orphanCharges = [], expandByDefault = false) {
     currentOrphanTruncated > 0
       ? `Unmatched bank charges to check (${currentOrphanCharges.length} of ${currentOrphanCharges.length + currentOrphanTruncated} shown)`
       : `Unmatched bank charges to check (${currentOrphanCharges.length})`;
-  unmatchedListEl.innerHTML = currentOrphanCharges
-    .map((ch, idx) => {
-      const sign = ch.isCredit ? "+" : "-";
-      const amt = `${sign}$${Number(ch.absAmount || 0).toFixed(2)}`;
-      const acctSuffix = ch.accountName ? ` · ${escapeHtml(ch.accountName)}` : "";
-      const monarchHref = safeHttpUrl(ch.monarchUrl);
-      const storeHref = safeHttpUrl(ch.storeUrl);
-      const monarchLink = monarchHref
-        ? `<a href="${escapeHtml(monarchHref)}" target="_blank" rel="noopener noreferrer" class="inline-ext-link">Monarch ↗</a>`
-        : "";
-      const storeLink = storeHref
-        ? `<a href="${escapeHtml(storeHref)}" target="_blank" rel="noopener noreferrer" class="inline-ext-link">${escapeHtml(ch.storeLabel || "Store")} ↗</a>`
-        : "";
-      const matchBtnHtml = canManualMatch
-        ? `<button type="button" class="btn-inline-action" data-toggle-manual="${idx}" title="Pair this charge with a loaded receipt">Match…</button>`
-        : "";
-      const ignoreBtnHtml = `<button type="button" class="btn-inline-action" data-ignore-idx="${idx}" title="Hide this charge from scans and toolbar badge">Ignore</button>`;
 
-      let displayReason = ch.reason || "No receipt within tolerance";
-      if (ch.platform && authedIds.has(ch.platform) && /sign in to/i.test(displayReason)) {
-        displayReason = "No matching receipt found in lookback window";
-      }
+  const frag = document.createDocumentFragment();
+  currentOrphanCharges.forEach((ch, idx) => {
+    const sign = ch.isCredit ? "+" : "-";
+    const amt = `${sign}$${Number(ch.absAmount || 0).toFixed(2)}`;
+    const acctSuffix = ch.accountName ? ` · ${ch.accountName}` : "";
+    const monarchHref = safeHttpUrl(ch.monarchUrl);
+    const storeHref = safeHttpUrl(ch.storeUrl);
 
-      return `
-        <div class="unmatched-item" data-orphan-idx="${idx}">
-          <div class="unmatched-item-top">
-            <div class="unmatched-meta">
-              <span class="unmatched-title">${escapeHtml(amt)} · ${escapeHtml(ch.date)} · ${escapeHtml(ch.merchant)}${acctSuffix}</span>
-              <span class="unmatched-sub">${escapeHtml(displayReason)}</span>
-            </div>
-            <div class="unmatched-links">
-              ${matchBtnHtml}
-              ${ignoreBtnHtml}
-              ${storeLink}
-              ${monarchLink}
-            </div>
-          </div>
-          <div id="manual-picker-${idx}" class="manual-match-box" hidden></div>
-        </div>
-      `;
-    })
-    .join("");
+    let displayReason = ch.reason || "No receipt within tolerance";
+    if (ch.platform && authedIds.has(ch.platform) && /sign in to/i.test(displayReason)) {
+      displayReason = "No matching receipt found in lookback window";
+    }
 
-  unmatchedListEl.querySelectorAll("[data-ignore-idx]").forEach(btn => {
-    btn.addEventListener("click", () => {
-      const idx = parseInt(btn.dataset.ignoreIdx, 10);
-      const ch = currentOrphanCharges[idx];
-      if (!ch) return;
-      ignoreOrphanCharge(ch.id, `$${Number(ch.absAmount || 0).toFixed(2)} · ${ch.merchant}`);
-    });
-  });
+    const itemDiv = document.createElement("div");
+    itemDiv.className = "unmatched-item";
+    itemDiv.dataset.orphanIdx = String(idx);
 
-  unmatchedListEl.querySelectorAll("[data-toggle-manual]").forEach(btn => {
-    btn.addEventListener("click", () => {
-      const idx = parseInt(btn.dataset.toggleManual, 10);
-      const ch = currentOrphanCharges[idx];
-      const pickerEl = document.getElementById(`manual-picker-${idx}`);
-      if (!ch || !pickerEl) return;
+    const topDiv = document.createElement("div");
+    topDiv.className = "unmatched-item-top";
 
-      if (!pickerEl.hidden) {
-        pickerEl.hidden = true;
-        return;
-      }
+    const metaDiv = document.createElement("div");
+    metaDiv.className = "unmatched-meta";
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "unmatched-title";
+    titleSpan.textContent = `${amt} · ${ch.date} · ${ch.merchant}${acctSuffix}`;
+    const subSpan = document.createElement("span");
+    subSpan.className = "unmatched-sub";
+    subSpan.textContent = displayReason;
+    metaDiv.append(titleSpan, subSpan);
 
-      const txTime = ch.date ? new Date(ch.date).getTime() : 0;
-      const sortedReceipts = currentUnmatchedReceipts
-        .slice()
-        .sort((a, b) => {
-          const amtA = Number(a.netChargedAmount ?? a.totalAmount ?? 0);
-          const amtB = Number(b.netChargedAmount ?? b.totalAmount ?? 0);
-          const dA = Math.abs(ch.absAmount - amtA) + (txTime && a.orderDate ? Math.abs(txTime - a.orderDate.getTime()) / (86400000 * 10) : 0);
-          const dB = Math.abs(ch.absAmount - amtB) + (txTime && b.orderDate ? Math.abs(txTime - b.orderDate.getTime()) / (86400000 * 10) : 0);
-          return dA - dB;
-        })
-        .slice(0, 40);
+    const linksDiv = document.createElement("div");
+    linksDiv.className = "unmatched-links";
 
-      const optionsHtml = sortedReceipts
-        .map((r, rIdx) => {
+    const pickerDiv = document.createElement("div");
+    pickerDiv.id = `manual-picker-${idx}`;
+    pickerDiv.className = "manual-match-box";
+    pickerDiv.hidden = true;
+
+    if (canManualMatch) {
+      const matchBtn = document.createElement("button");
+      matchBtn.type = "button";
+      matchBtn.className = "btn-inline-action";
+      matchBtn.dataset.toggleManual = String(idx);
+      matchBtn.title = "Pair this charge with a loaded receipt";
+      matchBtn.textContent = "Match…";
+      matchBtn.addEventListener("click", () => {
+        if (!pickerDiv.hidden) {
+          pickerDiv.hidden = true;
+          return;
+        }
+        const txTime = ch.date ? new Date(ch.date).getTime() : 0;
+        const sortedReceipts = currentUnmatchedReceipts
+          .slice()
+          .sort((a, b) => {
+            const amtA = Number(a.netChargedAmount ?? a.totalAmount ?? 0);
+            const amtB = Number(b.netChargedAmount ?? b.totalAmount ?? 0);
+            const dA = Math.abs(ch.absAmount - amtA) + (txTime && a.orderDate ? Math.abs(txTime - a.orderDate.getTime()) / (86400000 * 10) : 0);
+            const dB = Math.abs(ch.absAmount - amtB) + (txTime && b.orderDate ? Math.abs(txTime - b.orderDate.getTime()) / (86400000 * 10) : 0);
+            return dA - dB;
+          })
+          .slice(0, 40);
+
+        const selectEl = document.createElement("select");
+        selectEl.className = "manual-receipt-select";
+        selectEl.setAttribute("aria-label", "Select receipt to link");
+        sortedReceipts.forEach((r, rIdx) => {
           const rDate = r.orderDate ? r.orderDate.toISOString().split("T")[0] : "";
           const rAmt = Number(r.netChargedAmount ?? r.totalAmount ?? 0).toFixed(2);
           const firstItem = (r.items?.[0]?.name || r.items?.[0]?.title || "Order").slice(0, 32);
-          return `<option value="${rIdx}">${escapeHtml(r.merchantName)} #${escapeHtml(r.orderId)} · ${escapeHtml(rDate)} · $${rAmt} (${escapeHtml(firstItem)})</option>`;
-        })
-        .join("");
+          const opt = document.createElement("option");
+          opt.value = String(rIdx);
+          opt.textContent = `${r.merchantName} #${r.orderId} · ${rDate} · $${rAmt} (${firstItem})`;
+          selectEl.appendChild(opt);
+        });
 
-      pickerEl.innerHTML = `
-        <select class="manual-receipt-select" aria-label="Select receipt to link">${optionsHtml}</select>
-        <button type="button" class="btn btn-accent btn-xs">Link</button>
-      `;
-      pickerEl.hidden = false;
+        const linkBtn = document.createElement("button");
+        linkBtn.type = "button";
+        linkBtn.className = "btn btn-accent btn-xs";
+        linkBtn.textContent = "Link";
+        linkBtn.addEventListener("click", () => {
+          const chosen = sortedReceipts[parseInt(selectEl.value, 10)];
+          if (chosen) {
+            linkOrphanChargeToReceipt(ch, chosen);
+          }
+        });
 
-      const selectEl = pickerEl.querySelector("select");
-      const linkBtn = pickerEl.querySelector("button");
-      linkBtn?.addEventListener("click", () => {
-        const chosen = sortedReceipts[parseInt(selectEl.value, 10)];
-        if (chosen) {
-          linkOrphanChargeToReceipt(ch, chosen);
-        }
+        pickerDiv.replaceChildren(selectEl, linkBtn);
+        pickerDiv.hidden = false;
       });
+      linksDiv.appendChild(matchBtn);
+    }
+
+    const ignoreBtn = document.createElement("button");
+    ignoreBtn.type = "button";
+    ignoreBtn.className = "btn-inline-action";
+    ignoreBtn.dataset.ignoreIdx = String(idx);
+    ignoreBtn.title = "Hide this charge from scans and toolbar badge";
+    ignoreBtn.textContent = "Ignore";
+    ignoreBtn.addEventListener("click", () => {
+      ignoreOrphanCharge(ch.id, `$${Number(ch.absAmount || 0).toFixed(2)} · ${ch.merchant}`);
     });
+    linksDiv.appendChild(ignoreBtn);
+
+    if (storeHref) linksDiv.appendChild(createExtLink(storeHref, `${ch.storeLabel || "Store"} ↗`));
+    if (monarchHref) linksDiv.appendChild(createExtLink(monarchHref, "Monarch ↗"));
+
+    topDiv.append(metaDiv, linksDiv);
+    itemDiv.append(topDiv, pickerDiv);
+    frag.appendChild(itemDiv);
   });
 
+  unmatchedListEl.replaceChildren(frag);
   unmatchedDrawerEl.hidden = false;
   unmatchedDrawerEl.open = Boolean(expandByDefault);
 }
@@ -1129,7 +1285,7 @@ async function handleScan() {
   if (unmatchedDrawerEl) unmatchedDrawerEl.hidden = true;
   lastScanState = null;
   renderQuickActionBar(null, []);
-  matchesTbody.innerHTML = "";
+  matchesTbody.replaceChildren();
   currentMatches = [];
 
   const verboseLog = [];
@@ -1189,7 +1345,7 @@ async function handleScan() {
           }
         }
       } catch (e) { logDiag("popup:1191", e); }
-    }, 800);
+    }, 3000);
 
     try {
       bgRes = await browserAPI.runtime.sendMessage?.({
@@ -1287,231 +1443,12 @@ async function persistLearnedItemCategoryOverride(item, categoryName) {
   } catch (e) { logDiag("popup:1287", e); }
 }
 
+const categorySelectTemplateRef = { node: null };
+
 function renderMatchesTable(matches) {
-  matchesTbody.innerHTML = "";
-  const isSplitMode = splitModeSelect?.value === "split";
-
-  matches.forEach((match, index) => {
-    const isNear = match.tier === "Near Match";
-    let tierTagClass = "type-tag";
-    if (match.tier === "Split Shipment") tierTagClass = "type-tag split";
-    else if (match.tier === "Refund Match" || match.tier === "Delivery Tip" || isNear) tierTagClass = "type-tag refund";
-    else if (match.tier === "Manual Match") tierTagClass = "type-tag synced";
-
-    const txDates = match.transactions
-      .map(t => (t.date ? t.date.toISOString().split("T")[0] : ""))
-      .filter(Boolean)
-      .join("<br>");
-    const txAmts = match.transactions.map(t => {
-      const sign = t.isCredit ? "+" : "-";
-      return `${sign}$${t.absAmount.toFixed(2)}`;
-    }).join("<br>");
-    const firstTxId = match.transactions[0]?.id;
-    const monarchCheckLink = firstTxId
-      ? `<a href="https://app.monarch.com/transactions?transactionId=${encodeURIComponent(firstTxId)}" target="_blank" rel="noopener noreferrer" class="inline-ext-link" title="Inspect charge in Monarch">Monarch ↗</a>`
-      : "";
-
-    // Resolve category selection consistently against loaded Monarch categories
-    const fallbackCatId = match.transactions[0]?.categoryId || null;
-    const matchedCat = findMatchingCategory(availableCategories, match.categoryId, fallbackCatId);
-    if (matchedCat) {
-      match.selectedCategoryId = matchedCat.id;
-      match.selectedCategoryName = matchedCat.name;
-    }
-
-    let categorySelectHtml = `<select class="category-select" data-match-index="${index}" aria-label="Category for order ${escapeHtml(match.order.orderId)}">`;
-    if (availableCategories.length > 0) {
-      availableCategories.forEach(c => {
-        const selected = matchedCat && c.id === matchedCat.id ? "selected" : "";
-        categorySelectHtml += `<option value="${escapeHtml(c.id)}" ${selected}>${escapeHtml(c.name)}</option>`;
-      });
-    } else {
-      const catLabel = escapeHtml(match.categoryId || "Shopping");
-      categorySelectHtml += `<option value="${catLabel}" selected>${catLabel}</option>`;
-    }
-    categorySelectHtml += `</select>`;
-
-    const merchantName = match.order.merchantName || "Retail";
-    const safeUrl = safeHttpUrl(match.order.orderUrl);
-    const orderIdText = `#${escapeHtml(match.order.orderId)}`;
-    const orderLinkHtml = safeUrl
-      ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="order-link">${orderIdText}</a>`
-      : `<span class="order-link">${orderIdText}</span>`;
-
-    // Main Row
-    const tr = document.createElement("tr");
-    tr.dataset.index = String(index);
-    tr.dataset.search = `${merchantName} ${match.order.orderId} ${match.transactions.map(t => t.absAmount).join(" ")} ${match.order.items.map(i => i.name || i.title).join(" ")} ${matchedCat?.name || match.categoryId}`.toLowerCase();
-
-    const checkedAttr = isNear ? "" : "checked";
-    const nearDataAttr = isNear ? 'data-near="1"' : 'data-near="0"';
-    const nearReasonHtml = isNear && match.reason
-      ? `<span class="near-reason">${escapeHtml(match.reason)}</span>`
-      : "";
-
-    tr.innerHTML = `
-      <td class="th-check">
-        <input type="checkbox" class="match-checkbox" data-index="${index}" ${nearDataAttr} ${checkedAttr} aria-label="Select match for order ${escapeHtml(match.order.orderId)}">
-      </td>
-      <td class="tabular">
-        <span class="charge-amount">${txAmts}</span><br>
-        <span class="charge-date">${txDates}</span>
-        ${monarchCheckLink ? `<br>${monarchCheckLink}` : ""}
-      </td>
-      <td>
-        <span class="chevron-toggle" data-target="drawer-${index}" title="View items">›</span>
-        <span class="merchant-badge">${escapeHtml(merchantName)}</span>
-        ${orderLinkHtml}<br>
-        <span class="items-count" data-target="drawer-${index}">${match.order.items.length} item(s)</span>
-        ${nearReasonHtml}
-      </td>
-      <td id="status-cell-${index}"><span class="${tierTagClass}">${escapeHtml(match.tier)}</span></td>
-      <td>${categorySelectHtml}</td>
-    `;
-
-    // Line Item Drawer Row (with per-item split preview, category picker, and editable Monarch note)
-    const drawerTr = document.createElement("tr");
-    drawerTr.id = `drawer-${index}`;
-    drawerTr.className = "drawer-row";
-    drawerTr.hidden = true;
-
-    const primaryTx = match.transactions[0] || null;
-    const canItemSplit =
-      isSplitMode &&
-      match.order.items.length > 1 &&
-      match.transactions.length === 1 &&
-      match.tier !== "Split Shipment" &&
-      match.tier !== "Delivery Tip" &&
-      primaryTx &&
-      !primaryTx.hasSplitTransactions;
-
-    if (canItemSplit && !Array.isArray(match.itemCategories)) {
-      match.itemCategories = match.order.items.map(it => {
-        const inferred = inferItemCategory(it, learnedCategoryRules);
-        const found = findMatchingCategory(availableCategories, inferred, match.selectedCategoryId || fallbackCatId);
-        return found ? found.id : inferred;
-      });
-    }
-
-    const previewSplits = canItemSplit
-      ? buildSplitsForOrder(
-          match.order,
-          primaryTx,
-          availableCategories,
-          match.selectedCategoryId || fallbackCatId,
-          learnedCategoryRules,
-          match.itemCategories
-        )
-      : [];
-
-    let itemsHtml = `<div class="items-drawer">`;
-    if (match.order.items.length > 0) {
-      match.order.items.forEach((item, itemIdx) => {
-        const priceVal = item.unitPrice !== null ? item.unitPrice : item.price;
-        const priceStr = priceVal !== null ? `$${Number(priceVal).toFixed(2)}` : "";
-
-        let splitRightExtras = "";
-        if (canItemSplit) {
-          const splitObj = previewSplits[itemIdx];
-          const splitAmtStr = splitObj
-            ? `${splitObj.amount >= 0 ? "+" : "-"}$${Math.abs(splitObj.amount).toFixed(2)}`
-            : "";
-          if (splitAmtStr) {
-            splitRightExtras += `<span class="item-split-pill" title="Prorated split amount including tax/shipping">Split ${escapeHtml(splitAmtStr)}</span>`;
-          }
-
-          const currentItemCat = match.itemCategories?.[itemIdx] || inferItemCategory(item, learnedCategoryRules);
-          const matchedItemCat = findMatchingCategory(
-            availableCategories,
-            currentItemCat,
-            match.selectedCategoryId || fallbackCatId
-          );
-          let itemCatOpts = "";
-          if (availableCategories.length > 0) {
-            availableCategories.forEach(c => {
-              const sel = matchedItemCat && c.id === matchedItemCat.id ? "selected" : "";
-              itemCatOpts += `<option value="${escapeHtml(c.id)}" ${sel}>${escapeHtml(c.name)}</option>`;
-            });
-          } else {
-            const lbl = escapeHtml(String(currentItemCat || "Shopping"));
-            itemCatOpts = `<option value="${lbl}" selected>${lbl}</option>`;
-          }
-          splitRightExtras += `<select class="item-category-select" data-item-index="${itemIdx}" aria-label="Split category for ${escapeHtml(item.name || item.title)}">${itemCatOpts}</select>`;
-        }
-
-        itemsHtml += `
-          <div class="item-line">
-            <span class="item-line-title">${escapeHtml(item.quantity)}× ${escapeHtml(item.name || item.title)}</span>
-            <span class="item-line-right">
-              <span class="item-price">${escapeHtml(priceStr)}</span>
-              ${splitRightExtras}
-            </span>
-          </div>`;
-      });
-      if (match.order.giftCardAmount) {
-        itemsHtml += `
-          <div class="item-line">
-            <span class="item-line-title">Gift Card / Loyalty Deduction</span>
-            <span class="item-price">-$${Number(match.order.giftCardAmount).toFixed(2)}</span>
-          </div>`;
-      }
-    } else {
-      const totalStr = match.order.totalAmount != null ? `$${match.order.totalAmount.toFixed(2)}` : "";
-      itemsHtml += `<div class="item-line"><span class="item-line-title">${escapeHtml(merchantName)} item</span><span class="item-price">${escapeHtml(totalStr)}</span></div>`;
-    }
-
-    const baseReceiptNote = match.updates?.[0]?.notes || match.notes || "";
-    const defaultMergedNote =
-      match.transactions.length === 1 && primaryTx?.notes
-        ? mergeReceiptNoteWithExisting(primaryTx.notes, baseReceiptNote)
-        : baseReceiptNote;
-    const notePreviewValue = match.customNotes !== null ? match.customNotes : defaultMergedNote;
-
-    itemsHtml += `
-      <div class="drawer-note-section">
-        <label class="drawer-note-label" for="note-input-${index}">Monarch note (editable — preserves existing notes):</label>
-        <textarea id="note-input-${index}" class="drawer-note-input" rows="3">${escapeHtml(notePreviewValue)}</textarea>
-      </div>
-    `;
-    itemsHtml += `</div>`;
-    drawerTr.innerHTML = `<td colspan="5" style="padding:0;">${itemsHtml}</td>`;
-
-    // Event listeners
-    tr.querySelector("input.match-checkbox").addEventListener("change", updateApplyButton);
-
-    tr.querySelector("select.category-select").addEventListener("change", (e) => {
-      match.selectedCategoryId = e.target.value;
-      match.selectedCategoryName = e.target.options[e.target.selectedIndex].text;
-      persistLearnedCategoryOverride(match, match.selectedCategoryName);
-    });
-
-    drawerTr.querySelectorAll("select.item-category-select").forEach(sel => {
-      sel.addEventListener("change", (e) => {
-        const iIdx = parseInt(sel.dataset.itemIndex, 10);
-        if (!Array.isArray(match.itemCategories)) match.itemCategories = [];
-        match.itemCategories[iIdx] = e.target.value;
-        const chosenName = e.target.options[e.target.selectedIndex]?.text || "";
-        persistLearnedItemCategoryOverride(match.order.items[iIdx], chosenName);
-      });
-    });
-
-    const noteTextarea = drawerTr.querySelector("textarea.drawer-note-input");
-    noteTextarea?.addEventListener("input", (e) => {
-      match.customNotes = e.target.value;
-    });
-
-    const toggleAccordion = () => {
-      const isHidden = drawerTr.hidden;
-      drawerTr.hidden = !isHidden;
-      const chevron = tr.querySelector(".chevron-toggle");
-      if (chevron) chevron.classList.toggle("expanded", !drawerTr.hidden);
-    };
-
-    tr.querySelector(".chevron-toggle").addEventListener("click", toggleAccordion);
-    tr.querySelector(".items-count").addEventListener("click", toggleAccordion);
-
-    matchesTbody.appendChild(tr);
-    matchesTbody.appendChild(drawerTr);
+  renderMatchesRows(matchesTbody, matches, {
+    availableCategories,
+    categorySelectTemplateRef,
   });
 }
 
@@ -1551,6 +1488,13 @@ async function handleApply() {
   const selectedCheckboxes = matchesTbody.querySelectorAll("tr:not([hidden]) input.match-checkbox:checked:not(:disabled)");
   if (selectedCheckboxes.length === 0) return;
 
+  if (selectedCheckboxes.length > 5 && typeof confirm === "function") {
+    const ok = confirm(
+      `Apply updates to ${selectedCheckboxes.length} transactions in Monarch Money? You can revert them with Undo last sync.`
+    );
+    if (!ok) return;
+  }
+
   applyBtn.disabled = true;
   scanBtn.disabled = true;
   exportCsvBtn.disabled = true;
@@ -1570,7 +1514,6 @@ async function handleApply() {
 
     try {
       let rowSplitApplied = false;
-      const pendingBackups = [];
 
       for (const update of match.updates) {
         const tx = match.transactions.find(t => t.id === update.transactionId);
@@ -1608,6 +1551,15 @@ async function handleApply() {
             transactionId: tx.id,
             splits,
           });
+          rowSplitApplied = true;
+          // Record undo backup immediately after split succeeds so a later failure still allows reverting the split
+          backupItems.push({
+            transactionId: tx.id,
+            previousNotes: tx.notes || "",
+            previousCategoryId: tx.categoryId || null,
+            previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
+            wasSplit: true,
+          });
           await monarchClient.updateTransaction({
             transactionId: tx.id,
             notes: notesToSend,
@@ -1617,7 +1569,6 @@ async function handleApply() {
             customTag: customTag,
             existingTags: tx.tags,
           });
-          rowSplitApplied = true;
         } else {
           await monarchClient.updateTransaction({
             transactionId: update.transactionId,
@@ -1630,20 +1581,18 @@ async function handleApply() {
             customTag: customTag,
             existingTags: tx ? tx.tags : [],
           });
-        }
-
-        if (tx) {
-          pendingBackups.push({
-            transactionId: tx.id,
-            previousNotes: tx.notes || "",
-            previousCategoryId: tx.categoryId || null,
-            previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
-            wasSplit: rowSplitApplied,
-          });
+          if (tx) {
+            backupItems.push({
+              transactionId: tx.id,
+              previousNotes: tx.notes || "",
+              previousCategoryId: tx.categoryId || null,
+              previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
+              wasSplit: false,
+            });
+          }
         }
       }
 
-      backupItems.push(...pendingBackups);
       appliedCount++;
       cb.checked = false;
       cb.disabled = true;
@@ -1652,10 +1601,11 @@ async function handleApply() {
       if (statusCell && match.transactions[0]) {
         const splitLabel = rowSplitApplied ? "Split" : "Synced";
         const txUrl = `https://app.monarch.com/transactions?transactionId=${encodeURIComponent(match.transactions[0].id)}`;
-        statusCell.innerHTML = `
-          <span class="type-tag synced">${splitLabel}</span>
-          <a href="${txUrl}" target="_blank" rel="noopener noreferrer" class="view-link" title="Open in Monarch">View ↗</a>
-        `;
+        const badgeSpan = document.createElement("span");
+        badgeSpan.className = "type-tag synced";
+        badgeSpan.textContent = splitLabel;
+        const viewLink = createExtLink(txUrl, "View ↗", "view-link", "Open in Monarch");
+        statusCell.replaceChildren(badgeSpan, document.createTextNode(" "), viewLink);
       }
     } catch (e) {
       failedCount++;
@@ -1663,7 +1613,11 @@ async function handleApply() {
       console.error(`Failed to update Order #${match.order.orderId}:`, e);
       const statusCell = document.getElementById(`status-cell-${idx}`);
       if (statusCell) {
-        statusCell.innerHTML = `<span class="type-tag refund" title="${escapeHtml(lastErrorMsg)}">Failed</span>`;
+        const failSpan = document.createElement("span");
+        failSpan.className = "type-tag refund";
+        failSpan.title = lastErrorMsg;
+        failSpan.textContent = "Failed";
+        statusCell.replaceChildren(failSpan);
       }
     }
   }
@@ -1703,7 +1657,7 @@ async function handleUndo() {
   statusMessageEl.textContent = "Reverting transactions in Monarch Money...";
 
   let reverted = 0;
-  let failed = 0;
+  const failedItems = [];
   for (const item of backup.items) {
     try {
       await monarchClient.restoreTransaction({
@@ -1715,13 +1669,17 @@ async function handleUndo() {
       });
       reverted++;
     } catch (e) {
-      failed++;
+      failedItems.push(item);
+      logDiag("popup.handleUndo", e);
       console.error("Failed to restore transaction:", item.transactionId, e);
     }
   }
 
+  const failed = failedItems.length;
   if (failed === 0) {
     await popUndoEntry();
+  } else if (reverted > 0) {
+    await replaceTopUndoEntry(failedItems);
   }
   await checkUndoState();
   undoBtn.disabled = false;

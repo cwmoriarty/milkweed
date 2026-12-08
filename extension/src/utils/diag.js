@@ -69,3 +69,33 @@ export function throwIfAborted(signal) {
 export function isAbortError(err) {
   return err?.name === "AbortError";
 }
+
+/**
+ * Wrapper around `fetch()` with a per-request timeout that also honors a caller's AbortSignal.
+ * Prevents one stalled retailer endpoint from hanging an entire scan indefinitely.
+ */
+export async function fetchWithTimeout(url, options = {}, timeoutMs = 20_000) {
+  const callerSignal = options?.signal || null;
+  if (callerSignal?.aborted) {
+    throwIfAborted(callerSignal);
+  }
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(callerSignal.reason);
+  if (callerSignal) {
+    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    const timeoutErr = new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    timeoutErr.name = "TimeoutError";
+    controller.abort(timeoutErr);
+  }, timeoutMs);
+  timer?.unref?.();
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
+  }
+}

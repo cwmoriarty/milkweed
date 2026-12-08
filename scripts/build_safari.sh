@@ -133,6 +133,10 @@ for mod_path in visited:
 entry.write_text("\n\n".join(chunks) + "\n", encoding="utf-8")
 PY
 
+if command -v node >/dev/null 2>&1; then
+  node --check "${STAGE_DIR}/src/background/serviceWorker.js"
+fi
+
 xcrun safari-web-extension-converter "${STAGE_DIR}" \
   --project-location "${OUT_DIR}" \
   --app-name "Milkweed" \

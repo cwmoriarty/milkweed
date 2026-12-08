@@ -14,6 +14,65 @@ import { logDiag, isAbortError } from "../utils/diag.js";
 const browserAPI = globalThis.browser || globalThis.chrome;
 
 const AUTO_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const MILKWEED_APP_PATH = "src/popup/popup.html";
+
+export async function openOrFocusMilkweedTab() {
+  const api = globalThis.browser || globalThis.chrome || browserAPI;
+  const appUrl = api?.runtime?.getURL?.(MILKWEED_APP_PATH);
+  if (!appUrl || !api?.tabs) return null;
+
+  const focusTab = async (tab) => {
+    await api.tabs.update(tab.id, { active: true });
+    if (tab.windowId != null && api.windows?.update) {
+      try {
+        await api.windows.update(tab.windowId, { focused: true });
+      } catch (e) {
+        logDiag("serviceWorker.focusWindow", e);
+      }
+    }
+    return tab;
+  };
+
+  // 1. Reuse an already-open Milkweed tab when found
+  try {
+    const existingTabs = await api.tabs.query({ url: `${appUrl}*` });
+    const existing = Array.isArray(existingTabs) ? existingTabs[0] : null;
+    if (existing?.id != null) {
+      return await focusTab(existing);
+    }
+  } catch (e) {
+    logDiag("serviceWorker.openTabQuery", e);
+  }
+
+  // 2. Fallback for Safari/browsers where tabs.query({ url }) skips extension URLs
+  try {
+    const stored = await api.storage?.local?.get?.("milkweed_tab_id");
+    const savedTabId = stored?.milkweed_tab_id;
+    if (typeof savedTabId === "number" && api.tabs.get) {
+      const savedTab = await api.tabs.get(savedTabId).catch(() => null);
+      if (savedTab?.id != null && typeof savedTab.url === "string" && savedTab.url.startsWith(appUrl)) {
+        return await focusTab(savedTab);
+      }
+    }
+  } catch (e) {
+    logDiag("serviceWorker.openTabFallback", e);
+  }
+
+  // 3. Open a fresh full browser tab and save its ID for reuse
+  const created = await api.tabs.create({ url: appUrl });
+  if (created?.id != null && api.storage?.local?.set) {
+    try {
+      await api.storage.local.set({ milkweed_tab_id: created.id });
+    } catch (e) {
+      logDiag("serviceWorker.saveTabId", e);
+    }
+  }
+  return created;
+}
+
+browserAPI?.action?.onClicked?.addListener(() => {
+  openOrFocusMilkweedTab().catch(err => logDiag("serviceWorker.actionClick", err));
+});
 
 
 let activeScanPromise = null;
@@ -176,6 +235,16 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
     }
   };
 
+  // Keep Chrome MV3 service worker awake during long multi-year scans
+  const keepaliveTimer = setInterval(() => {
+    try {
+      browserAPI?.runtime?.getPlatformInfo?.(() => {});
+    } catch (e) {
+      logDiag("serviceWorker.keepalive", e);
+    }
+  }, 20_000);
+  keepaliveTimer?.unref?.();
+
   activeScanPromise = (async () => {
     appendLog(`Background scan started (lookback: ${lookbackDays}d, tolerance: ±$${Number(tolerance).toFixed(2)}).`);
     await saveScanStateSafely({ inProgress: true, startedAt, verboseLog: activeScanLog.slice(-60) });
@@ -215,6 +284,7 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
       });
       throw err;
     } finally {
+      clearInterval(keepaliveTimer);
       if (myGen === activeScanGeneration) {
         activeScanPromise = null;
         activeScanAbort = null;
@@ -244,8 +314,7 @@ async function updateBadgeAndMaybeAutoSync() {
     if (Date.now() - lastRun < AUTO_SYNC_INTERVAL_MS) return;
 
     const monarchClient = new MonarchClient();
-    const token = await monarchClient.autoDetectToken();
-    if (!token) return;
+    await monarchClient.autoDetectToken();
 
     const registry = new ConnectorRegistry();
     const lookback = Number(data.lookback_days || 60);
@@ -292,6 +361,14 @@ async function updateBadgeAndMaybeAutoSync() {
           const splits = buildSplitsForOrder(match.order, tx, categories, fallbackCatId, learnedRules);
           if (splits.length > 1) {
             await monarchClient.splitTransaction({ transactionId: tx.id, splits });
+            wasSplit = true;
+            backupItems.push({
+              transactionId: tx.id,
+              previousNotes: tx.notes || "",
+              previousCategoryId: tx.categoryId || null,
+              previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
+              wasSplit: true,
+            });
             await monarchClient.updateTransaction({
               transactionId: tx.id,
               notes: update.notes,
@@ -300,7 +377,6 @@ async function updateBadgeAndMaybeAutoSync() {
               customTag: data.custom_tag || null,
               existingTags: tx.tags,
             });
-            wasSplit = true;
           }
         }
         if (!wasSplit) {
@@ -313,14 +389,14 @@ async function updateBadgeAndMaybeAutoSync() {
             customTag: data.custom_tag || null,
             existingTags: tx.tags,
           });
+          backupItems.push({
+            transactionId: tx.id,
+            previousNotes: tx.notes || "",
+            previousCategoryId: tx.categoryId || null,
+            previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
+            wasSplit: false,
+          });
         }
-        backupItems.push({
-          transactionId: tx.id,
-          previousNotes: tx.notes || "",
-          previousCategoryId: tx.categoryId || null,
-          previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
-          wasSplit,
-        });
       } catch (e) {
         logDiag("serviceWorker.autoSyncItem", e);
       }
@@ -343,7 +419,9 @@ async function updateBadge() {
     const data = await browserAPI?.storage?.local?.get(["monarch_token", "lookback_days"]);
     const activePatterns = await new ConnectorRegistry().getActiveMerchantPatterns();
 
-    const daysBack = Number(data?.lookback_days || 60);
+    const configuredDays = Number(data?.lookback_days || 60);
+    // Cap background hourly badge scans to 60 days so multi-year lookbacks don't pull 25k rows every hour
+    const daysBack = Math.min(configuredDays, 60);
     const client = new MonarchClient(data?.monarch_token || null);
     const untagged = await client.fetchUntaggedRetailTransactions({
       daysBack,

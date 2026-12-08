@@ -230,9 +230,11 @@ export function parseOfficialRetailSyncPaste(input) {
     }
 
     if (amount <= 0) continue;
+    const parsedDate = parseValidDate(dateStr);
+    if (!parsedDate) continue;
     const { sourcePlatform, merchantName } = mapOfficialVendorToPlatform(vendor);
-    const parsedDate = parseValidDate(dateStr) || new Date().toISOString().slice(0, 10);
-    const finalOrderId = orderId || `imported-${sourcePlatform}-${parsedDate}-${Math.round(amount * 100)}`;
+    const isoDate = parsedDate.toISOString().slice(0, 10);
+    const finalOrderId = orderId || `imported-${sourcePlatform}-${isoDate}-${Math.round(amount * 100)}`;
 
     receipts.push(
       new NormalizedReceipt({

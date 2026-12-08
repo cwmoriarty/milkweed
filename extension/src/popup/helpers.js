@@ -82,3 +82,58 @@ export function buildMatchesCsv(matches = []) {
   }
   return rows.join("\n");
 }
+
+/**
+ * Render a status pill with its status dot placed to the right of the label (no innerHTML).
+ */
+export function setStatusPill(el, label, dotClass) {
+  if (!el) return;
+  const dot = document.createElement("span");
+  dot.className = `status-dot ${dotClass}`;
+  el.replaceChildren(document.createTextNode(`${label} `), dot);
+}
+
+/**
+ * Create a safe external link opening in a new tab with noopener/noreferrer.
+ */
+export function createExtLink(href, label, className = "inline-ext-link", title = "") {
+  const a = document.createElement("a");
+  a.href = href;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  a.className = className;
+  if (title) a.title = title;
+  a.textContent = label;
+  return a;
+}
+
+/**
+ * Build a category <select> using a cached template node for fast cloning across rows.
+ */
+export function buildCategorySelect(availableCategories, templateRef, selectedId, fallbackLabel, className, ariaLabel) {
+  let sel;
+  if (availableCategories.length > 0) {
+    if (!templateRef.node || templateRef.node.options.length !== availableCategories.length) {
+      const tpl = document.createElement("select");
+      for (const c of availableCategories) {
+        const opt = document.createElement("option");
+        opt.value = c.id;
+        opt.textContent = c.name;
+        tpl.appendChild(opt);
+      }
+      templateRef.node = tpl;
+    }
+    sel = templateRef.node.cloneNode(true);
+    if (selectedId) sel.value = selectedId;
+  } else {
+    sel = document.createElement("select");
+    const opt = document.createElement("option");
+    opt.value = fallbackLabel;
+    opt.textContent = fallbackLabel;
+    opt.selected = true;
+    sel.appendChild(opt);
+  }
+  sel.className = className;
+  sel.setAttribute("aria-label", ariaLabel);
+  return sel;
+}

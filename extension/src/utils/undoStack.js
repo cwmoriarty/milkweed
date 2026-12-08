@@ -66,3 +66,20 @@ export async function popUndoEntry() {
   await store.set({ [STACK_KEY]: stack });
   return top;
 }
+
+/**
+ * Replace the items in the most recent undo entry (e.g. keeping only failed items on partial undo).
+ * If `items` is empty, pops the top entry.
+ */
+export async function replaceTopUndoEntry(items = []) {
+  const store = storage();
+  if (!store) return;
+  const stack = await readUndoStack();
+  if (stack.length === 0) return;
+  if (!Array.isArray(items) || items.length === 0) {
+    stack.pop();
+  } else {
+    stack[stack.length - 1] = { ...stack[stack.length - 1], items };
+  }
+  await store.set({ [STACK_KEY]: stack });
+}

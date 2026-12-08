@@ -399,9 +399,10 @@ export function matchSplitShipments(
 
       combination.forEach((tx, idx) => {
         matchedTxIds.add(tx.id);
-        const item = order.items[idx] ? [order.items[idx]] : [];
-        const category = item.length > 0 ? inferItemCategory(item[0], learnedRules) : "Shopping";
-        const note = formatReceiptNote(order, item, idx + 1, totalParts);
+        const primaryItem = order.items[idx] || order.items[0] || null;
+        const category = primaryItem ? inferItemCategory(primaryItem, learnedRules) : "Shopping";
+        // Include all order items on each shipment note so items beyond combination.length are never dropped
+        const note = formatReceiptNote(order, order.items, idx + 1, totalParts);
 
         updates.push(
           new TransactionUpdate({
@@ -433,15 +434,23 @@ export function matchSplitShipments(
 
 /**
  * Find subset of 2 to 4 transactions summing to target within tolerance.
+ * Prunes overshooting sums and caps candidate count to prevent O(n^4) blowups on multi-year scans.
  */
 function findSubsetSum(candidates, target, tolerance) {
-  const sorted = [...candidates].sort((a, b) => b.absAmount - a.absAmount);
   const eps = tolerance + 1e-6;
+  const maxAllowed = target + eps;
+  const sorted = candidates
+    .filter(c => c.absAmount <= maxAllowed)
+    .sort((a, b) => b.absAmount - a.absAmount)
+    .slice(0, 24);
+  const n = sorted.length;
+  if (n < 2) return null;
 
   // Check 2-tuples
-  for (let i = 0; i < sorted.length; i++) {
-    for (let j = i + 1; j < sorted.length; j++) {
-      const sum2 = sorted[i].absAmount + sorted[j].absAmount;
+  for (let i = 0; i < n; i++) {
+    const a = sorted[i].absAmount;
+    for (let j = i + 1; j < n; j++) {
+      const sum2 = a + sorted[j].absAmount;
       if (Math.abs(sum2 - target) <= eps) {
         return [sorted[i], sorted[j]];
       }
@@ -449,10 +458,14 @@ function findSubsetSum(candidates, target, tolerance) {
   }
 
   // Check 3-tuples
-  for (let i = 0; i < sorted.length; i++) {
-    for (let j = i + 1; j < sorted.length; j++) {
-      for (let k = j + 1; k < sorted.length; k++) {
-        const sum3 = sorted[i].absAmount + sorted[j].absAmount + sorted[k].absAmount;
+  for (let i = 0; i < n; i++) {
+    const a = sorted[i].absAmount;
+    if (a * 3 < target - eps) break;
+    for (let j = i + 1; j < n; j++) {
+      const ab = a + sorted[j].absAmount;
+      if (ab > maxAllowed) continue;
+      for (let k = j + 1; k < n; k++) {
+        const sum3 = ab + sorted[k].absAmount;
         if (Math.abs(sum3 - target) <= eps) {
           return [sorted[i], sorted[j], sorted[k]];
         }
@@ -461,11 +474,17 @@ function findSubsetSum(candidates, target, tolerance) {
   }
 
   // Check 4-tuples
-  for (let i = 0; i < sorted.length; i++) {
-    for (let j = i + 1; j < sorted.length; j++) {
-      for (let k = j + 1; k < sorted.length; k++) {
-        for (let l = k + 1; l < sorted.length; l++) {
-          const sum4 = sorted[i].absAmount + sorted[j].absAmount + sorted[k].absAmount + sorted[l].absAmount;
+  for (let i = 0; i < n; i++) {
+    const a = sorted[i].absAmount;
+    if (a * 4 < target - eps) break;
+    for (let j = i + 1; j < n; j++) {
+      const ab = a + sorted[j].absAmount;
+      if (ab > maxAllowed) continue;
+      for (let k = j + 1; k < n; k++) {
+        const abc = ab + sorted[k].absAmount;
+        if (abc > maxAllowed) continue;
+        for (let l = k + 1; l < n; l++) {
+          const sum4 = abc + sorted[l].absAmount;
           if (Math.abs(sum4 - target) <= eps) {
             return [sorted[i], sorted[j], sorted[k], sorted[l]];
           }

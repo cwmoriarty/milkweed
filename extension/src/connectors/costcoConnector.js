@@ -351,87 +351,92 @@ export class CostcoConnector extends BaseConnector {
       if (creds.idToken) {
         const headers = this._buildGraphqlHeaders(creds);
 
-        // 1. Warehouse & Gas Station digital receipts (chunked in 90-day windows per Costco API limits)
-        try {
-          let windowEnd = new Date(end);
-          while (windowEnd >= start) {
-            throwIfAborted(signal);
-            const windowStart = new Date(windowEnd);
-            windowStart.setDate(windowStart.getDate() - 89);
-            const effectiveStart = windowStart < start ? start : windowStart;
-
-            const whJson = await this._postCostcoGraphql(
-              headers,
-              {
-                query: COSTCO_WAREHOUSE_RECEIPTS_GQL,
-                variables: {
-                  startDate: fmtSlashDate(effectiveStart),
-                  endDate: fmtSlashDate(windowEnd),
-                  documentType: "all",
-                  documentSubType: "all",
-                },
-              },
-              signal
-            );
-            const rwc = whJson?.data?.receiptsWithCounts;
-            const whReceipts = Array.isArray(rwc?.receipts)
-              ? rwc.receipts
-              : Array.isArray(rwc?.inWarehouse?.receipts)
-                ? rwc.inWarehouse.receipts
-                : [];
-            addReceipts(this._normalizeRawOrders(whReceipts));
-
-            windowEnd = new Date(effectiveStart);
-            windowEnd.setDate(windowEnd.getDate() - 1);
-          }
-        } catch (e) {
-          if (signal?.aborted) throw e;
-          logDiag("costcoConnector:warehouseGql", e);
-        }
-
-        // 2. Costco.com online delivery orders (chunked in 180-day windows, paged)
-        try {
-          let windowEnd = new Date(end);
-          while (windowEnd >= start) {
-            throwIfAborted(signal);
-            const windowStart = new Date(windowEnd);
-            windowStart.setDate(windowStart.getDate() - 179);
-            const effectiveStart = windowStart < start ? start : windowStart;
-
-            const pageSize = 50;
-            for (let pageNumber = 1; pageNumber <= 10; pageNumber++) {
+        // Fetch Warehouse (90-day chunks) and Online (180-day chunks) in parallel
+        const fetchWarehouse = async () => {
+          try {
+            let windowEnd = new Date(end);
+            while (windowEnd >= start) {
               throwIfAborted(signal);
-              const onlineJson = await this._postCostcoGraphql(
+              const windowStart = new Date(windowEnd);
+              windowStart.setDate(windowStart.getDate() - 89);
+              const effectiveStart = windowStart < start ? start : windowStart;
+
+              const whJson = await this._postCostcoGraphql(
                 headers,
                 {
-                  query: COSTCO_ONLINE_ORDERS_GQL,
+                  query: COSTCO_WAREHOUSE_RECEIPTS_GQL,
                   variables: {
-                    startDate: fmtIsoDate(effectiveStart),
-                    endDate: fmtIsoDate(windowEnd),
-                    pageNumber,
-                    pageSize,
-                    warehouseNumber: creds.warehouseNumber,
+                    startDate: fmtSlashDate(effectiveStart),
+                    endDate: fmtSlashDate(windowEnd),
+                    documentType: "all",
+                    documentSubType: "all",
                   },
                 },
                 signal
               );
-              const onlineBlock = onlineJson?.data?.getOnlineOrders;
-              const bcOrders = Array.isArray(onlineBlock?.bcOrders) ? onlineBlock.bcOrders : [];
-              addReceipts(this._normalizeRawOrders(bcOrders));
+              const rwc = whJson?.data?.receiptsWithCounts;
+              const whReceipts = Array.isArray(rwc?.receipts)
+                ? rwc.receipts
+                : Array.isArray(rwc?.inWarehouse?.receipts)
+                  ? rwc.inWarehouse.receipts
+                  : [];
+              addReceipts(this._normalizeRawOrders(whReceipts));
 
-              const totalRecords = Number(onlineBlock?.totalNumberOfRecords || 0);
-              if (bcOrders.length < pageSize || (totalRecords > 0 && pageNumber * pageSize >= totalRecords)) {
-                break;
-              }
+              windowEnd = new Date(effectiveStart);
+              windowEnd.setDate(windowEnd.getDate() - 1);
             }
-
-            windowEnd = new Date(effectiveStart);
-            windowEnd.setDate(windowEnd.getDate() - 1);
+          } catch (e) {
+            if (signal?.aborted) throw e;
+            logDiag("costcoConnector:warehouseGql", e);
           }
-        } catch (e) {
-          if (signal?.aborted) throw e;
-          logDiag("costcoConnector:onlineGql", e);
-        }
+        };
+
+        const fetchOnline = async () => {
+          try {
+            let windowEnd = new Date(end);
+            while (windowEnd >= start) {
+              throwIfAborted(signal);
+              const windowStart = new Date(windowEnd);
+              windowStart.setDate(windowStart.getDate() - 179);
+              const effectiveStart = windowStart < start ? start : windowStart;
+
+              const pageSize = 50;
+              for (let pageNumber = 1; pageNumber <= 10; pageNumber++) {
+                throwIfAborted(signal);
+                const onlineJson = await this._postCostcoGraphql(
+                  headers,
+                  {
+                    query: COSTCO_ONLINE_ORDERS_GQL,
+                    variables: {
+                      startDate: fmtIsoDate(effectiveStart),
+                      endDate: fmtIsoDate(windowEnd),
+                      pageNumber,
+                      pageSize,
+                      warehouseNumber: creds.warehouseNumber,
+                    },
+                  },
+                  signal
+                );
+                const onlineBlock = onlineJson?.data?.getOnlineOrders;
+                const bcOrders = Array.isArray(onlineBlock?.bcOrders) ? onlineBlock.bcOrders : [];
+                addReceipts(this._normalizeRawOrders(bcOrders));
+
+                const totalRecords = Number(onlineBlock?.totalNumberOfRecords || 0);
+                if (bcOrders.length < pageSize || (totalRecords > 0 && pageNumber * pageSize >= totalRecords)) {
+                  break;
+                }
+              }
+
+              windowEnd = new Date(effectiveStart);
+              windowEnd.setDate(windowEnd.getDate() - 1);
+            }
+          } catch (e) {
+            if (signal?.aborted) throw e;
+            logDiag("costcoConnector:onlineGql", e);
+          }
+        };
+
+        await Promise.all([fetchWarehouse(), fetchOnline()]);
       } else {
         logDiag("costcoConnector:noIdToken", "No Costco idToken found in open costco.com tabs or cookies");
       }

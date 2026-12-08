@@ -66,7 +66,13 @@
         const raw = store.getItem(key);
         if (!raw) continue;
         const lowerKey = key.toLowerCase();
-        if (lowerKey.includes("token") || lowerKey.includes("auth") || lowerKey.includes("session") || lowerKey.startsWith("persist:")) {
+        const isMonarchKey =
+          lowerKey.startsWith("monarch") ||
+          lowerKey === "persist:root" ||
+          lowerKey === "auth_token" ||
+          lowerKey === "access_token" ||
+          lowerKey === "token";
+        if (isMonarchKey) {
           const cleaned = raw.replace(/^"|"$/g, "").trim();
           if (cleaned.length >= 20 && !cleaned.startsWith("{") && !cleaned.startsWith("[") && !cleaned.startsWith("http")) {
             return cleaned;
@@ -175,7 +181,9 @@
     return null;
   }
 
-  browserAPI.runtime?.onMessage?.addListener((message, _sender, sendResponse) => {
+  browserAPI.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
+    if (sender?.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
+    if (sender?.tab) return false;
     if (message?.type === "READ_MONARCH_TOKEN") {
       const token = extractTokenFromLocalStorage();
       if (token) {
@@ -220,6 +228,7 @@
             ok: resp.ok,
             status: resp.status,
             statusText: resp.statusText,
+            retryAfter: resp.headers?.get?.("retry-after") || null,
             text,
             origin: window.location.origin,
             hadCsrf: Boolean(csrf),

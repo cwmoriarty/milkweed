@@ -82,8 +82,9 @@ test("Popup UI & verbose scan: gear button, header italic version, white verbose
   assert.match(popupJs, /msg\?\.type === "SCAN_PROGRESS"/);
   assert.match(popupJs, /item-category-select/);
   assert.match(popupJs, /drawer-note-input/);
-  assert.match(popupJs, /data-ignore-idx/);
-  assert.match(popupJs, /data-toggle-manual/);
+  assert.match(popupJs, /dataset\.ignoreIdx/);
+  assert.match(popupJs, /dataset\.toggleManual/);
+  assert.doesNotMatch(popupJs, /\.innerHTML\s*=/, "popup.js should not use innerHTML");
   assert.match(popupJs, /type:\s*"GET_SCAN_STATUS"/);
   assert.match(popupJs, /type:\s*"CANCEL_SCAN"/);
   assert.match(serviceWorkerJs, /message\?\.type === "GET_SCAN_STATUS"/);
@@ -121,13 +122,13 @@ test("Popup UI & verbose scan: gear button, header italic version, white verbose
     `Expected compact Monarch progress, got: ${JSON.stringify(monarchProgress)}`
   );
 
-  // Status dots must sit to the RIGHT of Monarch and Retailers (N) labels (both initial HTML and dynamic templates)
+  // Status dots must sit to the RIGHT of Monarch and Retailers (N) labels (both initial HTML and dynamic DOM builder)
   assert.match(popupHtml, /id="monarch-status"[^>]*>\s*Monarch\s*<span class="status-dot dot-neutral"><\/span>/);
   assert.match(popupHtml, /id="retailers-status"[^>]*>\s*Retailers \(0\)\s*<span class="status-dot dot-neutral"><\/span>/);
-  assert.match(popupJs, /Monarch <span class="status-dot dot-ready"><\/span>/);
-  assert.match(popupJs, /Monarch <span class="status-dot dot-alert"><\/span>/);
-  assert.match(popupJs, /Retailers \(\$\{authedCount\}\) <span class="status-dot dot-ready"><\/span>/);
-  assert.match(popupJs, /Retailers \(0\) <span class="status-dot dot-warning"><\/span>/);
+  assert.match(popupJs, /setStatusPill\(monarchStatusEl,\s*"Monarch",\s*"dot-ready"\)/);
+  assert.match(popupJs, /setStatusPill\(monarchStatusEl,\s*"Monarch",\s*"dot-alert"\)/);
+  assert.match(popupJs, /setStatusPill\(retailersStatusEl,\s*`Retailers \(\$\{authedCount\}\)`,\s*"dot-ready"\)/);
+  assert.match(popupJs, /setStatusPill\(retailersStatusEl,\s*"Retailers \(0\)",\s*"dot-warning"\)/);
 
   // Toolbar pin icon badge meaning is surfaced in popup panel + action tooltip + milkweed.app green badge color
   assert.match(popupHtml, /id="pin-badge-bar"/);
@@ -251,3 +252,142 @@ test("computeQuickActionStores: hides bar when all sites logged in and excludes 
       []
     );
   });
+
+test("Full-tab mode: manifest omits default_popup, action.onClicked opens/focuses tab, and layout is fluid/resizable", async () => {
+  const manifest = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, "../../extension/manifest.json"), "utf8")
+  );
+  const popupHtml = fs.readFileSync(
+    path.resolve(__dirname, "../../extension/src/popup/popup.html"),
+    "utf8"
+  );
+  const popupCss = fs.readFileSync(
+    path.resolve(__dirname, "../../extension/src/popup/popup.css"),
+    "utf8"
+  );
+
+  // 1. No fixed toolbar popover — action.onClicked opens a full resizable browser tab
+  assert.equal(manifest.action.default_popup, undefined);
+  assert.ok(manifest.action.default_title);
+  assert.match(popupHtml, /<meta name="color-scheme" content="light dark">/);
+  assert.match(popupCss, /color-scheme:\s*light dark/);
+  assert.match(popupCss, /min-height:\s*100dvh/);
+  assert.doesNotMatch(popupCss, /body\s*\{[^}]*width:\s*620px/s);
+  assert.doesNotMatch(popupCss, /body\s*\{[^}]*max-height:\s*620px/s);
+  assert.match(popupCss, /container-type:\s*inline-size/);
+  assert.match(popupCss, /@container\s*\(width\s*<\s*580px\)/);
+
+  // 2. openOrFocusMilkweedTab creates a tab, reuses an existing tab, and supports Safari tab-ID fallback
+  const { openOrFocusMilkweedTab } = await import("../../extension/src/background/serviceWorker.js");
+  const appUrl = "safari-web-extension://milkweed/src/popup/popup.html";
+  const store = {};
+  const calls = { created: [], updated: [], focused: [] };
+  let queryResult = [];
+  let savedTabLookup = null;
+
+  globalThis.browser = {
+    runtime: { getURL: (p) => `safari-web-extension://milkweed/${p}` },
+    storage: {
+      local: {
+        get: async (k) => (typeof k === "string" ? { [k]: store[k] } : { ...store }),
+        set: async (obj) => Object.assign(store, obj),
+      },
+    },
+    tabs: {
+      query: async () => queryResult,
+      get: async (id) => (savedTabLookup && savedTabLookup.id === id ? savedTabLookup : null),
+      create: async ({ url }) => {
+        const tab = { id: 42, windowId: 7, url };
+        calls.created.push(tab);
+        return tab;
+      },
+      update: async (id, opts) => {
+        calls.updated.push({ id, opts });
+        return { id, ...opts };
+      },
+    },
+    windows: {
+      update: async (windowId, opts) => {
+        calls.focused.push({ windowId, opts });
+      },
+    },
+  };
+
+  // Creates a tab when none exists and records milkweed_tab_id
+  const created = await openOrFocusMilkweedTab();
+  assert.equal(created.id, 42);
+  assert.equal(created.url, appUrl);
+  assert.equal(store.milkweed_tab_id, 42);
+  assert.equal(calls.created.length, 1);
+
+  // Reuses existing tab via tabs.query without creating a duplicate
+  queryResult = [{ id: 42, windowId: 7, url: appUrl }];
+  const reused = await openOrFocusMilkweedTab();
+  assert.equal(reused.id, 42);
+  assert.equal(calls.created.length, 1);
+  assert.deepEqual(calls.updated.at(-1), { id: 42, opts: { active: true } });
+  assert.deepEqual(calls.focused.at(-1), { windowId: 7, opts: { focused: true } });
+
+  // Safari fallback: when tabs.query returns empty, focuses savedTabId if URL still matches appUrl
+  queryResult = [];
+  savedTabLookup = { id: 42, windowId: 7, url: appUrl };
+  const fallback = await openOrFocusMilkweedTab();
+  assert.equal(fallback.id, 42);
+  assert.equal(calls.created.length, 1);
+});
+
+test("Deep audit fixes: security guards, no PII bodySnippet, no hardcoded 7416, partial undo, undated paste skip, debug_mode off", async () => {
+  const modelsSrc = fs.readFileSync(path.resolve(__dirname, "../../extension/src/engine/models.js"), "utf8");
+  const monarchSrc = fs.readFileSync(path.resolve(__dirname, "../../extension/src/clients/monarchClient.js"), "utf8");
+  const popupHtml = fs.readFileSync(path.resolve(__dirname, "../../extension/src/popup/popup.html"), "utf8");
+  const popupJs = fs.readFileSync(path.resolve(__dirname, "../../extension/src/popup/popup.js"), "utf8");
+
+  assert.doesNotMatch(modelsSrc, /7416/, "No personal card digits in models.js");
+  assert.doesNotMatch(monarchSrc, /bodySnippet/, "No raw GraphQL response bodySnippet in monarchClient.js");
+  assert.doesNotMatch(popupHtml, /id="debug-mode-toggle"[^>]*checked/, "Debug mode must default to unchecked");
+  assert.match(popupJs, /debugModeToggle\.checked\s*=\s*data\.debug_mode\s*!==\s*undefined\s*\?\s*Boolean\(data\.debug_mode\)\s*:\s*false/);
+  assert.doesNotMatch(popupJs, /\.innerHTML\s*=/, "Zero innerHTML assignments in popup.js");
+
+  for (const proxyFile of ["monarchTokenSync.js", "amazonProxy.js", "retailerProxy.js", "shopPayProxy.js"]) {
+    const src = fs.readFileSync(path.resolve(__dirname, `../../extension/src/content/${proxyFile}`), "utf8");
+    assert.match(src, /if\s*\(sender\?\.tab\)\s*return false/, `${proxyFile} must reject content-script senders`);
+  }
+
+  // officialRetailSync: undated paste rows are skipped and non-URL rawRef does not pollute orderUrl
+  const { parseOfficialRetailSyncPaste, normalizeOfficialRetailOrder } = await import(
+    "../../extension/src/engine/officialRetailSync.js"
+  );
+  const undated = parseOfficialRetailSyncPaste("Target\t12345678\tNotADate\t$42.00\tUnmatched\tPaper Towels");
+  assert.equal(undated.length, 0, "Undated pasted rows must be skipped");
+  const targetRec = normalizeOfficialRetailOrder({
+    id: "ro-99",
+    vendor: "Target",
+    vendorOrderId: "TGT-99",
+    date: "2026-11-20",
+    grandTotal: 19.99,
+  });
+  assert.equal(targetRec.orderUrl, "", "Non-HTTP rawRef must not become orderUrl");
+
+  // replaceTopUndoEntry retains only failed items on partial undo
+  const { pushUndoEntry, peekUndoEntry, replaceTopUndoEntry } = await import(
+    "../../extension/src/utils/undoStack.js"
+  );
+  const store = {};
+  globalThis.browser = {
+    storage: {
+      local: {
+        get: async () => ({ ...store }),
+        set: async (o) => Object.assign(store, o),
+        remove: async (k) => delete store[k],
+      },
+    },
+  };
+  await pushUndoEntry({
+    source: "manual",
+    items: [{ transactionId: "tx-1" }, { transactionId: "tx-2" }],
+  });
+  await replaceTopUndoEntry([{ transactionId: "tx-2" }]);
+  const top = await peekUndoEntry();
+  assert.equal(top.items.length, 1);
+  assert.equal(top.items[0].transactionId, "tx-2");
+});

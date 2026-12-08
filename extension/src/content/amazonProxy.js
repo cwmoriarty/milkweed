@@ -165,7 +165,9 @@
     return clone.innerHTML;
   }
 
-  browserAPI.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  browserAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (sender?.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
+    if (sender?.tab) return false;
     if (message?.type !== "AMAZON_FETCH_PROXY") {
       return false;
     }

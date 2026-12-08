@@ -43,7 +43,7 @@ export class Transaction {
 
   get isDelayedCard() {
     const desc = (this.accountName + " " + this.description).toLowerCase();
-    return desc.includes("discover") || desc.includes("amex") || desc.includes("american express") || desc.includes("7416");
+    return desc.includes("discover") || desc.includes("amex") || desc.includes("american express");
   }
 
   static fromJSON(raw) {
@@ -86,7 +86,7 @@ export class NormalizedReceipt {
     giftCardAmount = null,
     netChargedAmount = null,
     refundAmount = null,
-    paymentMethod = null, // e.g. { cardBrand: "Visa", last4: "7416" }
+    paymentMethod = null, // e.g. { cardBrand: "Visa", last4: "4242" }
     lineItems = [],
     items = [],
     shipments = [],
@@ -138,8 +138,9 @@ export class NormalizedReceipt {
       this.sourcePlatform === "amazon" && this.orderId
         ? `https://www.amazon.com/gp/your-account/order-details?orderID=${this.orderId}`
         : "";
+    const isHttpUrl = (u) => typeof u === "string" && /^https?:\/\//i.test(u.trim());
     this.rawRef = rawRef || orderUrl || defaultAmazonUrl;
-    this.orderUrl = this.rawRef; // Backward compatibility alias
+    this.orderUrl = isHttpUrl(orderUrl) ? orderUrl.trim() : (isHttpUrl(rawRef) ? rawRef.trim() : defaultAmazonUrl);
     this.status = status;
   }
 

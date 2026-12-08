@@ -174,7 +174,9 @@
     return { ok: true, orders, url: String(globalThis.location?.href || "") };
   }
 
-  browserAPI.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  browserAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (sender?.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
+    if (sender?.tab) return false;
     const type = message?.type;
     if (
       type !== "RETAILER_FETCH_PROXY" &&
@@ -214,9 +216,14 @@
           return { ok: false, status: 400, error: "Disallowed cross-domain retailer proxy target" };
         }
 
+        const method = String(message.method || "GET").toUpperCase();
+        if (method !== "GET" && method !== "POST") {
+          return { ok: false, status: 405, error: "Disallowed HTTP method in retailer proxy" };
+        }
+
         const buildOpts = (credentialsMode) => {
           const opts = {
-            method: message.method || "GET",
+            method,
             credentials: credentialsMode,
             headers: message.headers || { Accept: "application/json, text/html" },
           };

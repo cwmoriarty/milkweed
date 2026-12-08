@@ -3,7 +3,7 @@
  * Standard interface for all retail platform connectors.
  */
 
-import { logDiag } from "../utils/diag.js";
+import { logDiag, fetchWithTimeout } from "../utils/diag.js";
 
 export class BaseConnector {
   /**
@@ -134,7 +134,7 @@ export class BaseConnector {
 
     let lastDirectResp = null;
     try {
-      const resp = await fetch(url, { credentials: "include", ...options });
+      const resp = await fetchWithTimeout(url, { credentials: "include", ...options }, 20_000);
       lastDirectResp = resp;
       if (resp.ok && !isLoginRedirect(resp.url)) {
         return resp;

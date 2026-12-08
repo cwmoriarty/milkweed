@@ -92,30 +92,36 @@ def verify():
             else:
                 errors.append(f"Content script file not found: {js_rel}")
 
-    # 5. Check Action / Popup
+    # 5. Check Action & App Page (full-tab via action.onClicked or default_popup)
     action = manifest.get("action", {})
-    popup_rel = action.get("default_popup")
-    if popup_rel:
-        popup_full = os.path.join(EXTENSION_DIR, popup_rel)
-        if os.path.isfile(popup_full):
-            print(f"✓ Popup HTML: {popup_rel}")
-            # Check referenced CSS and JS
-            with open(popup_full, "r", encoding="utf-8") as f:
-                content = f.read()
-            if 'popup.css' in content:
-                css_full = os.path.join(os.path.dirname(popup_full), "popup.css")
-                if os.path.isfile(css_full):
-                    print("  ✓ Popup stylesheet (popup.css) verified")
-                else:
-                    errors.append("popup.css referenced in popup.html but not found")
-            if 'popup.js' in content:
-                js_full = os.path.join(os.path.dirname(popup_full), "popup.js")
-                if os.path.isfile(js_full):
-                    print("  ✓ Popup controller (popup.js) verified")
-                else:
-                    errors.append("popup.js referenced in popup.html but not found")
-        else:
-            errors.append(f"Popup HTML not found: {popup_rel}")
+    if not action:
+        errors.append("Missing action definition in manifest.json")
+    popup_rel = action.get("default_popup") or "src/popup/popup.html"
+    popup_full = os.path.join(EXTENSION_DIR, popup_rel)
+    if os.path.isfile(popup_full):
+        mode = "default_popup" if action.get("default_popup") else "full-tab (action.onClicked)"
+        print(f"✓ App HTML ({mode}): {popup_rel}")
+        # Check referenced CSS and JS
+        with open(popup_full, "r", encoding="utf-8") as f:
+            content = f.read()
+        if 'popup.css' in content:
+            css_full = os.path.join(os.path.dirname(popup_full), "popup.css")
+            if os.path.isfile(css_full):
+                print("  ✓ App stylesheet (popup.css) verified")
+            else:
+                errors.append("popup.css referenced in popup.html but not found")
+        if 'popup.js' in content:
+            js_full = os.path.join(os.path.dirname(popup_full), "popup.js")
+            if os.path.isfile(js_full):
+                print("  ✓ App controller (popup.js) verified")
+            else:
+                errors.append("popup.js referenced in popup.html but not found")
+    else:
+        errors.append(f"App HTML not found: {popup_rel}")
+    if not action.get("default_popup") and sw_rel:
+        sw_text = open(os.path.join(EXTENSION_DIR, sw_rel), "r", encoding="utf-8").read()
+        if "action?.onClicked" not in sw_text and "action.onClicked" not in sw_text:
+            errors.append("manifest.json omits action.default_popup but serviceWorker.js does not register action.onClicked")
 
     # 6. Check Host Permissions & Optional Host Permissions
     host_perms = manifest.get("host_permissions", [])

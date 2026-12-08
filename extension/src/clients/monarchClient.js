@@ -3,7 +3,7 @@
  */
 
 import { Transaction } from "../engine/models.js";
-import { logDiag, throwIfAborted } from "../utils/diag.js";
+import { logDiag, throwIfAborted, fetchWithTimeout } from "../utils/diag.js";
 import {
   ALL_TRANSACTIONS_QUERY,
   UPDATE_TRANSACTION_MUTATION,
@@ -157,6 +157,19 @@ export class MonarchClient {
     return null;
   }
 
+  _retryDelayMs(status, attemptIdx, retryAfterHeader = null) {
+    if (status === 429) {
+      const parsed = Number.parseFloat(String(retryAfterHeader || "").trim());
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return Math.min(15_000, Math.max(1000, Math.round(parsed * 1000)));
+      }
+      const rateLimitDelays = [1200, 2800, 5500];
+      return rateLimitDelays[Math.min(attemptIdx, rateLimitDelays.length - 1)];
+    }
+    const transientDelays = [250, 600];
+    return transientDelays[Math.min(attemptIdx, transientDelays.length - 1)];
+  }
+
   async _gqlViaMonarchTab(query, variables = {}, authHeader = null, operationName = null) {
     const browserAPI = globalThis.browser || globalThis.chrome;
     const resolvedOp = operationName || extractOperationName(query);
@@ -169,14 +182,12 @@ export class MonarchClient {
         url: ["*://app.monarch.com/*", "*://app.monarchmoney.com/*"],
       });
       proxyLog.tabsFound = (tabs || []).length;
-      const backoffDelays = [0, 250, 600];
+      const maxAttempts = 4;
 
       for (const tab of tabs || []) {
         if (!tab?.id) continue;
-        for (let attemptIdx = 0; attemptIdx < backoffDelays.length; attemptIdx++) {
-          if (backoffDelays[attemptIdx] > 0) {
-            await sleepMs(backoffDelays[attemptIdx]);
-          }
+        for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
+          throwIfAborted(this._signal);
           try {
             const res = await browserAPI.tabs.sendMessage(tab.id, {
               type: "MONARCH_GQL_PROXY",
@@ -195,7 +206,9 @@ export class MonarchClient {
               hadCsrf: res?.hadCsrf ?? null,
             });
             if (res && typeof res.status === "number") {
-              if (isTransientHttpStatus(res.status) && attemptIdx < backoffDelays.length - 1) {
+              const limitForStatus = res.status === 429 ? maxAttempts : 3;
+              if (isTransientHttpStatus(res.status) && attemptIdx < limitForStatus - 1) {
+                await sleepMs(this._retryDelayMs(res.status, attemptIdx, res.retryAfter));
                 continue;
               }
               if (res.status > 0) {
@@ -244,7 +257,6 @@ export class MonarchClient {
                 schemeTried: "TabSameSiteProxy",
                 status: tabRes.status,
                 pinpointedLines,
-                bodySnippet: (tabRes.text || "").slice(0, 600),
                 proxyLog,
               },
             }).catch?.(() => {});
@@ -252,7 +264,6 @@ export class MonarchClient {
             const err = new Error(`GraphQL Error (${operationName || "query"}): ${detail}`);
             err.status = tabRes.status;
             err.pinpointedLines = pinpointedLines;
-            err.bodySnippet = (tabRes.text || "").slice(0, 600);
             throw err;
           }
           return parsed.data;
@@ -267,7 +278,6 @@ export class MonarchClient {
             schemeTried: "TabSameSiteProxy",
             status: tabRes.status,
             pinpointedLines,
-            bodySnippet: (tabRes.text || "").slice(0, 600),
             proxyLog,
           },
         }).catch?.(() => {});
@@ -280,7 +290,6 @@ export class MonarchClient {
         const err = new Error(`Monarch API error: ${tabRes.status} ${tabRes.statusText || ""}${detail}`.trim());
         err.status = tabRes.status;
         err.pinpointedLines = pinpointedLines;
-        err.bodySnippet = (tabRes.text || "").slice(0, 600);
         throw err;
       }
     }
@@ -300,21 +309,23 @@ export class MonarchClient {
       const payload = { query, variables };
       if (operationName) payload.operationName = operationName;
 
-      const delays = [0, 250, 600];
+      const maxAttempts = 4;
       let lastResp = null;
-      for (let i = 0; i < delays.length; i++) {
-        if (delays[i] > 0) await sleepMs(delays[i]);
+      for (let i = 0; i < maxAttempts; i++) {
         throwIfAborted(this._signal);
-        lastResp = await fetch(GRAPHQL_URL, {
+        lastResp = await fetchWithTimeout(GRAPHQL_URL, {
           method: "POST",
           credentials: "include",
           headers,
           body: JSON.stringify(payload),
           signal: this._signal || undefined,
-        });
-        if (!isTransientHttpStatus(lastResp.status) || i === delays.length - 1) {
+        }, 25_000);
+        const limitForStatus = lastResp.status === 429 ? maxAttempts : 3;
+        if (!isTransientHttpStatus(lastResp.status) || i >= limitForStatus - 1) {
           return lastResp;
         }
+        const retryAfter = lastResp.headers?.get?.("retry-after") || null;
+        await sleepMs(this._retryDelayMs(lastResp.status, i, retryAfter));
       }
       return lastResp;
     };
@@ -345,10 +356,6 @@ export class MonarchClient {
     }
 
     if (resp.status === 401 || resp.status === 403) {
-      let bodySnippet = "";
-      try {
-        bodySnippet = (await resp.clone().text()).slice(0, 300);
-      } catch (e) { logDiag("monarchClient:346", e); }
       await browserAPI?.storage?.local?.set({
         monarch_gql_diag: {
           at: new Date().toISOString(),
@@ -358,7 +365,6 @@ export class MonarchClient {
           hasCsrf: Boolean(csrfToken),
           schemeTried,
           status: resp.status,
-          bodySnippet,
           proxyLog: lastProxyLog,
         },
       }).catch?.(() => {});
@@ -383,7 +389,6 @@ export class MonarchClient {
           schemeTried,
           status: resp.status,
           pinpointedLines,
-          bodySnippet: bodyText.slice(0, 600),
           proxyLog: lastProxyLog,
         },
       }).catch?.(() => {});
@@ -391,7 +396,6 @@ export class MonarchClient {
       const err = new Error(`Monarch API error: ${resp.status} ${resp.statusText || ""}${detail}`.trim());
       err.status = resp.status;
       err.pinpointedLines = pinpointedLines;
-      err.bodySnippet = bodyText.slice(0, 600);
       throw err;
     }
 
@@ -580,8 +584,8 @@ export class MonarchClient {
           error: err?.message || String(err),
           pinpointedLines: err?.pinpointedLines || [],
         });
-        // Do not retry schema variants on pure 401/403 auth failure
-        if (err?.status === 401 || err?.status === 403 || /Could not authenticate/i.test(err?.message || "")) {
+        // Do not retry schema variants on auth failure or rate limit (prevents 429 retry storms)
+        if (err?.status === 401 || err?.status === 403 || err?.status === 429 || /Could not authenticate/i.test(err?.message || "")) {
           throw err;
         }
       }
@@ -839,7 +843,8 @@ export class MonarchClient {
 
     await ingestRoot(roots[0], probeData);
     const remaining = roots.slice(1);
-    const concurrency = 4;
+    // Keep server-side search concurrency at 2 to stay under Monarch's 429 rate limit
+    const concurrency = 2;
     for (let i = 0; i < remaining.length; i += concurrency) {
       throwIfAborted(signal);
       await Promise.all(remaining.slice(i, i + concurrency).map(root => ingestRoot(root)));
@@ -1006,6 +1011,21 @@ export class MonarchClient {
     });
   }
 
+  async _mutateUpdateTransaction(input, finalCategoryId = null) {
+    try {
+      return await this._gql(UPDATE_TRANSACTION_MUTATION, { input });
+    } catch (err) {
+      // Fallback retry if Monarch's UpdateTransactionMutationInput expects categoryId instead of category
+      if (finalCategoryId && err?.status === 400) {
+        const { category: _omit, ...rest } = input;
+        return await this._gql(UPDATE_TRANSACTION_MUTATION, {
+          input: { ...rest, categoryId: finalCategoryId },
+        });
+      }
+      throw err;
+    }
+  }
+
   /**
    * Update a transaction's category, notes, and tags while preserving user tags and handwritten notes.
    */
@@ -1037,18 +1057,7 @@ export class MonarchClient {
       input.category = finalCategoryId;
     }
 
-    let result;
-    try {
-      result = await this._gql(UPDATE_TRANSACTION_MUTATION, { input });
-    } catch (err) {
-      // Fallback retry if Monarch's UpdateTransactionMutationInput expects categoryId instead of category
-      if (finalCategoryId && err?.status === 400) {
-        const altInput = { id: transactionId, notes: finalNotes, categoryId: finalCategoryId };
-        result = await this._gql(UPDATE_TRANSACTION_MUTATION, { input: altInput });
-      } else {
-        throw err;
-      }
-    }
+    const result = await this._mutateUpdateTransaction(input, finalCategoryId);
     this._throwIfMutationErrors(result?.updateTransaction, "updateTransaction");
 
     await this.setTransactionTags(transactionId, finalTags);
@@ -1090,11 +1099,12 @@ export class MonarchClient {
       id: transactionId,
       notes: notes,
     };
+    let resolvedCatId = null;
     if (categoryId) {
-      const resolvedCatId = await this.resolveCategoryId(categoryId);
+      resolvedCatId = await this.resolveCategoryId(categoryId);
       if (resolvedCatId) input.category = resolvedCatId;
     }
-    const result = await this._gql(UPDATE_TRANSACTION_MUTATION, { input });
+    const result = await this._mutateUpdateTransaction(input, resolvedCatId);
     this._throwIfMutationErrors(result?.updateTransaction, "updateTransaction(restore)");
 
     if (Array.isArray(previousTags)) {

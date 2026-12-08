@@ -6,7 +6,7 @@
 
 import { AmazonOrder, AmazonItem } from "../engine/models.js";
 import { parseHtmlDocument } from "../utils/htmlParser.js";
-import { logDiag, throwIfAborted } from "../utils/diag.js";
+import { logDiag, throwIfAborted, fetchWithTimeout } from "../utils/diag.js";
 
 function parseOrderDate(rawText) {
   if (!rawText) return null;
@@ -115,7 +115,7 @@ export class AmazonClient {
 
     let directHtmlFallback = null;
     try {
-      const resp = await fetch(url, { credentials: "include" });
+      const resp = await fetchWithTimeout(url, { credentials: "include" }, 20_000);
       if (resp.ok && !String(resp.url || "").includes("/ap/signin")) {
         const html = await resp.text();
         if (!this._isSigninHtml(resp.url, html)) {
@@ -186,6 +186,14 @@ export class AmazonClient {
       ordersParsed: 0,
     };
 
+    // Kick off Digital Orders (Prime Video, Kindle, Subscriptions) in parallel with physical orders
+    const digitalPromise = includeDigital
+      ? this._fetchOrdersPage(`${this.baseUrl}/gp/your-account/order-history?opt=digital`, diag).catch(e => {
+          logDiag("amazonClient.digitalOrders", e);
+          return [];
+        })
+      : Promise.resolve([]);
+
     // 1. Fetch Physical Orders across relevant years with pagination
     const maxPagesPerYear = lookbackDays > 90 ? 30 : 6;
     for (const year of years) {
@@ -229,15 +237,12 @@ export class AmazonClient {
       }
     }
 
-    // 2. Fetch Digital Orders (Prime Video, Kindle, Subscriptions)
-    if (includeDigital) {
-      const digitalUrl = `${this.baseUrl}/gp/your-account/order-history?opt=digital`;
-      const digitalOrders = await this._fetchOrdersPage(digitalUrl, diag);
-      for (const order of digitalOrders) {
-        if (order.orderDate && order.orderDate < cutoff) continue;
-        if (!ordersById.has(order.orderId)) {
-          ordersById.set(order.orderId, order);
-        }
+    // 2. Merge Digital Orders fetched in parallel
+    const digitalOrders = await digitalPromise;
+    for (const order of digitalOrders) {
+      if (order.orderDate && order.orderDate < cutoff) continue;
+      if (!ordersById.has(order.orderId)) {
+        ordersById.set(order.orderId, order);
       }
     }
 
