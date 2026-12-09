@@ -26,6 +26,7 @@ import { computeMinimalSearchRoots, mergeReceiptNoteWithExisting } from "../../e
 import { AmazonClient } from "../../extension/src/clients/amazonClient.js";
 import { parseLightweightHtml } from "../../extension/src/utils/htmlParser.js";
 import { computeQuickActionStores } from "../../extension/src/utils/quickActions.js";
+import { renderMatchesRows } from "../../extension/src/popup/tableRenderer.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(__dirname, "../fixtures");
@@ -412,19 +413,160 @@ test("Receipt / Order column & Amazon card scraping: preserves scraped orderUrl 
     "https://www.amazon.com/uff/your-account/order-details?orderID=114-7777777-8888888"
   );
 
-  // 2. tableRenderer.js surfaces Grand total, gift card/net breakdown, order date, card last4, and item lines in Col 3
+  // 2. tableRenderer.js & popup.html surface Monarch Charge col, MM-DD dates, side-by-side simplified total + tax, merchant order link without order ID, and numbered item list without item count
   const rendererSrc = fs.readFileSync(
     path.resolve(__dirname, "../../extension/src/popup/tableRenderer.js"),
+    "utf8"
+  );
+  const popupHtml = fs.readFileSync(
+    path.resolve(__dirname, "../../extension/src/popup/popup.html"),
     "utf8"
   );
   const popupJs = fs.readFileSync(
     path.resolve(__dirname, "../../extension/src/popup/popup.js"),
     "utf8"
   );
-  assert.match(rendererSrc, /Grand total \$\{formatMoney\(grandTotal\)\}/);
-  assert.match(rendererSrc, /Gift card -\$\{formatMoney\(order\.giftCardAmount\)\}/);
-  assert.match(rendererSrc, /Net charged \$\{formatMoney\(order\.netChargedAmount\)\}/);
+  assert.match(popupHtml, /<th scope="col">Monarch Charge<\/th>/);
+  assert.doesNotMatch(popupHtml, /Bank charge/);
+  assert.doesNotMatch(rendererSrc, /Grand total/);
+  assert.doesNotMatch(rendererSrc, /item\(s\)/);
+  assert.match(rendererSrc, /function formatMonthDay\(/);
+  assert.match(rendererSrc, /charge-amount charge-link/);
+  assert.match(rendererSrc, /merchant-badge merchant-link/);
+  assert.match(rendererSrc, /-\$\{formatMoney\(order\.giftCardAmount\)\} gift card/);
+  assert.match(rendererSrc, /→ \$\{formatMoney\(order\.netChargedAmount\)\} net/);
+  assert.match(rendererSrc, /createElement\("ol"\)/);
+  assert.match(rendererSrc, /order-preview-item-num/);
   assert.match(rendererSrc, /order-items-preview/);
   assert.match(rendererSrc, /order-preview-item-name/);
   assert.match(popupJs, /browserAPI\.tabs\.create\(\{\s*url:\s*anchor\.href\s*\}\)/);
+
+  // 3. Execute renderMatchesRows and verify rendered DOM text and link structure
+  const prevDoc = globalThis.document;
+  try {
+    const makeNode = (tag) => {
+      const attrs = new Map();
+      const node = {
+        tagName: String(tag || "").toUpperCase(),
+        className: "",
+        id: "",
+        href: "",
+        type: "",
+        value: "",
+        checked: false,
+        hidden: false,
+        dataset: {},
+        style: {},
+        childNodes: [],
+        _text: "",
+        get textContent() {
+          if (this.childNodes.length === 0) return this._text;
+          return this.childNodes.map(c => c.textContent ?? "").join("");
+        },
+        set textContent(v) {
+          this.childNodes = [];
+          this._text = String(v ?? "");
+        },
+        setAttribute(k, v) {
+          attrs.set(k, String(v));
+        },
+        getAttribute(k) {
+          return attrs.has(k) ? attrs.get(k) : null;
+        },
+        appendChild(child) {
+          if (child?.tagName === "#FRAGMENT") {
+            this.childNodes.push(...child.childNodes);
+            child.childNodes = [];
+          } else {
+            this.childNodes.push(child);
+          }
+          return child;
+        },
+        append(...nodes) {
+          for (const n of nodes) this.appendChild(n);
+        },
+        replaceChildren(...nodes) {
+          this.childNodes = [];
+          this.append(...nodes);
+        },
+        cloneNode() {
+          const copy = makeNode(tag);
+          copy.className = this.className;
+          copy.childNodes = this.childNodes.map(c => c.cloneNode());
+          return copy;
+        },
+        get options() {
+          return this.childNodes;
+        },
+      };
+      return node;
+    };
+
+    globalThis.document = {
+      createElement: (tag) => makeNode(tag),
+      createDocumentFragment: () => makeNode("#fragment"),
+      createTextNode: (txt) => ({ tagName: "#TEXT", textContent: String(txt ?? ""), cloneNode() { return { tagName: "#TEXT", textContent: this.textContent }; } }),
+    };
+
+    const tbody = makeNode("tbody");
+    const order = new NormalizedReceipt({
+      sourcePlatform: "amazon",
+      merchantName: "Amazon",
+      orderId: "111-9449922-7950610",
+      orderDate: "2026-11-30",
+      totalAmount: 9.54,
+      subtotal: 8.98,
+      tax: 0.56,
+      lineItems: [
+        new NormalizedItem({ name: "Voniko CR123A 3V Lithium Battery", price: 4.98, quantity: 1 }),
+        new NormalizedItem({ name: "USB-C Braided Cable", price: 4.0, quantity: 1 }),
+      ],
+    });
+    const tx = new Transaction({
+      id: "tx-mon-42",
+      date: "2026-12-02",
+      amount: -9.55,
+      merchant: "Amazon",
+    });
+
+    renderMatchesRows(
+      tbody,
+      [{ order, transactions: [tx], tier: "Direct Match", categoryId: "Electronics", updates: [] }],
+      { availableCategories: [{ id: "cat-1", name: "Electronics" }], categorySelectTemplateRef: { node: null } }
+    );
+
+    const rowTr = tbody.childNodes[0];
+    const [, tdCharge, tdOrder] = rowTr.childNodes;
+
+    // Col 2 (Monarch Charge): linked price + MM-DD date, no "Monarch ↗" or YYYY-
+    assert.equal(tdCharge.childNodes[0].childNodes[0].tagName, "A");
+    assert.equal(
+      tdCharge.childNodes[0].childNodes[0].href,
+      "https://app.monarch.com/transactions?transactionId=tx-mon-42"
+    );
+    assert.equal(tdCharge.childNodes[0].childNodes[0].textContent, "-$9.55 ↗");
+    assert.equal(tdCharge.childNodes[0].childNodes[1].textContent, "12-02");
+    assert.doesNotMatch(tdCharge.textContent, /Monarch/);
+    assert.doesNotMatch(tdCharge.textContent, /2026-/);
+
+    // Col 3 (Receipt / Order): starts with $9.54 ($8.98 + $0.56 tax), links "Amazon ↗", hides orderId, MM-DD date, numbered <ol>, no count
+    const headerLine = tdOrder.childNodes[0];
+    assert.equal(headerLine.childNodes[0].childNodes[0].textContent, "$9.54");
+    assert.equal(headerLine.childNodes[0].childNodes[1].textContent, "($8.98 + $0.56 tax)");
+    assert.doesNotMatch(tdOrder.textContent, /111-9449922-7950610/);
+    assert.doesNotMatch(tdOrder.textContent, /Grand total/i);
+    assert.doesNotMatch(tdOrder.textContent, /Subtotal/i);
+    assert.doesNotMatch(tdOrder.textContent, /item\(s\)/i);
+    assert.match(headerLine.textContent, /Amazon ↗/);
+    assert.match(headerLine.textContent, /11-30/);
+
+    const ol = tdOrder.childNodes[1];
+    assert.equal(ol.tagName, "OL");
+    assert.equal(ol.childNodes.length, 2);
+    assert.equal(ol.childNodes[0].childNodes[0].textContent, "1.");
+    assert.equal(ol.childNodes[1].childNodes[0].textContent, "2.");
+    assert.equal(tdOrder.childNodes[2].textContent, "›Splits & note");
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });

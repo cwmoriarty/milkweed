@@ -577,7 +577,7 @@ table {
   border-spacing: 0;
   text-align: left;
   font-size: 13px;
-  --label-2: "Bank charge";
+  --label-2: "Monarch Charge";
   --label-3: "Receipt / Order";
   --label-4: "Match type";
   --label-5: "Category";
@@ -636,21 +636,38 @@ tbody tr:not(.drawer-row):hover {
   font-feature-settings: "tnum";
 }
 
+.charge-entry-split {
+  margin-top: 5px;
+}
+
 .charge-amount {
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
 }
 
+a.charge-link {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a.charge-link:hover,
+a.charge-link:focus-visible {
+  color: var(--accent-hover);
+  text-decoration: underline;
+}
+
 .charge-date {
-  font-size: 12px;
+  margin-top: 1px;
+  font-size: 11.5px;
   color: var(--text-secondary);
 }
 
 .order-cell-header {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   flex-wrap: wrap;
-  gap: 4px 6px;
+  gap: 3px 6px;
 }
 
 .order-link {
@@ -688,14 +705,20 @@ tbody tr:not(.drawer-row):hover {
 .order-summary-totals {
   margin-top: 4px;
   display: flex;
-  align-items: center;
+  align-items: baseline;
   flex-wrap: wrap;
-  gap: 3px 6px;
+  gap: 3px 5px;
   font-size: 12px;
   color: var(--text-secondary);
 }
 
+.order-summary-totals.order-summary-inline {
+  margin-top: 0;
+  display: inline-flex;
+}
+
 .order-grand-total {
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -720,7 +743,9 @@ tbody tr:not(.drawer-row):hover {
 }
 
 .order-items-preview {
-  margin-top: 5px;
+  list-style: none;
+  margin: 5px 0 0;
+  padding: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -730,15 +755,22 @@ tbody tr:not(.drawer-row):hover {
 .order-preview-item {
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 6px;
   white-space: nowrap;
   min-inline-size: 0;
   font-size: 12px;
   color: var(--text-secondary);
 }
 
+.order-preview-item-num {
+  flex-shrink: 0;
+  min-width: 15px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
 .order-preview-item-name {
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   min-inline-size: 0;
@@ -787,6 +819,91 @@ tbody tr:not(.drawer-row):hover {
 .type-tag.synced {
   border-color: var(--dot-green);
   color: var(--dot-green);
+}
+
+.type-tag.failed {
+  border-color: var(--dot-red, #dc2626);
+  color: var(--dot-red, #dc2626);
+  background-color: rgba(220, 38, 38, 0.08);
+}
+
+/* Interactive Reason Tooltip Trigger & Top-Layer Popover */
+button.has-reason-tooltip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+button.has-reason-tooltip:hover,
+button.has-reason-tooltip:focus-visible {
+  border-color: currentColor;
+}
+
+button.has-reason-tooltip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.reason-info-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  border: 1px solid currentColor;
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+.why-pill {
+  color: var(--text-secondary);
+}
+
+.why-pill:hover,
+.why-pill:focus-visible {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.reason-tooltip-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 9999;
+  width: max-content;
+  max-width: min(350px, calc(100vw - 20px));
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background-color: var(--bg-base);
+  color: var(--text-primary);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.2), 0 2px 6px rgba(0, 0, 0, 0.1);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+  white-space: pre-line;
+}
+
+.reason-tooltip-popover[hidden] {
+  display: none !important;
+}
+
+.reason-tooltip-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 4px;
+}
+
+.reason-tooltip-body {
+  color: var(--text-secondary);
 }
 
 .view-link {
@@ -1203,7 +1320,18 @@ tbody tr:not(.drawer-row):hover {
   background-color: var(--bg-hover);
   padding: 1px 6px;
   border-radius: var(--radius-sm);
-  margin-right: 5px;
+}
+
+a.merchant-badge.merchant-link {
+  color: var(--accent);
+  background-color: var(--accent-subtle);
+  text-decoration: none;
+}
+
+a.merchant-badge.merchant-link:hover,
+a.merchant-badge.merchant-link:focus-visible {
+  color: var(--accent-hover);
+  text-decoration: underline;
 }
 
 .retailer-toggles {

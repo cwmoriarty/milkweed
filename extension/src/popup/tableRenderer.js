@@ -7,6 +7,7 @@
 import { mergeReceiptNoteWithExisting } from "../clients/monarchUtils.js";
 import { findMatchingCategory, buildSplitsForOrder, inferItemCategory } from "../engine/matcher.js";
 import { safeHttpUrl, createExtLink, buildCategorySelect } from "./helpers.js";
+import { createReasonTooltipTrigger } from "./reasonTooltip.js";
 
 export function populateMatchDrawer(drawerTr, match, index, ctx) {
   const { isSplitMode, availableCategories, learnedCategoryRules, categorySelectTemplateRef } = ctx;
@@ -164,6 +165,18 @@ function formatMoney(val) {
   return `$${Number(val || 0).toFixed(2)}`;
 }
 
+function formatMonthDay(dateOrIso) {
+  if (!dateOrIso) return "";
+  const iso =
+    dateOrIso instanceof Date
+      ? !isNaN(dateOrIso.getTime())
+        ? dateOrIso.toISOString().split("T")[0]
+        : ""
+      : String(dateOrIso).split("T")[0];
+  const m = /^(\d{4})-(\d{2}-\d{2})$/.exec(iso);
+  return m ? m[2] : iso;
+}
+
 function resolveOrderGrandTotal(order) {
   if (order.totalAmount !== null && Number.isFinite(order.totalAmount)) {
     return order.totalAmount;
@@ -194,54 +207,52 @@ function isSyntheticOrderStubItem(item, order) {
   return new RegExp(`order\\s*#?${escapedId}$`, "i").test(title);
 }
 
-function buildOrderSummaryTotalsEl(order) {
+function buildOrderSummaryTotalsEl(order, { inline = false } = {}) {
   const grandTotal = resolveOrderGrandTotal(order);
-  const parts = [];
+  const wrap = document.createElement(inline ? "span" : "div");
+  wrap.className = inline ? "order-summary-totals order-summary-inline tabular" : "order-summary-totals tabular";
+  let hasContent = false;
 
   if (grandTotal !== null) {
     const gt = document.createElement("span");
     gt.className = "order-grand-total";
-    gt.textContent = `Grand total ${formatMoney(grandTotal)}`;
-    parts.push(gt);
+    gt.textContent = formatMoney(grandTotal);
+    wrap.appendChild(gt);
+    hasContent = true;
   }
 
-  if (
+  const addends = [];
+  const hasDistinctSubtotal =
     order.subtotal !== null &&
     order.subtotal > 0 &&
-    (grandTotal === null || Math.abs(order.subtotal - grandTotal) >= 0.01)
-  ) {
-    const sp = document.createElement("span");
-    sp.className = "order-summary-chip";
-    sp.textContent = `Subtotal ${formatMoney(order.subtotal)}`;
-    parts.push(sp);
+    (grandTotal === null || Math.abs(order.subtotal - grandTotal) >= 0.01);
+  if (hasDistinctSubtotal) {
+    addends.push(formatMoney(order.subtotal));
   }
-
   if (order.tax !== null && order.tax > 0) {
-    const tx = document.createElement("span");
-    tx.className = "order-summary-chip";
-    tx.textContent = `Tax ${formatMoney(order.tax)}`;
-    parts.push(tx);
+    addends.push(`${hasDistinctSubtotal ? "" : "+"}${formatMoney(order.tax)} tax`);
   }
-
   if (order.shipping !== null && order.shipping > 0) {
-    const sh = document.createElement("span");
-    sh.className = "order-summary-chip";
-    sh.textContent = `Shipping ${formatMoney(order.shipping)}`;
-    parts.push(sh);
+    addends.push(`${hasDistinctSubtotal || addends.length > 0 ? "" : "+"}${formatMoney(order.shipping)} ship`);
   }
-
   if (order.tip !== null && order.tip > 0) {
-    const tp = document.createElement("span");
-    tp.className = "order-summary-chip";
-    tp.textContent = `Tip ${formatMoney(order.tip)}`;
-    parts.push(tp);
+    addends.push(`${hasDistinctSubtotal || addends.length > 0 ? "" : "+"}${formatMoney(order.tip)} tip`);
   }
 
+  if (addends.length > 0) {
+    const breakdown = document.createElement("span");
+    breakdown.className = "order-summary-chip";
+    breakdown.textContent = `(${addends.join(" + ")})`;
+    wrap.appendChild(breakdown);
+    hasContent = true;
+  }
+
+  const extraChips = [];
   if (order.giftCardAmount !== null && order.giftCardAmount > 0) {
     const gc = document.createElement("span");
     gc.className = "order-summary-chip order-summary-deduction";
-    gc.textContent = `Gift card -${formatMoney(order.giftCardAmount)}`;
-    parts.push(gc);
+    gc.textContent = `-${formatMoney(order.giftCardAmount)} gift card`;
+    extraChips.push(gc);
   }
 
   if (
@@ -252,15 +263,15 @@ function buildOrderSummaryTotalsEl(order) {
   ) {
     const net = document.createElement("span");
     net.className = "order-summary-chip order-net-charged";
-    net.textContent = `Net charged ${formatMoney(order.netChargedAmount)}`;
-    parts.push(net);
+    net.textContent = `→ ${formatMoney(order.netChargedAmount)} net`;
+    extraChips.push(net);
   }
 
   if (order.refundAmount !== null && order.refundAmount > 0) {
     const rf = document.createElement("span");
     rf.className = "order-summary-chip order-summary-refund";
-    rf.textContent = `Refund ${formatMoney(order.refundAmount)}`;
-    parts.push(rf);
+    rf.textContent = `-${formatMoney(order.refundAmount)} refund`;
+    extraChips.push(rf);
   }
 
   if (Array.isArray(order.shipments) && order.shipments.length > 1) {
@@ -272,26 +283,24 @@ function buildOrderSummaryTotalsEl(order) {
     sh.className = "order-summary-chip";
     sh.textContent =
       amts.length > 1
-        ? `${order.shipments.length} shipments (${amts.join(" + ")})`
-        : `${order.shipments.length} shipments`;
-    parts.push(sh);
+        ? `${order.shipments.length} splits (${amts.join(" + ")})`
+        : `${order.shipments.length} splits`;
+    extraChips.push(sh);
   }
 
-  if (parts.length === 0) return null;
-
-  const wrap = document.createElement("div");
-  wrap.className = "order-summary-totals tabular";
-  parts.forEach((el, idx) => {
-    if (idx > 0) {
+  extraChips.forEach(chip => {
+    if (hasContent) {
       const sep = document.createElement("span");
       sep.className = "order-meta-sep";
       sep.setAttribute("aria-hidden", "true");
       sep.textContent = "·";
       wrap.appendChild(sep);
     }
-    wrap.appendChild(el);
+    wrap.appendChild(chip);
+    hasContent = true;
   });
-  return wrap;
+
+  return hasContent ? wrap : null;
 }
 
 export function renderMatchesRows(matchesTbody, matches, ctx) {
@@ -316,8 +325,8 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
     const order = match.order;
     const merchantName = order.merchantName || "Retail";
     const safeUrl = safeHttpUrl(order.orderUrl);
-    const orderIdText = `#${order.orderId}`;
     const orderDateIso = order.orderDate ? order.orderDate.toISOString().split("T")[0] : "";
+    const orderDateMmDd = formatMonthDay(orderDateIso);
     const grandTotal = resolveOrderGrandTotal(order);
 
     const tr = document.createElement("tr");
@@ -333,117 +342,108 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
     cb.dataset.index = String(index);
     cb.dataset.near = isNear ? "1" : "0";
     cb.checked = !isNear;
-    cb.setAttribute("aria-label", `Select match for order ${order.orderId}`);
+    cb.setAttribute("aria-label", `Select match for ${merchantName} order`);
     tdCheck.appendChild(cb);
 
-    // Col 2: Bank charge
+    // Col 2: Monarch Charge (price links directly to Monarch transaction; MM-DD date)
     const tdCharge = document.createElement("td");
     tdCharge.className = "tabular charge-cell";
-    const amtSpan = document.createElement("span");
-    amtSpan.className = "charge-amount";
     match.transactions.forEach((t, i) => {
-      if (i > 0) amtSpan.appendChild(document.createElement("br"));
-      amtSpan.appendChild(document.createTextNode(`${t.isCredit ? "+" : "-"}$${t.absAmount.toFixed(2)}`));
+      const entryDiv = document.createElement("div");
+      entryDiv.className = i > 0 ? "charge-entry charge-entry-split" : "charge-entry";
+      const signedPrice = `${t.isCredit ? "+" : "-"}$${t.absAmount.toFixed(2)}`;
+      if (t.id) {
+        entryDiv.appendChild(
+          createExtLink(
+            `https://app.monarch.com/transactions?transactionId=${encodeURIComponent(t.id)}`,
+            `${signedPrice} ↗`,
+            "charge-amount charge-link",
+            "Open transaction in Monarch"
+          )
+        );
+      } else {
+        const amtSpan = document.createElement("span");
+        amtSpan.className = "charge-amount";
+        amtSpan.textContent = signedPrice;
+        entryDiv.appendChild(amtSpan);
+      }
+
+      const mmDd = formatMonthDay(t.date);
+      if (mmDd) {
+        const dateDiv = document.createElement("div");
+        dateDiv.className = "charge-date";
+        dateDiv.textContent = mmDd;
+        entryDiv.appendChild(dateDiv);
+      }
+      tdCharge.appendChild(entryDiv);
     });
-    tdCharge.appendChild(amtSpan);
-    tdCharge.appendChild(document.createElement("br"));
 
-    const dateSpan = document.createElement("span");
-    dateSpan.className = "charge-date";
-    const dates = match.transactions.map(t => (t.date ? t.date.toISOString().split("T")[0] : "")).filter(Boolean);
-    dates.forEach((d, i) => {
-      if (i > 0) dateSpan.appendChild(document.createElement("br"));
-      dateSpan.appendChild(document.createTextNode(d));
-    });
-    tdCharge.appendChild(dateSpan);
-
-    const firstTxId = match.transactions[0]?.id;
-    if (firstTxId) {
-      tdCharge.appendChild(document.createElement("br"));
-      tdCharge.appendChild(
-        createExtLink(
-          `https://app.monarch.com/transactions?transactionId=${encodeURIComponent(firstTxId)}`,
-          "Monarch ↗",
-          "inline-ext-link",
-          "Inspect charge in Monarch"
-        )
-      );
-    }
-
-    // Col 3: Receipt / Order (header + order summary details incl. Grand Total + inline item preview)
+    // Col 3: Receipt / Order (total flush left next to Monarch Charge, store link without order ID, MM-DD date, numbered items)
     const tdOrder = document.createElement("td");
     tdOrder.className = "order-cell";
 
     const headerLine = document.createElement("div");
     headerLine.className = "order-cell-header";
 
-    const expandBtn = document.createElement("button");
-    expandBtn.type = "button";
-    expandBtn.className = "row-expand-btn";
-    expandBtn.dataset.index = String(index);
-    expandBtn.setAttribute("aria-expanded", "false");
-    expandBtn.setAttribute("aria-controls", `drawer-${index}`);
-    expandBtn.title = "Toggle itemized splits and Monarch note";
-    const chevron = document.createElement("span");
-    chevron.className = "chevron-toggle";
-    chevron.setAttribute("aria-hidden", "true");
-    chevron.textContent = "›";
-    const badge = document.createElement("span");
-    badge.className = "merchant-badge";
-    badge.textContent = merchantName;
-    expandBtn.append(chevron, badge);
-    headerLine.appendChild(expandBtn);
-
-    if (safeUrl) {
-      headerLine.appendChild(
-        createExtLink(safeUrl, `${orderIdText} ↗`, "order-link", `Open order ${orderIdText} on ${merchantName}`)
-      );
-    } else {
-      const orderSpan = document.createElement("span");
-      orderSpan.className = "order-id";
-      orderSpan.textContent = orderIdText;
-      headerLine.appendChild(orderSpan);
-    }
-
-    if (orderDateIso) {
+    const appendMetaSep = () => {
+      if (headerLine.childNodes.length === 0) return;
       const sep = document.createElement("span");
       sep.className = "order-meta-sep";
       sep.setAttribute("aria-hidden", "true");
       sep.textContent = "·";
+      headerLine.appendChild(sep);
+    };
+
+    const totalsEl = buildOrderSummaryTotalsEl(order, { inline: true });
+    if (totalsEl) {
+      headerLine.appendChild(totalsEl);
+    }
+
+    appendMetaSep();
+    if (safeUrl) {
+      headerLine.appendChild(
+        createExtLink(safeUrl, `${merchantName} ↗`, "merchant-badge merchant-link", `Open ${merchantName} order`)
+      );
+    } else {
+      const badge = document.createElement("span");
+      badge.className = "merchant-badge";
+      badge.textContent = merchantName;
+      headerLine.appendChild(badge);
+    }
+
+    if (orderDateMmDd) {
+      appendMetaSep();
       const dSpan = document.createElement("span");
       dSpan.className = "order-meta-date tabular";
-      dSpan.textContent = orderDateIso;
-      headerLine.append(sep, dSpan);
+      dSpan.textContent = orderDateMmDd;
+      headerLine.appendChild(dSpan);
     }
 
     if (order.paymentMethod?.last4) {
-      const sep = document.createElement("span");
-      sep.className = "order-meta-sep";
-      sep.setAttribute("aria-hidden", "true");
-      sep.textContent = "·";
+      appendMetaSep();
       const cardSpan = document.createElement("span");
       cardSpan.className = "order-meta-card tabular";
       const brand = order.paymentMethod.cardBrand ? `${order.paymentMethod.cardBrand} ` : "";
       cardSpan.textContent = `${brand}••${order.paymentMethod.last4}`;
-      headerLine.append(sep, cardSpan);
+      headerLine.appendChild(cardSpan);
     }
 
     tdOrder.appendChild(headerLine);
 
-    const totalsEl = buildOrderSummaryTotalsEl(order);
-    if (totalsEl) {
-      tdOrder.appendChild(totalsEl);
-    }
-
-    // Inline purchased item summary (up to 3 items visible directly, full titles preserved in DOM)
+    // Numbered item list (full titles preserved in DOM; no item count footer)
     const realItems = (order.items || []).filter(it => !isSyntheticOrderStubItem(it, order));
-    const previewLimit = 3;
     if (realItems.length > 0) {
-      const previewList = document.createElement("div");
+      const previewList = document.createElement("ol");
       previewList.className = "order-items-preview";
-      realItems.slice(0, previewLimit).forEach(it => {
-        const row = document.createElement("div");
+      realItems.forEach((it, itemIdx) => {
+        const row = document.createElement("li");
         row.className = "order-preview-item";
+
+        const numSpan = document.createElement("span");
+        numSpan.className = "order-preview-item-num tabular";
+        numSpan.setAttribute("aria-hidden", "true");
+        numSpan.textContent = `${itemIdx + 1}.`;
+        row.appendChild(numSpan);
 
         const nameSpan = document.createElement("span");
         nameSpan.className = "order-preview-item-name";
@@ -471,8 +471,13 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
     itemsBtn.dataset.index = String(index);
     itemsBtn.setAttribute("aria-expanded", "false");
     itemsBtn.setAttribute("aria-controls", `drawer-${index}`);
-    const extraCount = realItems.length > previewLimit ? `+${realItems.length - previewLimit} more · ` : "";
-    itemsBtn.textContent = `${extraCount}${order.items.length} item(s) · splits & note`;
+    const chevron = document.createElement("span");
+    chevron.className = "chevron-toggle";
+    chevron.setAttribute("aria-hidden", "true");
+    chevron.textContent = "›";
+    const btnText = document.createElement("span");
+    btnText.textContent = "Splits & note";
+    itemsBtn.append(chevron, btnText);
     tdOrder.appendChild(itemsBtn);
 
     if (isNear && match.reason) {
@@ -482,13 +487,28 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       tdOrder.appendChild(nearSpan);
     }
 
-    // Col 4: Match type
+    // Col 4: Match type (Near Match renders an interactive tooltip trigger explaining why exact matching failed)
     const tdStatus = document.createElement("td");
     tdStatus.id = `status-cell-${index}`;
-    const tagSpan = document.createElement("span");
-    tagSpan.className = tierTagClass;
-    tagSpan.textContent = match.tier;
-    tdStatus.appendChild(tagSpan);
+    if (isNear) {
+      const nearDetail =
+        match.failureDetails ||
+        match.reason ||
+        "Exact match skipped because amount or date fell outside your automatic match thresholds.";
+      const nearBadgeBtn = createReasonTooltipTrigger({
+        label: match.tier,
+        className: tierTagClass,
+        tooltipTitle: "Why exact match failed",
+        tooltipBody: nearDetail,
+        ariaLabel: `${match.tier} — why exact match failed for order ${order.orderId}`,
+      });
+      tdStatus.appendChild(nearBadgeBtn);
+    } else {
+      const tagSpan = document.createElement("span");
+      tagSpan.className = tierTagClass;
+      tagSpan.textContent = match.tier;
+      tdStatus.appendChild(tagSpan);
+    }
 
     // Col 5: Category
     const tdCat = document.createElement("td");

@@ -5,6 +5,9 @@
  */
 
 (function initShopPaySameSiteProxy() {
+  if (globalThis.__milkweedShopPayProxyLoaded) return;
+  globalThis.__milkweedShopPayProxyLoaded = true;
+
   const browserAPI = globalThis.browser || globalThis.chrome;
   if (!browserAPI?.runtime?.onMessage) return;
 

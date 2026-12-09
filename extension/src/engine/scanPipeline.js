@@ -138,6 +138,15 @@ export async function runReconciliationScan({
     if (r?.sourcePlatform) authed.add(r.sourcePlatform);
   }
 
+  let enabledPlatforms = null;
+  if (typeof registry?.getEnabledConnectorIds === "function") {
+    try {
+      enabledPlatforms = await registry.getEnabledConnectorIds();
+    } catch (e) {
+      logDiag("scanPipeline.enabledConnectors", e);
+    }
+  }
+
   const closest = findClosestCandidates(
     receipts,
     transactions,
@@ -145,7 +154,8 @@ export async function runReconciliationScan({
     tierRefund.matchedTxIds,
     learnedRules,
     50,
-    authed
+    authed,
+    { tolerance, enabledPlatforms }
   );
   const unmatchedReceipts = receipts.filter(r => !tierRefund.matchedOrderIds.has(r.orderId)).slice(0, 150);
 

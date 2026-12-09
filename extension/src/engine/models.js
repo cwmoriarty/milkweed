@@ -202,6 +202,7 @@ export class MatchResult {
     categoryId = null,
     updates = [],
     reason = "",
+    failureDetails = "",
     itemCategories = null,
     customNotes = null,
   }) {
@@ -212,6 +213,7 @@ export class MatchResult {
     this.notes = notes;
     this.categoryId = categoryId;
     this.reason = reason || "";
+    this.failureDetails = failureDetails || "";
     this.itemCategories = Array.isArray(itemCategories) ? [...itemCategories] : null;
     this.customNotes = customNotes !== null && customNotes !== undefined ? String(customNotes) : null;
     this.updates = (updates || []).map(u => (u instanceof TransactionUpdate ? u : new TransactionUpdate(u)));

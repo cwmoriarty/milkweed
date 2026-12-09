@@ -41,6 +41,14 @@ export class AmazonConnector extends BaseConnector {
   }
 
   async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
+    try {
+      return await this._fetchRecentReceiptsInner({ lookbackDays, onProgress, signal });
+    } finally {
+      await this.client.cleanupAutoProxyTab?.();
+    }
+  }
+
+  async _fetchRecentReceiptsInner({ lookbackDays = 60, onProgress = null, signal = null }) {
     const [ordersRes, paymentsRes] = await Promise.allSettled([
       this.client.fetchRecentOrders({ lookbackDays, onProgress, signal }),
       this.client.fetchPaymentsFeed({ onProgress }),

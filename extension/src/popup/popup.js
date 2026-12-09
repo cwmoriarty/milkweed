@@ -15,6 +15,7 @@ import { pushUndoEntry, peekUndoEntry, popUndoEntry, replaceTopUndoEntry } from 
 import { logDiag, isAbortError } from "../utils/diag.js";
 import { safeHttpUrl, copyTextWithFeedback, getExtensionVersion, buildMatchesCsv, setStatusPill, createExtLink } from "./helpers.js";
 import { populateMatchDrawer, renderMatchesRows } from "./tableRenderer.js";
+import { initReasonTooltipController, createReasonTooltipTrigger, explainSyncFailureReason } from "./reasonTooltip.js";
 
 const browserAPI = globalThis.browser || globalThis.chrome;
 const SCAN_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
@@ -56,6 +57,8 @@ const customTagSelect = document.getElementById("custom-tag-select");
 const splitModeSelect = document.getElementById("split-mode-select");
 const autoSyncToggle = document.getElementById("auto-sync-toggle");
 const debugModeToggle = document.getElementById("debug-mode-toggle");
+const killGoldiToggle = document.getElementById("kill-goldi-toggle");
+const evsChartToggle = document.getElementById("evs-chart-toggle");
 const brandHomeBtn = document.getElementById("brand-home-btn");
 const viewMainEl = document.getElementById("view-main");
 const viewMonarchEl = document.getElementById("view-monarch");
@@ -436,6 +439,8 @@ async function initSettings() {
     "auto_sync_tier1",
     "learned_category_rules",
     "debug_mode",
+    "kill_goldi",
+    "enable_evs_chart",
     "last_badge_state",
     "ignored_tx_ids",
   ]);
@@ -459,6 +464,13 @@ async function initSettings() {
   if (autoSyncToggle) autoSyncToggle.checked = Boolean(data.auto_sync_tier1);
   if (debugModeToggle) {
     debugModeToggle.checked = data.debug_mode !== undefined ? Boolean(data.debug_mode) : false;
+  }
+  if (killGoldiToggle) {
+    killGoldiToggle.checked = Boolean(data.kill_goldi);
+  }
+  if (evsChartToggle) {
+    evsChartToggle.checked =
+      data.enable_evs_chart !== undefined ? Boolean(data.enable_evs_chart) : true;
   }
   if (data.last_badge_state && typeof data.last_badge_state.count === "number") {
     renderPinBadgeBar(
@@ -738,6 +750,7 @@ async function checkUndoState() {
 }
 
 function setupEventListeners() {
+  initReasonTooltipController();
   brandHomeBtn?.addEventListener("click", () => {
     showView("main");
   });
@@ -897,6 +910,15 @@ function setupEventListeners() {
       monarchClient.setToken(changes.monarch_token.newValue);
       checkSessions().catch(e => logDiag("popup.storage.monarch", e));
     }
+    if (changes.kill_goldi !== undefined && killGoldiToggle) {
+      killGoldiToggle.checked = Boolean(changes.kill_goldi.newValue);
+    }
+    if (changes.enable_evs_chart !== undefined && evsChartToggle) {
+      evsChartToggle.checked =
+        changes.enable_evs_chart.newValue !== undefined
+          ? Boolean(changes.enable_evs_chart.newValue)
+          : true;
+    }
   });
 
   // Delegated listeners for matches table (avoids attaching hundreds of per-row/per-item listeners)
@@ -970,6 +992,14 @@ function setupEventListeners() {
   debugModeToggle?.addEventListener("change", async (e) => {
     await browserAPI.storage.local.set({ debug_mode: Boolean(e.target.checked) });
     await refreshDebugPanel();
+  });
+
+  killGoldiToggle?.addEventListener("change", async (e) => {
+    await browserAPI.storage.local.set({ kill_goldi: Boolean(e.target.checked) });
+  });
+
+  evsChartToggle?.addEventListener("change", async (e) => {
+    await browserAPI.storage.local.set({ enable_evs_chart: Boolean(e.target.checked) });
   });
 
   copyDebugBtn?.addEventListener("click", async () => {
@@ -1136,8 +1166,10 @@ function renderOrphanCharges(orphanCharges = [], expandByDefault = false) {
     const storeHref = safeHttpUrl(ch.storeUrl);
 
     let displayReason = ch.reason || "No receipt within tolerance";
+    let displayDetails = ch.failureDetails || displayReason;
     if (ch.platform && authedIds.has(ch.platform) && /sign in to/i.test(displayReason)) {
       displayReason = "No matching receipt found in lookback window";
+      displayDetails = `Connected to ${ch.storeLabel || ch.platform}, but no receipt in your selected lookback window matched ${amt} on ${ch.date}. The order may be on another household account, older than your lookback window, or billed separately.`;
     }
 
     const itemDiv = document.createElement("div");
@@ -1159,6 +1191,15 @@ function renderOrphanCharges(orphanCharges = [], expandByDefault = false) {
 
     const linksDiv = document.createElement("div");
     linksDiv.className = "unmatched-links";
+
+    const whyBtn = createReasonTooltipTrigger({
+      label: "Why",
+      className: "btn-inline-action why-pill",
+      tooltipTitle: "Why this charge did not match",
+      tooltipBody: displayDetails,
+      ariaLabel: `Why ${amt} ${ch.merchant} on ${ch.date} did not match`,
+    });
+    linksDiv.appendChild(whyBtn);
 
     const pickerDiv = document.createElement("div");
     pickerDiv.id = `manual-picker-${idx}`;
@@ -1634,11 +1675,15 @@ async function handleApply() {
       console.error(`Failed to update Order #${match.order.orderId}:`, e);
       const statusCell = document.getElementById(`status-cell-${idx}`);
       if (statusCell) {
-        const failSpan = document.createElement("span");
-        failSpan.className = "type-tag refund";
-        failSpan.title = lastErrorMsg;
-        failSpan.textContent = "Failed";
-        statusCell.replaceChildren(failSpan);
+        const detailedReason = explainSyncFailureReason(e, match.order.orderId);
+        const failBtn = createReasonTooltipTrigger({
+          label: "Failed",
+          className: "type-tag failed",
+          tooltipTitle: "Why sync to Monarch failed",
+          tooltipBody: detailedReason,
+          ariaLabel: `Failed — why sync failed for order ${match.order.orderId}`,
+        });
+        statusCell.replaceChildren(failBtn);
       }
     }
   }
@@ -1678,6 +1723,7 @@ async function handleUndo() {
   statusMessageEl.textContent = "Reverting transactions in Monarch Money...";
 
   let reverted = 0;
+  let firstUndoError = "";
   const failedItems = [];
   for (const item of backup.items) {
     try {
@@ -1691,6 +1737,7 @@ async function handleUndo() {
       reverted++;
     } catch (e) {
       failedItems.push(item);
+      if (!firstUndoError) firstUndoError = e?.message || String(e);
       logDiag("popup.handleUndo", e);
       console.error("Failed to restore transaction:", item.transactionId, e);
     }
@@ -1709,7 +1756,7 @@ async function handleUndo() {
 
   statusMessageEl.textContent =
     failed > 0
-      ? `Reverted ${reverted} transactions (${failed} failed).`
+      ? `Reverted ${reverted} transactions (${failed} failed${firstUndoError ? `: ${firstUndoError}` : ""}).`
       : `Reverted ${reverted} transactions to previous state.`;
   tableContainerEl.hidden = true;
   filterBarEl.hidden = true;

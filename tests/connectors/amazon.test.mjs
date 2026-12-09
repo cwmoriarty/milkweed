@@ -229,3 +229,130 @@ test("v2.2.2 Amazon Safari fixes: >60KB sign-in page detection, quoted `>` in ht
   );
   assert.doesNotMatch(orphanRes.orphanCharges[0].reason, /sign in to/i);
 });
+
+test("Safari Amazon auth & scan: detects at-main/sess-at-main cookies with 0 open tabs, ignores guest cookies, auto-injects amazonProxy, and cleans up background scan helper tab", async () => {
+  // Direct extension fetch always strips SameSite=Lax cookies in Safari -> returns sign-in HTML
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    url: "https://www.amazon.com/ap/signin",
+    text: async () => '<form name="signIn"></form>',
+  });
+
+  // 1. Anonymous guest cookies only (no at-main / sess-at-main) + 0 open tabs -> NOT authenticated
+  globalThis.browser = {
+    cookies: {
+      getAll: async () => [
+        { name: "session-id", value: "135-1234567-1234567" },
+        { name: "ubid-main", value: "131-7654321-7654321" },
+        { name: "session-token", value: "guest-cart-session-token-value-long" },
+      ],
+    },
+    tabs: { query: async () => [], sendMessage: async () => null },
+  };
+  const guestConn = new AmazonConnector();
+  assert.equal((await guestConn.checkAuthStatus()).authenticated, false);
+
+  // 2. Signed-in Safari cookie jar (at-main present) + 0 open tabs -> authenticated === true
+  globalThis.browser = {
+    cookies: {
+      getAll: async () => [
+        { name: "session-id", value: "135-1234567-1234567" },
+        { name: "at-main", value: "Atza|IwEBIBvalidAmazonAuthSessionCookieTokenValue12345" },
+      ],
+    },
+    tabs: { query: async () => [], sendMessage: async () => null },
+  };
+  const authedConn = new AmazonConnector();
+  assert.equal((await authedConn.checkAuthStatus()).authenticated, true);
+
+  // 3. Pre-existing open Amazon tab missing content script -> auto-injects amazonProxy.js and succeeds
+  let injectedFiles = null;
+  let sendAttempts = 0;
+  globalThis.browser = {
+    cookies: { getAll: async () => [] },
+    scripting: {
+      executeScript: async ({ files }) => {
+        injectedFiles = files;
+      },
+    },
+    tabs: {
+      query: async () => [{ id: 55, url: "https://www.amazon.com/your-orders/orders" }],
+      sendMessage: async () => {
+        sendAttempts++;
+        if (sendAttempts === 1) {
+          throw new Error("Could not establish connection. Receiving end does not exist.");
+        }
+        return {
+          ok: true,
+          status: 200,
+          redirectedToSignin: false,
+          html: "<div>114-1111111-2222222</div>",
+        };
+      },
+    },
+  };
+  const reinjectConn = new AmazonConnector();
+  assert.equal((await reinjectConn.checkAuthStatus()).authenticated, true);
+  assert.deepEqual(injectedFiles, ["src/content/amazonProxy.js"]);
+  assert.equal(sendAttempts, 2);
+
+  // 4. Scan in Safari with valid at-main cookie and 0 open Amazon tabs -> opens background helper tab, fetches orders, and closes helper tab
+  const createdTabs = [];
+  const removedTabIds = [];
+  let liveTabs = [];
+  const orderDateStr = new Date().toISOString().split("T")[0];
+
+  globalThis.browser = {
+    storage: { local: { set: async () => {} } },
+    cookies: {
+      getAll: async () => [
+        { name: "sess-at-main", value: "valid-safari-https-amazon-session-cookie-token" },
+      ],
+    },
+    tabs: {
+      query: async () => liveTabs,
+      create: async (opts) => {
+        const t = { id: 901, url: opts.url, active: opts.active, status: "complete" };
+        createdTabs.push(t);
+        liveTabs = [t];
+        return t;
+      },
+      get: async (id) => liveTabs.find((t) => t.id === id) || null,
+      remove: async (id) => {
+        removedTabIds.push(id);
+        liveTabs = liveTabs.filter((t) => t.id !== id);
+      },
+      sendMessage: async (_tabId, msg) => {
+        if (msg.type === "AMAZON_FETCH_PROXY" && msg.url.includes("startIndex=0")) {
+          return {
+            ok: true,
+            status: 200,
+            redirectedToSignin: false,
+            parsedOrders: [
+              {
+                orderId: "114-9999999-8888888",
+                orderUrl: "https://www.amazon.com/your-orders/order-details?orderID=114-9999999-8888888",
+                orderDateStr,
+                totalAmount: 42.5,
+                giftCardAmount: null,
+                tip: null,
+                items: [{ title: "OXO Good Grips Scale", unitPrice: 42.5, quantity: 1 }],
+              },
+            ],
+            html: "<div>114-9999999-8888888</div>",
+          };
+        }
+        return { ok: true, status: 200, redirectedToSignin: false, parsedOrders: [], html: "<div></div>" };
+      },
+    },
+  };
+
+  const scanConn = new AmazonConnector();
+  const receipts = await scanConn.fetchRecentReceipts({ lookbackDays: 30 });
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].orderId, "114-9999999-8888888");
+  assert.equal(createdTabs.length, 1);
+  assert.equal(createdTabs[0].active, false);
+  assert.deepEqual(removedTabIds, [901]);
+});

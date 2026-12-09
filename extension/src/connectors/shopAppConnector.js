@@ -68,10 +68,26 @@ function parseMoney(value, fallback = null) {
 function safeOrigin(url, fallback = "https://shop.com") {
   try {
     return new URL(String(url || "")).origin;
-  } catch (_) {
+  } catch (e) {
+    logDiag("shopAppConnector.safeOrigin", e);
     return fallback;
   }
 }
+
+function isAllowedShopHost(urlOrHost) {
+  try {
+    const raw = String(urlOrHost || "").trim();
+    const host = (raw.includes("://") ? new URL(raw).hostname : raw).toLowerCase();
+    return host === "shop.com" || host.endsWith(".shop.com") || host === "shop.app" || host.endsWith(".shop.app");
+  } catch (e) {
+    logDiag("shopAppConnector.isAllowedShopHost", e);
+    return false;
+  }
+}
+
+const GUEST_SHOP_COOKIE_RE =
+  /^(_shop_app_(analytics|essential)|_shopify_(s|y|sa_t|sa_p|fs)|__cf_bm|_cfuvid|cf_clearance|_ga.*|_gid|_fbp|_gcl_.*|localization|cart.*)$/i;
+const AUTH_SHOP_COOKIE_RE = /(session|auth|login|token|jwt|user|account|customer|identity)/i;
 
 export class ShopAppConnector extends BaseConnector {
   constructor() {
@@ -119,6 +135,9 @@ export class ShopAppConnector extends BaseConnector {
     ];
     this.lastWorkingOrigin = null;
     this.preferTabProxy = false;
+    this._autoProxyTabId = null;
+    this._autoProxyTabPromise = null;
+    this._lastTabProxyError = null;
   }
 
   async hasPermissions() {
@@ -138,7 +157,8 @@ export class ShopAppConnector extends BaseConnector {
         checkOrigins(["*://shop.app/*", "*://*.shop.app/*"]),
       ]);
       return hasShopCom || hasShopApp;
-    } catch (_) {
+    } catch (e) {
+      logDiag("shopAppConnector.hasPermissions", e);
       return false;
     }
   }
@@ -153,20 +173,124 @@ export class ShopAppConnector extends BaseConnector {
     return true;
   }
 
+  async _detectCookieAuthOrigin() {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!browserAPI?.cookies?.getAll) return null;
+
+    const checks = [
+      { origin: "https://shop.com", filter: { domain: "shop.com" } },
+      { origin: "https://shop.com", filter: { url: "https://shop.com/" } },
+      { origin: "https://shop.app", filter: { domain: "shop.app" } },
+      { origin: "https://shop.app", filter: { url: "https://shop.app/" } },
+    ];
+
+    for (const { origin, filter } of checks) {
+      try {
+        const cookies = await browserAPI.cookies.getAll(filter);
+        const hasSessionCookie = (cookies || []).some(c => {
+          const name = String(c?.name || "").trim();
+          const val = String(c?.value || "").trim();
+          if (!name || val.length < 10) return false;
+          if (GUEST_SHOP_COOKIE_RE.test(name)) return false;
+          return AUTH_SHOP_COOKIE_RE.test(name);
+        });
+        if (hasSessionCookie) return origin;
+      } catch (e) {
+        logDiag("shopAppConnector.detectCookieAuthOrigin", e);
+      }
+    }
+    return null;
+  }
+
   async _queryShopTabs() {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.tabs?.query) return [];
-    try {
-      const tabs = await browserAPI.tabs.query({ url: this.tabQueryPatterns });
-      return (tabs || [])
-        .filter(t => t?.id)
-        .sort((a, b) => {
-          const aOrders = String(a.url || "").includes("/orders") ? 0 : 1;
-          const bOrders = String(b.url || "").includes("/orders") ? 0 : 1;
-          return aOrders - bOrders;
+    const byId = new Map();
+    const addTabs = (list) => {
+      for (const t of list || []) {
+        if (t?.id && !byId.has(t.id)) {
+          byId.set(t.id, t);
+        }
+      }
+    };
+
+    // Query shop.com and shop.app independently so an ungranted optional domain
+    // in Safari Per-Site Extension Settings never blocks the granted domain.
+    for (const patterns of [
+      ["*://shop.com/*", "*://*.shop.com/*"],
+      ["*://shop.app/*", "*://*.shop.app/*"],
+    ]) {
+      try {
+        addTabs(await browserAPI.tabs.query({ url: patterns }));
+      } catch (e) {
+        logDiag("shopAppConnector.queryTabsPattern", e);
+      }
+    }
+
+    if (byId.size === 0) {
+      try {
+        const allTabs = await browserAPI.tabs.query({});
+        addTabs((allTabs || []).filter(t => t?.url && isAllowedShopHost(t.url)));
+      } catch (e) {
+        logDiag("shopAppConnector.queryAllTabs", e);
+      }
+    }
+
+    return Array.from(byId.values()).sort((a, b) => {
+      const aOrders = String(a.url || "").includes("/orders") ? 0 : 1;
+      const bOrders = String(b.url || "").includes("/orders") ? 0 : 1;
+      return aOrders - bOrders;
+    });
+  }
+
+  async _ensureAutoProxyTab(originHint = null) {
+    if (this._autoProxyTabPromise) return this._autoProxyTabPromise;
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!browserAPI?.tabs?.create) return null;
+
+    this._autoProxyTabPromise = (async () => {
+      const cookieOrigin = originHint || (await this._detectCookieAuthOrigin());
+      if (!cookieOrigin) return null;
+      try {
+        const created = await browserAPI.tabs.create({
+          url: `${cookieOrigin}/orders`,
+          active: false,
         });
-    } catch (_) {
-      return [];
+        if (!created?.id) return null;
+        this._autoProxyTabId = created.id;
+
+        if (browserAPI.tabs.get && created.status !== "complete") {
+          const deadline = Date.now() + 6000;
+          while (Date.now() < deadline) {
+            await new Promise(r => setTimeout(r, 200));
+            const current = await browserAPI.tabs.get(created.id).catch(e => {
+              logDiag("shopAppConnector.pollAutoTab", e);
+              return null;
+            });
+            if (!current || current.status === "complete") break;
+          }
+        }
+        return created;
+      } catch (e) {
+        logDiag("shopAppConnector.createAutoTab", e);
+        return null;
+      }
+    })();
+
+    return this._autoProxyTabPromise;
+  }
+
+  async cleanupAutoProxyTab() {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    const tabId = this._autoProxyTabId;
+    this._autoProxyTabId = null;
+    this._autoProxyTabPromise = null;
+    if (tabId != null && browserAPI?.tabs?.remove) {
+      try {
+        await browserAPI.tabs.remove(tabId);
+      } catch (e) {
+        logDiag("shopAppConnector.removeAutoTab", e);
+      }
     }
   }
 
@@ -183,22 +307,33 @@ export class ShopAppConnector extends BaseConnector {
     return null;
   }
 
-  async _tryTabProxy(path, options = {}, tabsOverride = null) {
+  async _tryTabProxy(path, options = {}, { tabsOverride = null, allowAutoTab = false } = {}) {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.tabs?.sendMessage) return null;
-    const tabs = tabsOverride || (await this._queryShopTabs());
+    let tabs = tabsOverride || (await this._queryShopTabs());
+    if (tabs.length === 0 && allowAutoTab) {
+      const autoTab = await this._ensureAutoProxyTab();
+      if (autoTab?.id) {
+        tabs = [autoTab];
+      }
+    }
+
     for (const tab of tabs) {
-      const tabOrigin = safeOrigin(tab.url, this.baseUrl);
+      const tabOrigin = tab.url ? safeOrigin(tab.url, this.baseUrl) : this.baseUrl;
       const targetUrl = new URL(path, tabOrigin).href;
       try {
-        const proxyRes = await browserAPI.tabs.sendMessage(tab.id, {
-          type: "SHOP_APP_FETCH_PROXY",
-          path,
-          url: targetUrl,
-          method: options.method || "GET",
-          headers: options.headers || { Accept: "application/json" },
-          body: options.body || null,
-        });
+        const proxyRes = await this._sendTabMessageWithEnsure(
+          tab.id,
+          {
+            type: "SHOP_APP_FETCH_PROXY",
+            path,
+            url: targetUrl,
+            method: options.method || "GET",
+            headers: options.headers || { Accept: "application/json" },
+            body: options.body || null,
+          },
+          "src/content/shopPayProxy.js"
+        );
         if (proxyRes?.ok && proxyRes.text) {
           let parsed = null;
           try {
@@ -208,6 +343,7 @@ export class ShopAppConnector extends BaseConnector {
             const origin = proxyRes.origin || tabOrigin;
             this.lastWorkingOrigin = origin;
             this.preferTabProxy = true;
+            this._lastTabProxyError = null;
             return {
               ok: true,
               status: proxyRes.status || 200,
@@ -217,13 +353,18 @@ export class ShopAppConnector extends BaseConnector {
               json: async () => parsed,
             };
           }
+        } else if (proxyRes && proxyRes.error) {
+          this._lastTabProxyError = String(proxyRes.error);
         }
-      } catch (e) { logDiag("shopAppConnector:221", e); }
+      } catch (e) {
+        this._lastTabProxyError = e?.message || String(e);
+        logDiag("shopAppConnector:221", e);
+      }
     }
     return null;
   }
 
-  async _fetchShopEndpoint(pathOrUrl, options = {}) {
+  async _fetchShopEndpoint(pathOrUrl, options = {}, { allowAutoTab = false } = {}) {
     const isFullUrl = /^https?:\/\//i.test(String(pathOrUrl || ""));
     const path = isFullUrl
       ? `${new URL(pathOrUrl).pathname}${new URL(pathOrUrl).search}`
@@ -236,7 +377,7 @@ export class ShopAppConnector extends BaseConnector {
 
     // If tab proxy already succeeded earlier in this session (e.g. Safari SameSite=Lax), try it first.
     if (this.preferTabProxy) {
-      const proxied = await this._tryTabProxy(path, options);
+      const proxied = await this._tryTabProxy(path, options, { allowAutoTab });
       if (proxied?.ok) return proxied;
     }
 
@@ -264,9 +405,9 @@ export class ShopAppConnector extends BaseConnector {
     }
 
     // Safari strips SameSite=Lax cookies on cross-origin POST/GET to shop.com / shop.app;
-    // proxy same-origin through any open https://shop.com/* or https://shop.app/* tab.
+    // proxy same-origin through an open Shop tab (or temporary background helper tab during scans).
     if (!this.preferTabProxy) {
-      const proxied = await this._tryTabProxy(path, options);
+      const proxied = await this._tryTabProxy(path, options, { allowAutoTab });
       if (proxied?.ok) return proxied;
     }
 
@@ -337,6 +478,22 @@ export class ShopAppConnector extends BaseConnector {
         };
       }
 
+      // 3. Safari SameSite=Lax with 0 open Shop tabs: detect active session cookie without opening a tab
+      if (tabs.length === 0) {
+        const cookieOrigin = await this._detectCookieAuthOrigin();
+        if (cookieOrigin) {
+          this.lastWorkingOrigin = cookieOrigin;
+          await this._saveDiag({
+            authenticated: true,
+            probe: "cookies",
+            via: "cookies",
+            origin: cookieOrigin,
+            tabsFound: 0,
+          });
+          return { authenticated: true, userIdentifier: "Shop Pay Session" };
+        }
+      }
+
       await this._saveDiag({
         authenticated: false,
         ordersProbeStatus: ordersRes.status,
@@ -346,6 +503,7 @@ export class ShopAppConnector extends BaseConnector {
       });
       return { authenticated: false };
     } catch (err) {
+      logDiag("shopAppConnector.checkAuthStatus", err);
       await this._saveDiag({
         authenticated: false,
         error: err?.message || String(err),
@@ -428,14 +586,24 @@ export class ShopAppConnector extends BaseConnector {
       (Array.isArray(o.lineItems) ? o.lineItems : null) ||
       [];
 
+    const preRefundTotal = parseMoney(o.totalPriceAfterOfferApplied, null);
+    const effectiveTotal = parseMoney(o.effectiveTotalPrice, null);
     const totalAmount = parseMoney(
-      o.totalPriceAfterOfferApplied ??
-        o.effectiveTotalPrice ??
+      preRefundTotal ??
+        effectiveTotal ??
         o.total_price ??
         o.totalPrice ??
         o.total_amount,
       0
     );
+    const isRefundedStatus = /refunded/i.test(String(o.displayStatus || o.paymentStatus || ""));
+    const explicitRefund = parseMoney(o.refund_amount ?? o.refundAmount, null);
+    const refundAmount =
+      explicitRefund !== null
+        ? explicitRefund
+        : isRefundedStatus && preRefundTotal !== null && effectiveTotal !== null && preRefundTotal > effectiveTotal
+          ? Math.round((preRefundTotal - effectiveTotal) * 100) / 100
+          : null;
 
     const items = rawItems.map(li => {
       const unitPrice = parseMoney(
@@ -443,7 +611,7 @@ export class ShopAppConnector extends BaseConnector {
         null
       );
       return new NormalizedItem({
-        name: li.title || li.name || li.productTitle || "Item",
+        name: li.title || li.name || li.productTitle || li.image?.altText || "Item",
         quantity: li.quantity || 1,
         unitPrice,
         itemUrl: li.product_url || li.productUrl || undefined,
@@ -477,6 +645,7 @@ export class ShopAppConnector extends BaseConnector {
       tip: parseMoney(o.total_tip_received ?? o.totalTipReceived ?? o.tip_amount, null),
       giftCardAmount,
       netChargedAmount,
+      refundAmount,
       lineItems: items,
       rawRef: o.order_status_url || o.orderStatusUrl || `${origin}/orders/${orderId}`,
     });
@@ -490,6 +659,7 @@ export class ShopAppConnector extends BaseConnector {
     const orderLimit = lookbackDays > 1095 ? 500 : lookbackDays > 365 ? 250 : lookbackDays > 90 ? 100 : 50;
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - lookbackDays);
+    this._lastTabProxyError = null;
 
     try {
       // 1. Primary live Shop web endpoint: POST /web/api/orders (with cursor pagination)
@@ -500,14 +670,18 @@ export class ShopAppConnector extends BaseConnector {
         for (let page = 0; page < maxPages && rawOrders.length < orderLimit; page++) {
           throwIfAborted(signal);
           const payload = cursor ? { status: "all", after: cursor } : { status: "all" };
-          const webResp = await this._fetchShopEndpoint("/web/api/orders", {
-            method: "POST",
-            headers: {
-              Accept: "application/json",
-              "Content-Type": "application/json",
+          const webResp = await this._fetchShopEndpoint(
+            "/web/api/orders",
+            {
+              method: "POST",
+              headers: {
+                Accept: "application/json",
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify(payload),
             },
-            body: JSON.stringify(payload),
-          });
+            { allowAutoTab: true }
+          );
           if (!webResp.ok || !webResp.data) break;
           resolvedOrigin = webResp.origin || resolvedOrigin;
 
@@ -533,18 +707,22 @@ export class ShopAppConnector extends BaseConnector {
       if (rawOrders.length === 0) {
         onProgress?.(`Shop Pay: querying GraphQL order feed (up to ${Math.min(orderLimit, 250)} orders)...`);
         try {
-          const gqlResp = await this._fetchShopEndpoint("/pay/api/graphql", {
-            method: "POST",
-            headers: {
-              Accept: "application/json",
-              "Content-Type": "application/json",
+          const gqlResp = await this._fetchShopEndpoint(
+            "/pay/api/graphql",
+            {
+              method: "POST",
+              headers: {
+                Accept: "application/json",
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                operationName: "ShopOrderHistory",
+                query: SHOP_ORDERS_GQL,
+                variables: { first: Math.min(orderLimit, 250) },
+              }),
             },
-            body: JSON.stringify({
-              operationName: "ShopOrderHistory",
-              query: SHOP_ORDERS_GQL,
-              variables: { first: Math.min(orderLimit, 250) },
-            }),
-          });
+            { allowAutoTab: true }
+          );
           if (gqlResp.ok) {
             resolvedOrigin = gqlResp.origin || resolvedOrigin;
             const gqlData = await gqlResp.json();
@@ -557,14 +735,20 @@ export class ShopAppConnector extends BaseConnector {
       // 3. Fallback to legacy REST /api/orders endpoint
       if (rawOrders.length === 0) {
         onProgress?.(`Shop Pay: trying REST /api/orders fallback (limit ${orderLimit})...`);
-        const resp = await this._fetchShopEndpoint(`/api/orders?limit=${orderLimit}`, {
-          headers: { Accept: "application/json" }
-        });
+        const resp = await this._fetchShopEndpoint(
+          `/api/orders?limit=${orderLimit}`,
+          {
+            headers: { Accept: "application/json" }
+          },
+          { allowAutoTab: true }
+        );
         if (resp.ok) {
           resolvedOrigin = resp.origin || resolvedOrigin;
           const data = await resp.json();
           rawOrders = this._extractOrdersFromPayload(data);
           onProgress?.(`Shop Pay: REST fallback returned ${rawOrders.length} raw order(s).`);
+        } else if (/permission|not allowed|missing host/i.test(String(this._lastTabProxyError || ""))) {
+          onProgress?.("Shop Pay: browser blocked access to shop.com — allow Milkweed on shop.com in extension website permissions and re-scan.");
         } else {
           onProgress?.("Shop Pay: 0 orders returned (make sure https://shop.com/orders is signed in).");
         }
@@ -577,7 +761,10 @@ export class ShopAppConnector extends BaseConnector {
         receipts.push(normalized);
       }
     } catch (e) {
+      logDiag("shopAppConnector.fetchRecentReceipts", e);
       console.warn("Shop App ingestion non-fatal error:", e);
+    } finally {
+      await this.cleanupAutoProxyTab();
     }
 
     return receipts.filter(r => r.orderDate && r.orderDate >= cutoff);

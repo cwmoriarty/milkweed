@@ -652,12 +652,209 @@ function detectPlatformFromTx(tx) {
 }
 
 const RETAILER_ORDERS_URLS = {
-  amazon: { label: "Amazon Orders", url: "https://www.amazon.com/your-orders/orders" },
-  target: { label: "Target Orders", url: "https://www.target.com/orders" },
-  walmart: { label: "Walmart Orders", url: "https://www.walmart.com/orders" },
-  costco: { label: "Costco Orders", url: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases" },
-  shop_app: { label: "Shop Pay Orders", url: "https://shop.com/orders" },
+  amazon: { label: "Amazon Orders", url: "https://www.amazon.com/your-orders/orders", domain: "amazon.com" },
+  target: { label: "Target Orders", url: "https://www.target.com/orders", domain: "target.com" },
+  walmart: { label: "Walmart Orders", url: "https://www.walmart.com/orders", domain: "walmart.com" },
+  costco: { label: "Costco Orders", url: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases", domain: "costco.com" },
+  shop_app: { label: "Shop Pay Orders", url: "https://shop.com/orders", domain: "shop.com" },
 };
+
+function fmtIsoDay(d) {
+  return d instanceof Date && !isNaN(d.getTime()) ? d.toISOString().split("T")[0] : "unknown date";
+}
+
+function getCandidateAmountsForTx(tx, order) {
+  const cands = [];
+  if (tx.isCredit) {
+    if (order.refundAmount !== null) cands.push(order.refundAmount);
+    if (order.netChargedAmount !== null) cands.push(order.netChargedAmount);
+    if (order.totalAmount !== null) cands.push(order.totalAmount);
+    for (const item of order.items || []) {
+      if (item.totalPrice !== null) cands.push(item.totalPrice);
+      if (item.price !== null) cands.push(item.price);
+    }
+  } else {
+    for (const t of getDirectTargetAmounts(order)) {
+      cands.push(t.amount);
+    }
+    for (const s of order.shipments || []) {
+      if (Number.isFinite(s?.amount) && s.amount > 0) cands.push(s.amount);
+    }
+  }
+  return cands.filter(v => Number.isFinite(v) && v > 0);
+}
+
+function buildNearMatchFailureDetails({ tx, best, tolerance }) {
+  const tol = Number.isFinite(Number(tolerance)) ? Number(tolerance) : 0.01;
+  const eps = tol + 1e-6;
+  const roundedDays = Math.round(best.diffDays);
+  const txDateIso = fmtIsoDay(tx.date);
+  const ordDateIso = fmtIsoDay(best.order.orderDate);
+  const merchant = best.order.merchantName || "Retail";
+  const windowDays = tx.isDelayedCard ? 28 : 14;
+  const signedCharge = `${tx.isCredit ? "+" : "-"}$${tx.absAmount.toFixed(2)}`;
+
+  if (best.absDelta <= eps && best.diffDays > windowDays) {
+    return `Amount matches $${best.targetAmt.toFixed(2)}, but charge (${txDateIso}) posted ${roundedDays} days after ${merchant} #${best.order.orderId} (${ordDateIso}), outside the ${windowDays}-day automatic settlement window. Check the box to apply anyway.`;
+  }
+  if (best.absDelta <= eps && best.diffDays < -2) {
+    return `Amount matches $${best.targetAmt.toFixed(2)}, but charge (${txDateIso}) posted ${Math.abs(roundedDays)} days before ${merchant} #${best.order.orderId} (${ordDateIso}), outside the 2-day pre-authorization margin. Check the box to apply anyway.`;
+  }
+  if (best.absDelta <= eps && !isCardCompatible(tx, best.order)) {
+    const last4 = best.order.paymentMethod?.last4 || "unknown";
+    const acct = tx.accountName || tx.description || "this Monarch account";
+    return `Amount matches $${best.targetAmt.toFixed(2)}, but ${merchant} #${best.order.orderId} was paid with card ••${last4}, which did not match "${acct}". Check the box to apply anyway.`;
+  }
+  const sign = best.signedDelta >= 0 ? "+" : "-";
+  return `Bank charge (${signedCharge} on ${txDateIso}) differs from ${merchant} #${best.order.orderId} ($${best.targetAmt.toFixed(2)} on ${ordDateIso}) by ${sign}$${Math.abs(best.signedDelta).toFixed(2)}, exceeding your ±$${tol.toFixed(2)} tolerance. Check the box to apply anyway.`;
+}
+
+function diagnoseOrphanCharge({
+  tx,
+  orders,
+  matchedOrderIds,
+  ordersCountByPlatform,
+  authedSet,
+  enabledSet,
+  tolerance,
+}) {
+  const tol = Number.isFinite(Number(tolerance)) ? Number(tolerance) : 0.01;
+  const eps = tol + 1e-6;
+  const platform = detectPlatformFromTx(tx);
+  const storeMeta = platform ? RETAILER_ORDERS_URLS[platform] : null;
+  const storeLabel = storeMeta?.label || platform || "retail";
+  const domain = storeMeta?.domain || (platform ? `${platform}.com` : "your store");
+  const loadedForPlatform = platform ? (ordersCountByPlatform.get(platform) || 0) : orders.length;
+  const txDateIso = fmtIsoDay(tx.date);
+  const signedCharge = `${tx.isCredit ? "+" : "-"}$${tx.absAmount.toFixed(2)}`;
+
+  if (platform && loadedForPlatform === 0) {
+    if (enabledSet && enabledSet.size > 0 && !enabledSet.has(platform)) {
+      return {
+        platform,
+        storeMeta,
+        reason: `${storeLabel} connector is turned off in Retailers settings`,
+        failureDetails: `This ${signedCharge} charge (${txDateIso}) matches ${storeLabel}, which is currently disabled. Click Retailers in the header, enable ${storeLabel}, and run Scan receipts.`,
+      };
+    }
+    if (authedSet.has(platform)) {
+      return {
+        platform,
+        storeMeta,
+        reason: `No matching ${storeLabel} receipt found in lookback window`,
+        failureDetails: `Connected to ${storeLabel}, but 0 receipts were returned in your selected lookback window for ${signedCharge} on ${txDateIso}. The order may be on another household account, older than your lookback window, or billed through a separate subscription service.`,
+      };
+    }
+    return {
+      platform,
+      storeMeta,
+      reason: `0 ${storeLabel} receipts loaded — sign in to ${domain} in this browser`,
+      failureDetails: `0 ${storeLabel} receipts were loaded because no active session was detected on ${domain}. Open ${domain} in this browser, sign in, and click Scan receipts.`,
+    };
+  }
+
+  // Inspect compatible loaded receipts (including already-matched or out-of-window orders) to pinpoint why matching failed
+  const compatibleOrders = orders.filter(o => isMerchantCompatible(tx, o));
+  let sameAmountMatch = null;
+  let closestCandidate = null;
+
+  for (const order of compatibleOrders) {
+    const cands = getCandidateAmountsForTx(tx, order);
+    if (cands.length === 0) continue;
+    const hasDates =
+      tx.date && order.orderDate && !isNaN(tx.date.getTime()) && !isNaN(order.orderDate.getTime());
+    const diffDays = hasDates
+      ? (tx.date.getTime() - order.orderDate.getTime()) / (1000 * 60 * 60 * 24)
+      : null;
+
+    for (const amt of cands) {
+      const absDelta = Math.abs(tx.absAmount - amt);
+      if (absDelta <= eps) {
+        const candidate = { order, amt, absDelta, diffDays };
+        if (
+          !sameAmountMatch ||
+          Math.abs(diffDays ?? 999) < Math.abs(sameAmountMatch.diffDays ?? 999)
+        ) {
+          sameAmountMatch = candidate;
+        }
+      }
+      const datePenalty = diffDays !== null ? Math.abs(diffDays) * 0.25 : 20;
+      const rank = absDelta + datePenalty;
+      if (!closestCandidate || rank < closestCandidate.rank) {
+        closestCandidate = {
+          order,
+          amt,
+          absDelta,
+          signedDelta: tx.absAmount - amt,
+          diffDays,
+          rank,
+        };
+      }
+    }
+  }
+
+  if (sameAmountMatch) {
+    const { order, amt, diffDays } = sameAmountMatch;
+    const ordMerchant = order.merchantName || "Order";
+    const ordDateIso = fmtIsoDay(order.orderDate);
+    if (matchedOrderIds.has(order.orderId)) {
+      return {
+        platform,
+        storeMeta,
+        reason: `Matching $${amt.toFixed(2)} receipt #${order.orderId} was already paired with another charge`,
+        failureDetails: `${ordMerchant} #${order.orderId} (${ordDateIso}, $${amt.toFixed(2)}) matches ${signedCharge}, but was already claimed by an earlier $${amt.toFixed(2)} charge. This usually indicates a duplicate bank charge or two identical orders where only one receipt loaded.`,
+      };
+    }
+    if (!isCardCompatible(tx, order)) {
+      const last4 = order.paymentMethod?.last4 || "unknown";
+      return {
+        platform,
+        storeMeta,
+        reason: `Receipt #${order.orderId} ($${amt.toFixed(2)}) paid with card ••${last4}`,
+        failureDetails: `${ordMerchant} #${order.orderId} (${ordDateIso}) matches $${amt.toFixed(2)}, but receipt payment card ••${last4} conflicted with Monarch account "${tx.accountName || tx.description}".`,
+      };
+    }
+    if (diffDays !== null) {
+      const rounded = Math.round(Math.abs(diffDays));
+      const dir = diffDays >= 0 ? "after" : "before";
+      return {
+        platform,
+        storeMeta,
+        reason: `Same-amount receipt #${order.orderId} ($${amt.toFixed(2)}) is ${rounded}d ${dir} order`,
+        failureDetails: `${ordMerchant} #${order.orderId} (${ordDateIso}) has a matching $${amt.toFixed(2)} amount, but the bank charge (${txDateIso}) posted ${rounded} days ${dir} the order date (direct match limit is 14–28 days; near-match limit is 45 days).`,
+      };
+    }
+  }
+
+  if (closestCandidate) {
+    const { order, amt, absDelta, signedDelta, diffDays } = closestCandidate;
+    const ordDateIso = fmtIsoDay(order.orderDate);
+    const sign = signedDelta >= 0 ? "+" : "-";
+    const dayInfo =
+      diffDays !== null ? `, ${Math.round(Math.abs(diffDays))}d apart` : "";
+    if (tx.isCredit) {
+      return {
+        platform,
+        storeMeta,
+        reason: `No refund or item matching +$${tx.absAmount.toFixed(2)} (closest: #${order.orderId} at $${amt.toFixed(2)})`,
+        failureDetails: `Checked ${compatibleOrders.length} ${storeLabel} receipt(s) within 90 days of ${txDateIso}. None had a refund total, order total, or line-item price within ±$${tol.toFixed(2)} of +$${tx.absAmount.toFixed(2)}. Closest receipt was #${order.orderId} (${ordDateIso}) at $${amt.toFixed(2)} (Δ ${sign}$${absDelta.toFixed(2)}${dayInfo}).`,
+      };
+    }
+    return {
+      platform,
+      storeMeta,
+      reason: `No receipt within tolerance (closest: #${order.orderId} at $${amt.toFixed(2)})`,
+      failureDetails: `Checked ${compatibleOrders.length} ${storeLabel} receipt(s). Closest receipt was #${order.orderId} (${ordDateIso}) at $${amt.toFixed(2)} — difference of ${sign}$${absDelta.toFixed(2)} vs ${signedCharge} (${txDateIso}${dayInfo}) exceeded ±$${tol.toFixed(2)} tolerance and could not be solved as a 2–4 shipment split.`,
+    };
+  }
+
+  return {
+    platform,
+    storeMeta,
+    reason: "No matching receipt within 45 days",
+    failureDetails: `Checked ${orders.length} loaded receipt(s), and none matched merchant "${tx.merchant || tx.description || "Retail"}" for ${signedCharge} on ${txDateIso}. If this store is enabled, widen your lookback window or link a receipt manually with Match….`,
+  };
+}
 
 /**
  * Tier 5 (Diagnostic & Manual Review): Closest Near-Matches & Unmatched Charges Inspector.
@@ -671,8 +868,21 @@ export function findClosestCandidates(
   matchedTxIds = new Set(),
   learnedRules = {},
   maxResults = 50,
-  authenticatedPlatforms = null
+  authenticatedPlatforms = null,
+  options = {}
 ) {
+  const tolerance =
+    typeof options === "number"
+      ? options
+      : Number.isFinite(Number(options?.tolerance))
+        ? Number(options.tolerance)
+        : 0.01;
+  const enabledSet =
+    options?.enabledPlatforms instanceof Set
+      ? options.enabledPlatforms
+      : Array.isArray(options?.enabledPlatforms)
+        ? new Set(options.enabledPlatforms)
+        : null;
   const authedSet =
     authenticatedPlatforms instanceof Set
       ? authenticatedPlatforms
@@ -707,22 +917,7 @@ export function findClosestCandidates(
       const diffDays = (tx.date.getTime() - order.orderDate.getTime()) / (1000 * 60 * 60 * 24);
       if (diffDays < -7 || diffDays > 45) continue;
 
-      const cands = [];
-      if (tx.isCredit) {
-        if (order.refundAmount !== null) cands.push(order.refundAmount);
-        if (order.totalAmount !== null) cands.push(order.totalAmount);
-        for (const item of order.items || []) {
-          if (item.totalPrice !== null) cands.push(item.totalPrice);
-          if (item.price !== null) cands.push(item.price);
-        }
-      } else {
-        for (const t of getDirectTargetAmounts(order)) {
-          cands.push(t.amount);
-        }
-        for (const s of order.shipments || []) {
-          if (Number.isFinite(s?.amount) && s.amount > 0) cands.push(s.amount);
-        }
-      }
+      const cands = getCandidateAmountsForTx(tx, order);
       if (cands.length === 0) continue;
 
       for (const targetAmt of cands) {
@@ -754,6 +949,7 @@ export function findClosestCandidates(
         const sign = best.signedDelta >= 0 ? "+" : "-";
         reason = `Δ ${sign}$${Math.abs(best.signedDelta).toFixed(2)} (receipt $${best.targetAmt.toFixed(2)}) · ${dayLabel}`;
       }
+      const failureDetails = buildNearMatchFailureDetails({ tx, best, tolerance });
 
       const category =
         best.order.items?.length > 0
@@ -772,6 +968,7 @@ export function findClosestCandidates(
           notes: note,
           categoryId: category,
           reason,
+          failureDetails,
           updates: [
             new TransactionUpdate({
               transactionId: tx.id,
@@ -783,17 +980,15 @@ export function findClosestCandidates(
         })
       );
     } else {
-      const platform = detectPlatformFromTx(tx);
-      const storeMeta = platform ? RETAILER_ORDERS_URLS[platform] : null;
-      const loadedForPlatform = platform ? (ordersCountByPlatform.get(platform) || 0) : orders.length;
-      let reason = "No matching receipt within 45 days";
-      if (platform && loadedForPlatform === 0) {
-        if (authedSet.has(platform)) {
-          reason = `No matching ${storeMeta?.label || platform} receipt found in lookback window`;
-        } else {
-          reason = `0 ${storeMeta?.label || platform} receipts loaded — sign in to ${platform === "shop_app" ? "shop.com" : `${platform}.com`} in this browser`;
-        }
-      }
+      const diag = diagnoseOrphanCharge({
+        tx,
+        orders,
+        matchedOrderIds,
+        ordersCountByPlatform,
+        authedSet,
+        enabledSet,
+        tolerance,
+      });
       orphanCharges.push({
         id: tx.id,
         date: tx.date ? tx.date.toISOString().split("T")[0] : "",
@@ -807,11 +1002,12 @@ export function findClosestCandidates(
         notes: tx.notes || "",
         tags: Array.isArray(tx.tags) ? [...tx.tags] : [],
         hasSplitTransactions: Boolean(tx.hasSplitTransactions),
-        platform: platform || null,
+        platform: diag.platform || null,
         monarchUrl: `https://app.monarch.com/transactions?transactionId=${encodeURIComponent(tx.id)}`,
-        storeLabel: storeMeta?.label || null,
-        storeUrl: storeMeta?.url || null,
-        reason,
+        storeLabel: diag.storeMeta?.label || null,
+        storeUrl: diag.storeMeta?.url || null,
+        reason: diag.reason,
+        failureDetails: diag.failureDetails,
       });
     }
   }

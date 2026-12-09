@@ -63,6 +63,8 @@ export class AmazonClient {
   constructor() {
     this.baseUrl = "https://www.amazon.com";
     this._preferTabProxy = false;
+    this._autoProxyTabId = null;
+    this._autoProxyTabPromise = null;
   }
 
   _isSigninHtml(url, html) {
@@ -79,54 +81,169 @@ export class AmazonClient {
     );
   }
 
-  async _tryTabProxyFetch(url) {
+  async _hasAuthenticatedCookies() {
     const browserAPI = globalThis.browser || globalThis.chrome;
-    if (!browserAPI?.tabs?.query || !browserAPI?.tabs?.sendMessage) {
-      return null;
+    if (!browserAPI?.cookies?.getAll) return false;
+    const nowMs = Date.now();
+    const isValidAuthCookie = (c) => {
+      if (!c || (c.name !== "at-main" && c.name !== "sess-at-main")) return false;
+      if (c.expirationDate && c.expirationDate * 1000 <= nowMs) return false;
+      const val = String(c.value || "").replace(/^"|"$/g, "").trim();
+      return val.length > 15 && val !== "null" && val !== "deleted";
+    };
+    for (const filter of [{ domain: "amazon.com" }, { url: "https://www.amazon.com/" }]) {
+      try {
+        const cookies = await browserAPI.cookies.getAll(filter);
+        if ((cookies || []).some(isValidAuthCookie)) return true;
+      } catch (e) {
+        logDiag("amazonClient.cookies", e);
+      }
     }
+    return false;
+  }
+
+  async _queryAmazonTabs() {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!browserAPI?.tabs?.query) return [];
     try {
       const tabs = await browserAPI.tabs.query({ url: ["*://www.amazon.com/*", "*://*.amazon.com/*"] });
-      const sortedTabs = (tabs || [])
-        .filter(t => t?.id)
+      return (tabs || [])
+        .filter((t) => t?.id)
         .sort((a, b) => {
+          const aSignin = String(a.url || "").includes("/ap/signin") ? 1 : 0;
+          const bSignin = String(b.url || "").includes("/ap/signin") ? 1 : 0;
+          if (aSignin !== bSignin) return aSignin - bSignin;
           const aOrders = String(a.url || "").includes("/your-orders") ? 0 : 1;
           const bOrders = String(b.url || "").includes("/your-orders") ? 0 : 1;
           return aOrders - bOrders;
         });
-      for (const tab of sortedTabs) {
-        try {
-          const res = await browserAPI.tabs.sendMessage(tab.id, {
-            type: "AMAZON_FETCH_PROXY",
-            url,
-          });
-          if (res?.ok && (res.html || (Array.isArray(res.parsedOrders) && res.parsedOrders.length > 0))) {
-            this._preferTabProxy = true;
-            return {
-              ok: true,
-              html: res.html || "",
-              parsedOrders: Array.isArray(res.parsedOrders) ? res.parsedOrders : null,
-              rawOrderIdHits: res.rawOrderIdHits ?? null,
-              usedLiveDom: Boolean(res.usedLiveDom),
-              via: "tabProxy",
-              redirectedToSignin: false,
-            };
-          }
-          if (res?.redirectedToSignin) {
-            return { ok: false, html: "", parsedOrders: [], via: "tabProxy", redirectedToSignin: true };
-          }
-        } catch (e) { logDiag("amazonClient:99", e); }
+    } catch (e) {
+      logDiag("amazonClient.queryTabs", e);
+      return [];
+    }
+  }
+
+  async _sendProxyMessageWithInject(tabId, url) {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!browserAPI?.tabs?.sendMessage || !tabId) return null;
+    const msg = { type: "AMAZON_FETCH_PROXY", url };
+    try {
+      const res = await browserAPI.tabs.sendMessage(tabId, msg);
+      if (res !== undefined) return res;
+    } catch (firstErr) {
+      if (!browserAPI?.scripting?.executeScript) {
+        logDiag("amazonClient.sendMessage", firstErr);
+        return null;
       }
-    } catch (e) { logDiag("amazonClient:101", e); }
+    }
+    if (browserAPI?.scripting?.executeScript) {
+      try {
+        await browserAPI.scripting.executeScript({
+          target: { tabId },
+          files: ["src/content/amazonProxy.js"],
+        });
+        return await browserAPI.tabs.sendMessage(tabId, msg);
+      } catch (injectErr) {
+        logDiag("amazonClient.injectProxy", injectErr);
+      }
+    }
     return null;
   }
 
-  async _fetchHtmlWithTabFallback(url) {
+  async _ensureAutoProxyTab() {
+    if (this._autoProxyTabPromise) return this._autoProxyTabPromise;
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!browserAPI?.tabs?.create) return null;
+
+    this._autoProxyTabPromise = (async () => {
+      if (!(await this._hasAuthenticatedCookies())) return null;
+      try {
+        const created = await browserAPI.tabs.create({
+          url: `${this.baseUrl}/your-orders/orders`,
+          active: false,
+        });
+        if (!created?.id) return null;
+        this._autoProxyTabId = created.id;
+
+        if (browserAPI.tabs.get && created.status !== "complete") {
+          const deadline = Date.now() + 6000;
+          while (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 200));
+            const current = await browserAPI.tabs.get(created.id).catch((e) => {
+              logDiag("amazonClient.pollAutoTab", e);
+              return null;
+            });
+            if (!current || current.status === "complete") break;
+          }
+        }
+        return created;
+      } catch (e) {
+        logDiag("amazonClient.createAutoTab", e);
+        return null;
+      }
+    })();
+
+    return this._autoProxyTabPromise;
+  }
+
+  async cleanupAutoProxyTab() {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    const tabId = this._autoProxyTabId;
+    this._autoProxyTabId = null;
+    this._autoProxyTabPromise = null;
+    if (tabId != null && browserAPI?.tabs?.remove) {
+      try {
+        await browserAPI.tabs.remove(tabId);
+      } catch (e) {
+        logDiag("amazonClient.removeAutoTab", e);
+      }
+    }
+  }
+
+  async _tryTabProxyFetch(url, { allowAutoTab = true } = {}) {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!browserAPI?.tabs?.query || !browserAPI?.tabs?.sendMessage) {
+      return null;
+    }
+    let sortedTabs = await this._queryAmazonTabs();
+    if (sortedTabs.length === 0 && allowAutoTab) {
+      const autoTab = await this._ensureAutoProxyTab();
+      if (autoTab?.id) {
+        sortedTabs = [autoTab];
+      }
+    }
+
+    for (const tab of sortedTabs) {
+      if (String(tab.url || "").includes("/ap/signin")) {
+        continue;
+      }
+      const res = await this._sendProxyMessageWithInject(tab.id, url);
+      if (res?.ok && (res.html || (Array.isArray(res.parsedOrders) && res.parsedOrders.length > 0))) {
+        this._preferTabProxy = true;
+        return {
+          ok: true,
+          html: res.html || "",
+          parsedOrders: Array.isArray(res.parsedOrders) ? res.parsedOrders : null,
+          rawOrderIdHits: res.rawOrderIdHits ?? null,
+          usedLiveDom: Boolean(res.usedLiveDom),
+          via: "tabProxy",
+          redirectedToSignin: false,
+        };
+      }
+      if (res?.redirectedToSignin) {
+        return { ok: false, html: "", parsedOrders: [], via: "tabProxy", redirectedToSignin: true };
+      }
+    }
+    return null;
+  }
+
+  async _fetchHtmlWithTabFallback(url, { allowAutoTab = true } = {}) {
     let directRedirected = false;
     const isOrdersPage = url.includes("/your-orders/orders") || url.includes("/order-history");
 
     // Once Safari SameSite=Lax tab proxy has succeeded in this session, prefer it first to avoid wasted 65KB sign-in fetches
     if (this._preferTabProxy) {
-      const proxiedFirst = await this._tryTabProxyFetch(url);
+      const proxiedFirst = await this._tryTabProxyFetch(url, { allowAutoTab });
       if (proxiedFirst?.ok) return proxiedFirst;
       if (proxiedFirst?.redirectedToSignin) directRedirected = true;
     }
@@ -152,8 +269,8 @@ export class AmazonClient {
     } catch (e) { logDiag("amazonClient:134", e); }
 
     // Safari strips SameSite=Lax Amazon cookies on cross-origin extension fetch();
-    // proxy through any open https://www.amazon.com/* tab when available.
-    const proxied = await this._tryTabProxyFetch(url);
+    // proxy through any open https://www.amazon.com/* tab (or temporary background tab during scans).
+    const proxied = await this._tryTabProxyFetch(url, { allowAutoTab });
     if (proxied?.ok) return proxied;
     if (proxied?.redirectedToSignin) directRedirected = true;
 
@@ -169,11 +286,30 @@ export class AmazonClient {
    */
   async checkAuthStatus() {
     try {
-      const res = await this._fetchHtmlWithTabFallback(
-        `${this.baseUrl}/gp/your-account/order-history?opt=ab&digitalOrders=1`
-      );
+      // 1. If an open Amazon tab exists, verify directly via tab proxy (auto-injecting amazonProxy.js if needed)
+      const openTabs = await this._queryAmazonTabs();
+      const nonSigninTabs = openTabs.filter((t) => !String(t.url || "").includes("/ap/signin"));
+      if (nonSigninTabs.length > 0) {
+        const proxied = await this._tryTabProxyFetch(`${this.baseUrl}/your-orders/orders`, {
+          allowAutoTab: false,
+        });
+        if (proxied?.ok) return true;
+        if (proxied?.redirectedToSignin) return false;
+      }
+
+      // 2. Check authenticated Amazon session cookies (at-main / sess-at-main) so Safari reports
+      //    Connected accurately even when no amazon.com tab is currently open
+      if (await this._hasAuthenticatedCookies()) {
+        return true;
+      }
+
+      // 3. Fallback direct check when cookies API is unavailable
+      const res = await this._fetchHtmlWithTabFallback(`${this.baseUrl}/your-orders/orders`, {
+        allowAutoTab: false,
+      });
       return Boolean(res.ok);
-    } catch {
+    } catch (e) {
+      logDiag("amazonClient.checkAuthStatus", e);
       return false;
     }
   }

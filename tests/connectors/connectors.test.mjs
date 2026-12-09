@@ -504,3 +504,169 @@ test("ShopAppConnector: authenticates and paginates live shop.com /web/api/order
     globalThis.fetch = origFetch;
   }
 });
+
+test("ShopAppConnector: injects shopPayProxy.js on pre-existing shop.com/orders tab and auto-proxies when 0 tabs open in Safari", async () => {
+  const prevBrowser = globalThis.browser;
+  const origFetch = globalThis.fetch;
+  const recentDate = new Date().toISOString();
+
+  try {
+    // Safari strips SameSite=Lax cookies on extension fetch -> 401 UNAUTHORIZED
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 401,
+      json: async () => ({ deliveriesOrdersList: null, error: "UNAUTHORIZED" }),
+    });
+
+    // Case 1: Pre-existing https://shop.com/orders tab does NOT have shopPayProxy.js loaded yet
+    // (because shop.com is in optional_host_permissions, not manifest content_scripts),
+    // and combined tabs.query({ url: [shop.com, shop.app] }) throws when shop.app is ungranted.
+    const injectedTabs = new Set();
+    const injectedFiles = [];
+    globalThis.browser = {
+      scripting: {
+        executeScript: async ({ target, files }) => {
+          injectedTabs.add(target.tabId);
+          injectedFiles.push(...files);
+        },
+      },
+      tabs: {
+        query: async (q) => {
+          if (Array.isArray(q?.url) && q.url.some((u) => u.includes("shop.app"))) {
+            throw new Error("Missing host permission for *://shop.app/*");
+          }
+          return [{ id: 204, url: "https://shop.com/orders" }];
+        },
+        sendMessage: async (tabId, msg) => {
+          if (!injectedTabs.has(tabId)) {
+            throw new Error("Could not establish connection. Receiving end does not exist.");
+          }
+          assert.equal(msg.type, "SHOP_APP_FETCH_PROXY");
+          return {
+            ok: true,
+            status: 200,
+            origin: "https://shop.com",
+            text: JSON.stringify({
+              deliveriesOrdersList: {
+                nodes: [
+                  {
+                    __typename: "Order",
+                    id: "ord-live-1",
+                    createdAt: recentDate,
+                    displayStatus: "refunded_partially",
+                    shop: { name: "Allbirds" },
+                    totalPriceAfterOfferApplied: { amount: "120.00", currencyCode: "USD" },
+                    effectiveTotalPrice: { amount: "80.00", currencyCode: "USD" },
+                    lineItems: {
+                      nodes: [
+                        { id: "li-1", image: { url: "https://cdn.shopify.com/shoe.png", altText: "Tree Runner" } },
+                      ],
+                    },
+                  },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            }),
+          };
+        },
+      },
+      storage: { local: { set: async () => {} } },
+    };
+
+    const openTabConn = new ShopAppConnector();
+    const openTabAuth = await openTabConn.checkAuthStatus();
+    assert.equal(openTabAuth.authenticated, true);
+    assert.ok(injectedFiles.includes("src/content/shopPayProxy.js"));
+
+    const openTabReceipts = await openTabConn.fetchRecentReceipts({ lookbackDays: 60 });
+    assert.equal(openTabReceipts.length, 1);
+    assert.equal(openTabReceipts[0].merchantName, "Allbirds");
+    assert.equal(openTabReceipts[0].totalAmount, 120);
+    assert.equal(openTabReceipts[0].refundAmount, 40);
+    assert.equal(openTabReceipts[0].lineItems[0].name, "Tree Runner");
+
+    // Case 2: 0 open Shop tabs in Safari, active _shop_app_session cookie present ->
+    // checkAuthStatus detects cookie without opening a tab; fetchRecentReceipts opens & closes background helper tab
+    const autoTabInjected = new Set();
+    let openTabs = [];
+    const createdTabs = [];
+    const removedTabIds = [];
+    globalThis.browser = {
+      cookies: {
+        getAll: async (filter) => {
+          const dom = String(filter?.domain || filter?.url || "");
+          if (dom.includes("shop.com")) {
+            return [
+              { name: "_shop_app_essential", value: "anon" },
+              { name: "_shop_app_session", value: "authenticated-session-token-12345" },
+            ];
+          }
+          return [];
+        },
+      },
+      scripting: {
+        executeScript: async ({ target, files }) => {
+          if (files.includes("src/content/shopPayProxy.js")) {
+            autoTabInjected.add(target.tabId);
+          }
+        },
+      },
+      tabs: {
+        query: async () => [...openTabs],
+        create: async ({ url, active }) => {
+          const tab = { id: 505, url, active, status: "complete" };
+          createdTabs.push(tab);
+          openTabs.push(tab);
+          return tab;
+        },
+        get: async (id) => openTabs.find((t) => t.id === id) || null,
+        remove: async (id) => {
+          removedTabIds.push(id);
+          openTabs = openTabs.filter((t) => t.id !== id);
+        },
+        sendMessage: async (tabId, msg) => {
+          if (!autoTabInjected.has(tabId)) {
+            throw new Error("Could not establish connection. Receiving end does not exist.");
+          }
+          assert.equal(msg.type, "SHOP_APP_FETCH_PROXY");
+          return {
+            ok: true,
+            status: 200,
+            origin: "https://shop.com",
+            text: JSON.stringify({
+              deliveriesOrdersList: {
+                nodes: [
+                  {
+                    __typename: "Order",
+                    id: "ord-cookie-1",
+                    createdAt: recentDate,
+                    shop: { name: "Bombas" },
+                    effectiveTotalPrice: { amount: "44.00", currencyCode: "USD" },
+                    lineItems: { nodes: [{ title: "Merino Sock 4-Pack", quantity: 1 }] },
+                  },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            }),
+          };
+        },
+      },
+      storage: { local: { set: async () => {} } },
+    };
+
+    const zeroTabConn = new ShopAppConnector();
+    const cookieAuth = await zeroTabConn.checkAuthStatus();
+    assert.equal(cookieAuth.authenticated, true);
+    assert.equal(createdTabs.length, 0, "checkAuthStatus must not open a tab when session cookie is found");
+
+    const cookieReceipts = await zeroTabConn.fetchRecentReceipts({ lookbackDays: 60 });
+    assert.equal(cookieReceipts.length, 1);
+    assert.equal(cookieReceipts[0].merchantName, "Bombas");
+    assert.equal(createdTabs.length, 1);
+    assert.equal(createdTabs[0].active, false);
+    assert.deepEqual(removedTabIds, [505], "Temporary background Shop Pay proxy tab must be closed after scan");
+  } finally {
+    globalThis.browser = prevBrowser;
+    globalThis.fetch = origFetch;
+  }
+});

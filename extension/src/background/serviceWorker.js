@@ -15,6 +15,32 @@ const browserAPI = globalThis.browser || globalThis.chrome;
 
 const AUTO_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const MILKWEED_APP_PATH = "src/popup/popup.html";
+const MONARCH_MAIN_SCRIPT_ID = "milkweed-monarch-main-hook";
+
+async function ensureMonarchMainWorldScript() {
+  const scripting = browserAPI?.scripting;
+  if (!scripting?.registerContentScripts) return;
+  try {
+    const existing = await scripting.getRegisteredContentScripts?.({ ids: [MONARCH_MAIN_SCRIPT_ID] });
+    if (Array.isArray(existing) && existing.length > 0) {
+      await scripting.unregisterContentScripts({ ids: [MONARCH_MAIN_SCRIPT_ID] });
+    }
+    await scripting.registerContentScripts([
+      {
+        id: MONARCH_MAIN_SCRIPT_ID,
+        matches: ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"],
+        js: ["src/content/monarchMainHook.js"],
+        runAt: "document_start",
+        world: "MAIN",
+      },
+    ]);
+  } catch (e) {
+    // Browsers without MAIN-world scripting registration fall back to monarchInjector.js
+    logDiag("serviceWorker.registerMainHook", e);
+  }
+}
+
+ensureMonarchMainWorldScript();
 
 export async function openOrFocusMilkweedTab() {
   const api = globalThis.browser || globalThis.chrome || browserAPI;
