@@ -1,10 +1,13 @@
 /**
  * Content Script for www.amazon.com.
- * Uses Safari's native C++ DOMParser inside the authenticated www.amazon.com tab to:
+ * Uses Safari's native C++ DOMParser and same-origin hidden iframes inside the
+ * authenticated www.amazon.com tab to:
  *   1. Attach SameSite=Lax / HttpOnly Amazon session cookies on order & invoice fetches,
- *   2. Extract order cards across both classic and modern CSA/React Amazon layouts,
- *   3. Fall back to the live hydrated tab DOM if an SSR fetch returns an unhydrated shell,
- *   4. Strip bulky <script>/<style>/<svg> tags so Safari IPC payloads stay small and fast.
+ *   2. Extract order cards across classic, 2025 CSA/React, and 2026 `.order-header__header-list-item` layouts,
+ *   3. Hydrate client-rendered `/your-orders/orders?timeFilter=year-YYYY&startIndex=N` pages via
+ *      same-origin hidden iframes (`X-Frame-Options: SAMEORIGIN`) when raw SSR fetch returns an empty shell,
+ *   4. Paginate `/cpe/yourpayments/transactions` across older payment swipe pages,
+ *   5. Strip bulky <script>/<style>/<svg> tags so Safari IPC payloads stay small and fast.
  */
 
 (function initAmazonSameSiteProxy() {
@@ -14,7 +17,16 @@
   const ORDER_ID_RE = /\b(\d{3}-\d{7}-\d{7}|D\d{2}-\d{7}-\d{7})\b/;
   const ORDER_ID_GLOBAL_RE = /\b(\d{3}-\d{7}-\d{7}|D\d{2}-\d{7}-\d{7})\b/g;
   const MONEY_RE = /\$([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})/;
-  const DATE_RE = /\b((?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Za-z]+\s+\d{4}|\d{4}-\d{2}-\d{2})\b/i;
+  const DATE_PATTERN_SRC =
+    "(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\\.?\\s+\\d{1,2},\\s+\\d{4}|\\d{1,2}\\s+[A-Za-z]+\\.?\\s+\\d{4}|\\d{4}-\\d{2}-\\d{2}";
+  const DATE_RE = new RegExp(`\\b(${DATE_PATTERN_SRC})\\b`, "i");
+  const LABELED_ORDER_DATE_RE = new RegExp(
+    `(?:Order\\s+placed|Subscription\\s+charged\\s+on|Ordered(?:\\s+on)?)\\s*:?\\s*(${DATE_PATTERN_SRC})\\b`,
+    "i"
+  );
+  const EXPLICIT_ZERO_ORDERS_RE =
+    /\b0\s+orders\s+placed\s+in\b|you\s+have\s+not\s+placed\s+any\s+orders|haven['’]t\s+placed\s+any\s+orders|no\s+orders\s+placed\s+in|all\s+of\s+your\s+orders\s+have\s+been\s+displayed/i;
+  const HYDRATION_BOX_ID = "milkweed-amz-hydration-box";
 
   function isSigninUrl(url) {
     const raw = String(url || "");
@@ -29,25 +41,127 @@
 
   function isSigninDoc(url, doc, rawHtml) {
     if (isSigninUrl(url)) return true;
-    if (doc) {
-      if (doc.querySelector("form[name='signIn'], #ap_signin_form, input#ap_email, input#ap_email_login, input#ap_password")) {
+    if (doc && typeof doc.querySelector === "function") {
+      if (
+        doc.querySelector(
+          "form[name='signIn'], #ap_signin_form, input#ap_email, input#ap_email_login, input#ap_password"
+        )
+      ) {
         return true;
       }
       return false;
     }
-    const sample = String(rawHtml || "").slice(0, 12000);
-    return sample.includes('name="signIn"') || sample.includes("ap_signin_form") || sample.includes('id="ap_email_login"');
+    const sample = String(rawHtml || "").slice(0, 16000);
+    return (
+      sample.includes('name="signIn"') ||
+      sample.includes("ap_signin_form") ||
+      sample.includes('id="ap_email_login"')
+    );
+  }
+
+  function hasExplicitZeroOrders(doc) {
+    if (!doc) return false;
+    const text = String(doc.body?.textContent || doc.textContent || "");
+    return EXPLICIT_ZERO_ORDERS_RE.test(text);
   }
 
   function parseLabeledMoney(text, labelPattern) {
     if (!text) return null;
-    const re = new RegExp(`${labelPattern}[^$0-9]{0,30}-?\\$([0-9]{1,3}(?:,[0-9]{3})*\\.[0-9]{2})`, "i");
+    const re = new RegExp(`${labelPattern}[^$0-9]{0,35}-?\\$([0-9]{1,3}(?:,[0-9]{3})*\\.[0-9]{2})`, "i");
     const m = String(text).match(re);
     return m ? parseFloat(m[1].replace(/,/g, "")) : null;
   }
 
+  function extractHeaderText(card) {
+    const headerNodes = card.querySelectorAll(
+      ".order-header, .order-info, [data-component='orderHeader'], ul.order-header__header-list, li.order-header__header-list-item, .order-date-invoice-item, [data-component='orderDate'], .yohtmlc-order-total, [data-component='totalPrice']"
+    );
+    if (!headerNodes || headerNodes.length === 0) return "";
+    return Array.from(headerNodes)
+      .map((n) => (n.textContent || "").replace(/\s+/g, " ").trim())
+      .join(" | ");
+  }
+
+  function extractOrderDateStrFromCard(card, cardText) {
+    // 1. Labeled "Order placed" / "Subscription charged on" inside order header elements
+    const headerText = extractHeaderText(card);
+    if (headerText) {
+      const labeledHeaderMatch = headerText.match(LABELED_ORDER_DATE_RE);
+      if (labeledHeaderMatch) return labeledHeaderMatch[1];
+    }
+
+    // 2. Specific date cells (including Amazon's 2026 `li.order-header__header-list-item`)
+    const specificDateNodes = card.querySelectorAll(
+      ".order-date-invoice-item, [data-component='orderDate'], li.order-header__header-list-item, .order-header .a-color-secondary"
+    );
+    for (const el of specificDateNodes || []) {
+      const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+      const labeled = txt.match(LABELED_ORDER_DATE_RE);
+      if (labeled) return labeled[1];
+    }
+    for (const el of specificDateNodes || []) {
+      const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+      if (/ship\s+to|total|order\s*#/i.test(txt) && !/order\s+placed|ordered|charged/i.test(txt)) {
+        continue;
+      }
+      const dm = txt.match(DATE_RE);
+      if (dm) return dm[1];
+    }
+
+    // 3. Labeled order date anywhere in card text
+    const labeledCardMatch = cardText.match(LABELED_ORDER_DATE_RE);
+    if (labeledCardMatch) return labeledCardMatch[1];
+
+    // 4. Header-only unlabeled date fallback (never match inside product titles like "Published May 12, 2015")
+    if (headerText) {
+      const headerDateMatch = headerText.match(DATE_RE);
+      if (headerDateMatch) return headerDateMatch[1];
+    }
+
+    // 5. Last resort: strip product item titles from card text before matching DATE_RE
+    let strippedText = cardText;
+    const itemLinks = card.querySelectorAll(
+      ".yohtmlc-product-title, [data-component='itemTitle'], a[href*='/dp/'], a[href*='/gp/product/']"
+    );
+    for (const link of itemLinks || []) {
+      const t = (link.textContent || "").replace(/\s+/g, " ").trim();
+      if (t.length > 3) {
+        strippedText = strippedText.split(t).join(" ");
+      }
+    }
+    const fallbackMatch = strippedText.match(DATE_RE);
+    return fallbackMatch ? fallbackMatch[1] : null;
+  }
+
+  function extractOrderTotalFromCard(card, cardText) {
+    const headerText = extractHeaderText(card);
+    if (headerText) {
+      const headerLabeled = parseLabeledMoney(headerText, "(?:Total|Order Total|Grand Total)");
+      if (headerLabeled !== null) return headerLabeled;
+    }
+
+    const totalNodes = card.querySelectorAll(
+      ".yohtmlc-order-total, [data-component='totalPrice'], li.order-header__header-list-item, .order-header .a-color-price"
+    );
+    for (const el of totalNodes || []) {
+      const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+      const labeled = parseLabeledMoney(txt, "(?:Total|Order Total|Grand Total)");
+      if (labeled !== null) return labeled;
+    }
+
+    const explicitTotalEl = card.querySelector(
+      ".yohtmlc-order-total, [data-component='totalPrice'], .order-header .a-color-price"
+    );
+    if (explicitTotalEl?.textContent) {
+      const m = explicitTotalEl.textContent.match(MONEY_RE);
+      if (m) return parseFloat(m[1].replace(/,/g, ""));
+    }
+
+    return parseLabeledMoney(cardText, "(?:Total|Order Total|Grand Total)");
+  }
+
   function extractOrdersFromDom(doc) {
-    if (!doc) return [];
+    if (!doc || typeof doc.querySelectorAll !== "function") return [];
     const resultsById = new Map();
 
     // 1. Collect candidate card elements from known selectors + universal Order-ID ancestor climbing
@@ -55,7 +169,7 @@
     const seenEls = new Set();
 
     const knownCards = doc.querySelectorAll(
-      ".order-card, .js-order-card, [data-component='orderCard'], .order, .a-box-group"
+      ".order-card, .js-order-card, [data-component='orderCard'], #orderCard, .order, .a-box-group"
     );
     for (const el of knownCards) {
       if (ORDER_ID_RE.test(el.textContent || "")) {
@@ -67,13 +181,12 @@
     // Universal fallback for newer CSA/React layouts without .order-card / .a-box-group
     if (candidateCards.length === 0) {
       const anchors = doc.querySelectorAll(
-        "a[href*='orderID='], a[href*='orderId='], a[href*='order-details'], bdi, .yohtmlc-order-id"
+        "a[href*='orderID='], a[href*='orderId='], a[href*='orderNumber'], a[href*='order-details'], bdi, .yohtmlc-order-id"
       );
       for (const node of anchors) {
         const idMatch = (node.getAttribute?.("href") || node.textContent || "").match(ORDER_ID_RE);
         if (!idMatch) continue;
-        const oid = idMatch[1];
-        let curr = node.parentElement;
+        let curr = node.parentElement || node.parent;
         let bestCard = null;
         while (curr && curr !== doc.body && curr !== doc.documentElement) {
           const txt = curr.textContent || "";
@@ -85,7 +198,7 @@
           if (MONEY_RE.test(txt) || DATE_RE.test(txt)) {
             bestCard = curr;
           }
-          curr = curr.parentElement;
+          curr = curr.parentElement || curr.parent;
         }
         if (bestCard && !seenEls.has(bestCard)) {
           seenEls.add(bestCard);
@@ -98,16 +211,27 @@
       const cardText = (card.textContent || "").replace(/\s+/g, " ").trim();
       const detailAnchors = Array.from(
         card.querySelectorAll(
-          "a[href*='order-details'], a[href*='order-summary'], a[href*='orderID='], a[href*='orderId=']"
+          "a[href*='order-details'], a[href*='order-summary'], a[href*='orderID='], a[href*='orderId='], a[href*='orderNumber']"
         )
       );
       const bestAnchor =
-        detailAnchors.find(a => {
+        detailAnchors.find((a) => {
           const h = a.getAttribute("href") || "";
           return h && !h.includes("print.html") && !h.includes("/dp/") && !h.includes("/gp/product/");
         }) || detailAnchors[0];
       const linkHref = bestAnchor?.getAttribute("href") || "";
-      const idMatch = linkHref.match(ORDER_ID_RE) || cardText.match(ORDER_ID_RE);
+      const decodedHref = (() => {
+        try {
+          return decodeURIComponent(linkHref);
+        } catch (_) {
+          return linkHref;
+        }
+      })();
+      const dirSpan = card.querySelector(".yohtmlc-order-id span[dir='ltr'], .yohtmlc-order-id span:last-child");
+      const idMatch =
+        decodedHref.match(ORDER_ID_RE) ||
+        (dirSpan?.textContent || "").match(ORDER_ID_RE) ||
+        cardText.match(ORDER_ID_RE);
       if (!idMatch) continue;
       const orderId = idMatch[1];
       if (resultsById.has(orderId)) continue;
@@ -120,52 +244,49 @@
           orderUrl = "";
         }
       }
+      if (!orderUrl) {
+        orderUrl = `https://www.amazon.com/your-orders/order-details?orderID=${encodeURIComponent(orderId)}`;
+      }
 
-      const dateEl = card.querySelector(
-        ".order-date-invoice-item, [data-component='orderDate'], .order-header .a-color-secondary"
-      );
-      const dateMatch = (dateEl?.textContent || "").match(DATE_RE) || cardText.match(DATE_RE);
-      const orderDateStr = dateMatch ? dateMatch[1] : null;
-
-      const totalEl = card.querySelector(
-        ".yohtmlc-order-total, [data-component='totalPrice'], .order-header .a-color-price"
-      );
-      const totalAmount =
-        parseLabeledMoney(cardText, "(?:Total|Order Total|Grand Total)") ??
-        (totalEl?.textContent?.match(MONEY_RE)
-          ? parseFloat(totalEl.textContent.match(MONEY_RE)[1].replace(/,/g, ""))
-          : null);
-
+      const orderDateStr = extractOrderDateStrFromCard(card, cardText);
+      const totalAmount = extractOrderTotalFromCard(card, cardText);
       const giftCardAmount = parseLabeledMoney(cardText, "(?:Gift Card|Gift Certificate|Rewards Points)");
       const tipAmount = parseLabeledMoney(cardText, "(?:Delivery Tip|Driver Tip)");
 
       const items = [];
       const seenTitles = new Set();
       const itemLinks = card.querySelectorAll(
-        ".yohtmlc-product-title, [data-component='itemTitle'] a, [data-component='purchasedItems'] a[href*='/dp/'], [data-component='purchasedItems'] a[href*='/gp/product/'], a[href*='/dp/'], a[href*='/gp/product/']"
+        ".yohtmlc-product-title, [data-component='itemTitle'] a, [data-component='itemTitle'], [data-component='purchasedItems'] a[href*='/dp/'], [data-component='purchasedItems'] a[href*='/gp/product/'], a[href*='/dp/'], a[href*='/gp/product/']"
       );
       for (const link of itemLinks) {
         const title = (link.textContent || "").replace(/\s+/g, " ").trim();
         if (!title || title.length < 2) continue;
-        if (/^(?:buy it again|view your item|write a product review|archive order|order details|invoice)$/i.test(title)) {
+        if (
+          /^(?:buy it again|view your item|write a product review|archive order|order details|view order details|invoice)$/i.test(
+            title
+          )
+        ) {
           continue;
         }
         const key = title.toLowerCase();
         if (seenTitles.has(key)) continue;
         seenTitles.add(key);
 
+        const parentEl = link.parentElement || link.parent;
         const itemContainer =
-          link.closest(".yohtmlc-item, .a-fixed-left-grid, [data-component='purchasedItems']") ||
-          link.parentElement?.parentElement ||
-          link.parentElement;
-        const containerText = (itemContainer?.textContent || "").replace(/\s+/g, " ");
-        const priceEl = itemContainer?.querySelector(
+          (typeof link.closest === "function"
+            ? link.closest(".yohtmlc-item, .a-fixed-left-grid, [data-component='purchasedItems']")
+            : null) ||
+          parentEl?.parentElement ||
+          parentEl?.parent ||
+          parentEl;
+        const priceEl = itemContainer?.querySelector?.(
           ".a-price .a-offscreen, .yohtmlc-item-price, .a-color-price, [data-component='unitPrice']"
         );
         const priceMatch = (priceEl?.textContent || "").match(MONEY_RE);
         const unitPrice = priceMatch ? parseFloat(priceMatch[1].replace(/,/g, "")) : null;
 
-        const qtyEl = itemContainer?.querySelector(".item-view-qty, .product-image-qty, .od-item-view-qty");
+        const qtyEl = itemContainer?.querySelector?.(".item-view-qty, .product-image-qty, .od-item-view-qty");
         const parsedQty = qtyEl ? parseInt(qtyEl.textContent.replace(/[^0-9]/g, ""), 10) : 1;
         const quantity = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 1;
 
@@ -186,18 +307,265 @@
     return Array.from(resultsById.values());
   }
 
+  function getOrCreateHydrationBox() {
+    const hostDoc = globalThis.document;
+    if (!hostDoc?.body || typeof hostDoc.createElement !== "function") return null;
+    let box = typeof hostDoc.getElementById === "function" ? hostDoc.getElementById(HYDRATION_BOX_ID) : null;
+    if (!box) {
+      box = hostDoc.createElement("div");
+      box.setAttribute?.("id", HYDRATION_BOX_ID);
+      if (box.style) {
+        box.style.cssText =
+          "position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:-9999px;top:-9999px;overflow:hidden;";
+      }
+      hostDoc.body.appendChild(box);
+    }
+    return box;
+  }
+
+  function cleanupHydrationBoxIfEmpty() {
+    const hostDoc = globalThis.document;
+    const box = typeof hostDoc?.getElementById === "function" ? hostDoc.getElementById(HYDRATION_BOX_ID) : null;
+    if (box && (!box.children || box.children.length === 0)) {
+      box.remove?.();
+    }
+  }
+
+  /**
+   * Load an Amazon order-history URL inside a hidden same-origin iframe (`X-Frame-Options: SAMEORIGIN`)
+   * so Amazon's client-side CSA/React bundle hydrates the order cards into `iframe.contentDocument`.
+   */
+  async function hydrateOrderPageViaIframe(targetUrl, timeoutMs = 9500) {
+    const box = getOrCreateHydrationBox();
+    if (!box) {
+      return { redirectedToSignin: false, orders: [], explicitZeroOrders: false, hydratedViaIframe: false };
+    }
+
+    const iframe = globalThis.document.createElement("iframe");
+    iframe.setAttribute?.("aria-hidden", "true");
+    if (iframe.style) {
+      iframe.style.cssText = "width:1024px;height:800px;border:0;visibility:hidden;";
+    }
+    box.appendChild(iframe);
+    iframe.src = targetUrl;
+
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+    try {
+      while (Date.now() < deadline) {
+        const elapsed = Date.now() - startedAt;
+        const stepMs = elapsed < 450 ? 45 : 220;
+        await new Promise((r) => setTimeout(r, stepMs));
+
+        let iframeDoc = null;
+        let iframeUrl = "";
+        try {
+          iframeDoc = iframe.contentDocument;
+          iframeUrl = String(iframe.contentWindow?.location?.href || iframeDoc?.URL || "");
+        } catch (_) {
+          // Transient cross-redirect security state
+          continue;
+        }
+        if (!iframeDoc || iframeUrl === "about:blank") continue;
+
+        if (isSigninDoc(iframeUrl, iframeDoc, "")) {
+          return { redirectedToSignin: true, orders: [], explicitZeroOrders: false, hydratedViaIframe: true };
+        }
+
+        const orders = extractOrdersFromDom(iframeDoc);
+        if (orders.length > 0) {
+          // Brief settle tick in case sibling cards in the same React commit are still mounting
+          await new Promise((r) => setTimeout(r, 80));
+          let settledOrders = orders;
+          try {
+            const retry = extractOrdersFromDom(iframe.contentDocument);
+            if (retry.length >= orders.length) settledOrders = retry;
+          } catch (_) {}
+          return {
+            redirectedToSignin: false,
+            orders: settledOrders,
+            explicitZeroOrders: false,
+            hydratedViaIframe: true,
+          };
+        }
+
+        if (iframeDoc.readyState === "complete" && hasExplicitZeroOrders(iframeDoc)) {
+          return { redirectedToSignin: false, orders: [], explicitZeroOrders: true, hydratedViaIframe: true };
+        }
+      }
+    } finally {
+      try {
+        iframe.remove?.();
+      } catch (_) {}
+      cleanupHydrationBoxIfEmpty();
+    }
+
+    return { redirectedToSignin: false, orders: [], explicitZeroOrders: false, hydratedViaIframe: false };
+  }
+
+  function extractPaymentsFromDom(doc) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return [];
+    const entries = [];
+    const seen = new Set();
+
+    // Strategy 1: classic & modern transaction rows
+    const rows = doc.querySelectorAll(
+      ".apx-transaction-line-item-container, [data-testid='transaction-row'], .transactions-line-item, .pmts-portal-component"
+    );
+    for (const row of rows) {
+      const text = (row.textContent || "").replace(/\s+/g, " ").trim();
+      const idMatch = text.match(ORDER_ID_RE);
+      if (!idMatch) continue;
+      const amtMatch =
+        text.match(/([+-])\s*\$([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})/) ||
+        text.match(/\$([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})/);
+      if (!amtMatch) continue;
+      const isRefund = amtMatch[1] === "+" || /refund/i.test(text);
+      const numStr = amtMatch[2] || amtMatch[1];
+      const amount = parseFloat(numStr.replace(/,/g, ""));
+      if (!Number.isFinite(amount)) continue;
+
+      let dateStr = (text.match(DATE_RE) || [])[1] || null;
+      if (!dateStr) {
+        // Check preceding `.transaction-date-container` sibling
+        let container = row.parentElement;
+        while (container && container !== doc.body) {
+          const prev = container.previousElementSibling;
+          const prevMatch = (prev?.textContent || "").match(DATE_RE);
+          if (prevMatch) {
+            dateStr = prevMatch[1];
+            break;
+          }
+          container = container.parentElement;
+        }
+      }
+
+      const cardMatch =
+        text.match(/(Visa|Mastercard|Amex|American Express|Discover|Prime Store Card)[^\d]{0,16}(\d{4})\b/i) ||
+        text.match(/\*{2,4}(\d{4})\b/);
+      const last4 = cardMatch ? cardMatch[cardMatch.length - 1] : null;
+      const cardBrand = cardMatch && cardMatch.length > 2 ? cardMatch[1] : null;
+
+      const dedupeKey = `${idMatch[1]}|${amount}|${isRefund}|${dateStr || ""}|${last4 || ""}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      entries.push({ orderId: idMatch[1], amount, isRefund, dateStr, last4, cardBrand });
+    }
+    return entries;
+  }
+
+  async function hydratePaymentsViaIframe({ maxPages = 12, cutoffMs = 0 } = {}) {
+    const box = getOrCreateHydrationBox();
+    if (!box) return { ok: false, entries: [] };
+
+    const iframe = globalThis.document.createElement("iframe");
+    iframe.setAttribute?.("aria-hidden", "true");
+    if (iframe.style) {
+      iframe.style.cssText = "width:1024px;height:900px;border:0;visibility:hidden;";
+    }
+    box.appendChild(iframe);
+    iframe.src = "https://www.amazon.com/cpe/yourpayments/transactions";
+
+    const collected = new Map();
+    const mergePage = (list) => {
+      let added = 0;
+      let oldestMs = Infinity;
+      for (const item of list) {
+        const key = `${item.orderId}|${item.amount}|${item.isRefund}|${item.dateStr || ""}|${item.last4 || ""}`;
+        if (!collected.has(key)) {
+          collected.set(key, item);
+          added += 1;
+        }
+        if (item.dateStr) {
+          const ms = Date.parse(item.dateStr);
+          if (!isNaN(ms) && ms < oldestMs) oldestMs = ms;
+        }
+      }
+      return { added, oldestMs };
+    };
+
+    try {
+      for (let page = 0; page < maxPages; page++) {
+        // Wait for transactions to hydrate on this page
+        let pageEntries = [];
+        const pollDeadline = Date.now() + 5500;
+        while (Date.now() < pollDeadline) {
+          await new Promise((r) => setTimeout(r, 250));
+          const iframeDoc = iframe.contentDocument;
+          if (!iframeDoc) continue;
+          if (isSigninDoc(String(iframe.contentWindow?.location?.href || ""), iframeDoc, "")) {
+            return { ok: false, redirectedToSignin: true, entries: [] };
+          }
+          pageEntries = extractPaymentsFromDom(iframeDoc);
+          if (pageEntries.length > 0) {
+            await new Promise((r) => setTimeout(r, 150));
+            pageEntries = extractPaymentsFromDom(iframeDoc);
+            break;
+          }
+        }
+        if (pageEntries.length === 0) break;
+        const { added, oldestMs } = mergePage(pageEntries);
+        if (page > 0 && added === 0) break;
+        if (cutoffMs > 0 && oldestMs < cutoffMs) break;
+
+        // Advance via Next button or infinite-scroll trigger
+        const iframeDoc = iframe.contentDocument;
+        if (!iframeDoc) break;
+        const nextBtn =
+          iframeDoc.querySelector(
+            "input[name*='DefaultNextPageNavigationEvent'], [data-testid='next-page'], button[aria-label*='Next' i]"
+          ) ||
+          Array.from(iframeDoc.querySelectorAll("button, a, input[type='submit']")).find((el) => {
+            const label = (el.value || el.textContent || "").replace(/\s+/g, " ").trim();
+            return /^next(?:\s+page)?$/i.test(label) && !el.disabled && el.getAttribute("aria-disabled") !== "true";
+          });
+
+        if (nextBtn && typeof nextBtn.click === "function") {
+          nextBtn.click();
+          await new Promise((r) => setTimeout(r, 550));
+        } else {
+          const txLinks = iframeDoc.querySelectorAll("a[data-testid='transaction-link'], .apx-transaction-line-item-container");
+          const lastLink = txLinks && txLinks.length > 0 ? txLinks[txLinks.length - 1] : null;
+          if (lastLink && typeof lastLink.scrollIntoView === "function") {
+            lastLink.scrollIntoView();
+            await new Promise((r) => setTimeout(r, 650));
+          } else {
+            break;
+          }
+        }
+      }
+      return { ok: true, entries: Array.from(collected.values()) };
+    } finally {
+      try {
+        iframe.remove?.();
+      } catch (_) {}
+      cleanupHydrationBoxIfEmpty();
+    }
+  }
+
   function compactCleanHtml(doc) {
     if (!doc?.body) return "";
     const clone = doc.body.cloneNode(true);
     for (const junk of clone.querySelectorAll("script, style, svg, noscript, iframe, header, nav, footer")) {
-      junk.remove();
+      junk.remove?.();
     }
-    return clone.innerHTML;
+    return clone.innerHTML || "";
   }
 
   browserAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (sender?.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
     if (sender?.tab) return false;
+
+    if (message?.type === "AMAZON_PAYMENTS_HYDRATE") {
+      const p = hydratePaymentsViaIframe({
+        maxPages: Number(message.maxPages) || 12,
+        cutoffMs: Number(message.cutoffMs) || 0,
+      });
+      if (typeof globalThis.browser !== "undefined") return p;
+      p.then((res) => sendResponse?.(res));
+      return true;
+    }
+
     if (message?.type !== "AMAZON_FETCH_PROXY") {
       return false;
     }
@@ -209,10 +577,23 @@
           return { ok: false, status: 400, error: "Invalid Amazon URL" };
         }
 
-        const resp = await fetch(targetUrl, {
-          method: "GET",
+        const method = String(message.method || "GET").toUpperCase();
+        if (method !== "GET" && method !== "POST") {
+          return { ok: false, status: 405, error: "Invalid method" };
+        }
+
+        const fetchOpts = {
+          method,
           credentials: "include",
-        });
+        };
+        if (message.headers && typeof message.headers === "object") {
+          fetchOpts.headers = message.headers;
+        }
+        if (method === "POST" && message.body != null) {
+          fetchOpts.body = String(message.body);
+        }
+
+        const resp = await fetch(targetUrl, fetchOpts);
         const rawHtml = await resp.text();
         const doc = new DOMParser().parseFromString(rawHtml, "text/html");
         const redirectedToSignin = isSigninDoc(resp.url, doc, rawHtml);
@@ -229,34 +610,65 @@
 
         let parsedOrders = [];
         let usedLiveDom = false;
+        let hydratedViaIframe = false;
+        let explicitZeroOrders = false;
         const isOrdersListTarget =
-          targetUrl.includes("/your-orders/orders") || targetUrl.includes("/order-history");
+          method === "GET" &&
+          (targetUrl.includes("/your-orders/orders") || targetUrl.includes("/order-history"));
 
         if (isOrdersListTarget) {
           parsedOrders = extractOrdersFromDom(doc);
-          // If SSR returned a client-rendered shell with 0 cards and this tab is already on Your Orders,
-          // also extract from the live hydrated tab DOM when requesting page 0!
+          explicitZeroOrders = parsedOrders.length === 0 && hasExplicitZeroOrders(doc);
+
           const isFirstPage = !targetUrl.includes("startIndex=") || targetUrl.includes("startIndex=0");
           const onOrdersTab =
             globalThis.location?.pathname?.includes("/your-orders") ||
             globalThis.location?.pathname?.includes("/order-history");
-          // Only reuse the live tab DOM when it shows the same year that was requested
           const yearOf = (u) => {
-            const m = String(u || "").match(/timeFilter=year-(\d{4})/);
+            const m = String(u || "").match(/(?:timeFilter|orderFilter)=year-(\d{4})/);
             return m ? Number(m[1]) : null;
           };
           const requestedYear = yearOf(targetUrl);
           const liveYear = yearOf(globalThis.location?.search);
           const currentYear = new Date().getFullYear();
+          const isDigitalOnly =
+            targetUrl.includes("orderFilter=digital") ||
+            targetUrl.includes("opt=digital") ||
+            targetUrl.includes("digitalOrders=1");
           const sameYear =
-            requestedYear === liveYear ||
-            (requestedYear === null && liveYear === null) ||
-            (liveYear === null && requestedYear === currentYear);
-          if (parsedOrders.length === 0 && isFirstPage && onOrdersTab && sameYear) {
+            !isDigitalOnly &&
+            (requestedYear === liveYear ||
+              (requestedYear === null && liveYear === null) ||
+              (liveYear === null && requestedYear === currentYear));
+
+          if (parsedOrders.length === 0 && !explicitZeroOrders && isFirstPage && onOrdersTab && sameYear) {
             const liveOrders = extractOrdersFromDom(globalThis.document);
             if (liveOrders.length > 0) {
               parsedOrders = liveOrders;
               usedLiveDom = true;
+            }
+          }
+
+          // When raw SSR fetch returned an unhydrated CSA/React shell (e.g. Page 2+ of current year
+          // or ANY page of 2025, 2024, 2023, 2022, 2021), hydrate via a hidden same-origin iframe!
+          if (parsedOrders.length === 0 && !explicitZeroOrders && message.allowIframeHydration !== false) {
+            const iframeRes = await hydrateOrderPageViaIframe(targetUrl);
+            if (iframeRes.redirectedToSignin) {
+              return {
+                ok: false,
+                status: resp.status,
+                finalUrl: targetUrl,
+                redirectedToSignin: true,
+                html: "",
+                parsedOrders: [],
+              };
+            }
+            if (iframeRes.orders.length > 0) {
+              parsedOrders = iframeRes.orders;
+              hydratedViaIframe = true;
+            } else if (iframeRes.explicitZeroOrders) {
+              explicitZeroOrders = true;
+              hydratedViaIframe = true;
             }
           }
         }
@@ -270,6 +682,9 @@
 
         const cleanHtml = paymentsJsonSnippet + compactCleanHtml(doc);
         const rawOrderIdHits = (rawHtml.match(ORDER_ID_GLOBAL_RE) || []).length;
+        const emailMatch = (rawHtml.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi) || []).find(
+          (addr) => !/@(?:[\w.-]+\.)?(?:amazon\.com|amazonsupport\.com|media-amazon\.com|ssl-images-amazon\.com|kindle\.com|example\.com|w3\.org|schema\.org)$/i.test(addr)
+        ) || null;
 
         return {
           ok: resp.ok,
@@ -277,7 +692,10 @@
           finalUrl: resp.url || targetUrl,
           redirectedToSignin: false,
           usedLiveDom,
+          hydratedViaIframe,
+          explicitZeroOrders,
           rawOrderIdHits,
+          accountEmail: emailMatch ? emailMatch.toLowerCase() : null,
           parsedOrders,
           html: cleanHtml,
         };
@@ -293,7 +711,7 @@
     if (typeof globalThis.browser !== "undefined") {
       return runFetch();
     }
-    runFetch().then(res => sendResponse?.(res));
+    runFetch().then((res) => sendResponse?.(res));
     return true;
   });
 })();

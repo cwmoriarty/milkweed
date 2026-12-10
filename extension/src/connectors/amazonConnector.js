@@ -8,6 +8,7 @@ import { BaseConnector } from "./baseConnector.js";
 import { AmazonClient } from "../clients/amazonClient.js";
 import { NormalizedReceipt, NormalizedItem } from "../engine/models.js";
 import { logDiag, throwIfAborted } from "../utils/diag.js";
+import { cacheConnectorEmail, getCachedConnectorEmail } from "../utils/accountEmail.js";
 
 export class AmazonConnector extends BaseConnector {
   constructor() {
@@ -34,9 +35,18 @@ export class AmazonConnector extends BaseConnector {
 
   async checkAuthStatus() {
     const isAuthed = await this.client.checkAuthStatus();
+    if (!isAuthed) {
+      await cacheConnectorEmail(this.id, null);
+      return { authenticated: false };
+    }
+    let email = this.client.lastAccountEmail || (await getCachedConnectorEmail(this.id));
+    if (email) {
+      await cacheConnectorEmail(this.id, email);
+    }
     return {
-      authenticated: isAuthed,
-      userIdentifier: isAuthed ? "Amazon Session" : undefined,
+      authenticated: true,
+      email: email || undefined,
+      userIdentifier: email || "Amazon Session",
     };
   }
 
@@ -51,8 +61,21 @@ export class AmazonConnector extends BaseConnector {
   async _fetchRecentReceiptsInner({ lookbackDays = 60, onProgress = null, signal = null }) {
     const [ordersRes, paymentsRes] = await Promise.allSettled([
       this.client.fetchRecentOrders({ lookbackDays, onProgress, signal }),
-      this.client.fetchPaymentsFeed({ onProgress }),
+      this.client.fetchPaymentsFeed({ lookbackDays, onProgress, signal }),
     ]);
+
+    // Capture and cache signed-in Amazon email once per session while helper/open tab is active
+    try {
+      if (!(await getCachedConnectorEmail(this.id)) && typeof this.client.fetchAccountEmail === "function") {
+        const email = await this.client.fetchAccountEmail({ allowAutoTab: false });
+        if (email) {
+          this.client.lastAccountEmail = email;
+          await cacheConnectorEmail(this.id, email);
+        }
+      }
+    } catch (e) {
+      logDiag("amazonConnector.fetchAccountEmail", e);
+    }
 
     const rawOrders = ordersRes.status === "fulfilled" ? ordersRes.value : [];
     const paymentSwipes = paymentsRes.status === "fulfilled" ? paymentsRes.value : [];
@@ -120,6 +143,7 @@ export class AmazonConnector extends BaseConnector {
     }
 
     // Lazily enrich multi-item or missing-price orders via Amazon's printable order summary
+    const invoiceCap = lookbackDays >= 1095 ? 180 : lookbackDays >= 365 ? 100 : 40;
     const needsInvoice = inWindowOrders
       .filter(
         o =>
@@ -130,12 +154,12 @@ export class AmazonConnector extends BaseConnector {
             o.items.length === 0 ||
             (o.items.length > 1 && o.items.some(i => i.unitPrice === null)))
       )
-      .slice(0, 30);
+      .slice(0, invoiceCap);
 
     const invoiceByOrderId = new Map();
     if (needsInvoice.length > 0) {
       onProgress?.(`Amazon: loading itemized invoice prices for ${needsInvoice.length} multi-item order(s)...`);
-      const concurrency = 4;
+      const concurrency = 6;
       for (let i = 0; i < needsInvoice.length; i += concurrency) {
         throwIfAborted(signal);
         const batch = needsInvoice.slice(i, i + concurrency);

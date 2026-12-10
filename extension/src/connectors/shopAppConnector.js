@@ -7,6 +7,11 @@
 import { BaseConnector } from "./baseConnector.js";
 import { NormalizedReceipt, NormalizedItem } from "../engine/models.js";
 import { logDiag, throwIfAborted, fetchWithTimeout } from "../utils/diag.js";
+import {
+  normalizeAccountEmail,
+  cacheConnectorEmail,
+  getCachedConnectorEmail,
+} from "../utils/accountEmail.js";
 
 const SHOP_ORDERS_GQL = `
   query ShopOrderHistory($first: Int!) {
@@ -446,6 +451,19 @@ export class ShopAppConnector extends BaseConnector {
           Array.isArray(ordersData.results) ||
           ordersData.data != null)
       ) {
+        let email = await getCachedConnectorEmail(this.id);
+        if (!email) {
+          try {
+            const userRes = await this._fetchShopEndpoint("/web/api/user", {
+              headers: { Accept: "application/json" },
+            });
+            const u = userRes?.data?.currentUser || userRes?.data?.user || userRes?.data || null;
+            email = normalizeAccountEmail(u?.email || null);
+            if (email) await cacheConnectorEmail(this.id, email);
+          } catch (e) {
+            logDiag("shopAppConnector.fetchUserEmail", e);
+          }
+        }
         await this._saveDiag({
           authenticated: true,
           probe: "/web/api/orders",
@@ -454,7 +472,11 @@ export class ShopAppConnector extends BaseConnector {
           status: ordersRes.status,
           tabsFound: tabs.length,
         });
-        return { authenticated: true, userIdentifier: "Shop Pay Session" };
+        return {
+          authenticated: true,
+          email: email || undefined,
+          userIdentifier: email || "Shop Pay Session",
+        };
       }
 
       // 2. Secondary Shop web user profile endpoint (GET /web/api/user)
@@ -464,6 +486,8 @@ export class ShopAppConnector extends BaseConnector {
       const userData = userRes.data;
       const userObj = userData?.currentUser || userData?.user || null;
       if (userRes.ok && (userObj?.id || userObj?.email || userData?.email)) {
+        const email = normalizeAccountEmail(userObj?.email || userData?.email) || (await getCachedConnectorEmail(this.id));
+        if (email) await cacheConnectorEmail(this.id, email);
         await this._saveDiag({
           authenticated: true,
           probe: "/web/api/user",
@@ -474,7 +498,8 @@ export class ShopAppConnector extends BaseConnector {
         });
         return {
           authenticated: true,
-          userIdentifier: userObj?.email || userData?.email || "Shop Pay Session",
+          email: email || undefined,
+          userIdentifier: email || "Shop Pay Session",
         };
       }
 
@@ -483,6 +508,7 @@ export class ShopAppConnector extends BaseConnector {
         const cookieOrigin = await this._detectCookieAuthOrigin();
         if (cookieOrigin) {
           this.lastWorkingOrigin = cookieOrigin;
+          const cachedEmail = await getCachedConnectorEmail(this.id);
           await this._saveDiag({
             authenticated: true,
             probe: "cookies",
@@ -490,9 +516,15 @@ export class ShopAppConnector extends BaseConnector {
             origin: cookieOrigin,
             tabsFound: 0,
           });
-          return { authenticated: true, userIdentifier: "Shop Pay Session" };
+          return {
+            authenticated: true,
+            email: cachedEmail || undefined,
+            userIdentifier: cachedEmail || "Shop Pay Session",
+          };
         }
       }
+
+      await cacheConnectorEmail(this.id, null);
 
       await this._saveDiag({
         authenticated: false,
@@ -607,14 +639,41 @@ export class ShopAppConnector extends BaseConnector {
 
     const items = rawItems.map(li => {
       const unitPrice = parseMoney(
-        li.price ?? li.unitPrice ?? li.discountedUnitPrice ?? li.originalUnitPrice ?? li.totalPrice,
+        li.price ??
+          li.unitPrice ??
+          li.discountedUnitPrice ??
+          li.originalUnitPrice ??
+          li.totalPrice ??
+          li.discountedTotalPrice ??
+          li.originalTotalPrice ??
+          li.variant?.price ??
+          li.product?.price ??
+          li.item?.price,
         null
       );
+      const itemName =
+        li.title ||
+        li.name ||
+        li.productTitle ||
+        li.productName ||
+        li.displayName ||
+        li.product?.title ||
+        li.product?.name ||
+        li.variant?.product?.title ||
+        li.variant?.title ||
+        li.merchandise?.product?.title ||
+        li.merchandise?.title ||
+        li.item?.title ||
+        li.item?.name ||
+        li.description ||
+        li.image?.altText ||
+        li.product?.featuredImage?.altText ||
+        "Item";
       return new NormalizedItem({
-        name: li.title || li.name || li.productTitle || li.image?.altText || "Item",
+        name: String(itemName).trim() || "Item",
         quantity: li.quantity || 1,
         unitPrice,
-        itemUrl: li.product_url || li.productUrl || undefined,
+        itemUrl: li.product_url || li.productUrl || li.product?.url || undefined,
       });
     });
 
@@ -651,57 +710,188 @@ export class ShopAppConnector extends BaseConnector {
     });
   }
 
+  _mergeOrdersIntoMap(ordersById, list) {
+    let newlyAdded = 0;
+    for (const o of list || []) {
+      if (!o || typeof o !== "object") continue;
+      const orderKey = String(o.id || o.order_number || o.orderNumber || o.uuid || "");
+      if (!orderKey) continue;
+      const incomingItems = Array.isArray(o._mergedItems) ? o._mergedItems : [];
+
+      if (ordersById.has(orderKey)) {
+        const existing = ordersById.get(orderKey);
+        const existingList = Array.isArray(existing._mergedItems) ? existing._mergedItems : [];
+        const seenItemKeys = new Set(existingList.map(it => it?.id || it?.title || it?.name || it?.productTitle));
+        for (const it of incomingItems) {
+          const k = it?.id || it?.title || it?.name || it?.productTitle;
+          if (!k || !seenItemKeys.has(k)) {
+            existingList.push(it);
+            if (k) seenItemKeys.add(k);
+          }
+        }
+        existing._mergedItems = existingList;
+        if (!existing.shop && o.shop) existing.shop = o.shop;
+        if (!existing.createdAt && o.createdAt) existing.createdAt = o.createdAt;
+        if (!existing.effectiveTotalPrice && o.effectiveTotalPrice) {
+          existing.effectiveTotalPrice = o.effectiveTotalPrice;
+        }
+        if (!existing.totalPriceAfterOfferApplied && o.totalPriceAfterOfferApplied) {
+          existing.totalPriceAfterOfferApplied = o.totalPriceAfterOfferApplied;
+        }
+      } else {
+        ordersById.set(orderKey, {
+          ...o,
+          ...(incomingItems.length > 0 ? { _mergedItems: [...incomingItems] } : {}),
+        });
+        newlyAdded += 1;
+      }
+    }
+    return newlyAdded;
+  }
+
   async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
     const receipts = [];
     const seenIds = new Set();
+    const ordersById = new Map();
     let rawOrders = [];
     let resolvedOrigin = this.baseUrl;
-    const orderLimit = lookbackDays > 1095 ? 500 : lookbackDays > 365 ? 250 : lookbackDays > 90 ? 100 : 50;
+    const orderLimit =
+      lookbackDays >= 1825
+        ? 3000
+        : lookbackDays >= 1095
+          ? 2000
+          : lookbackDays >= 365
+            ? 1200
+            : lookbackDays >= 90
+              ? 500
+              : 250;
+    const maxPagesPerStream = Math.max(40, Math.ceil(orderLimit / 4));
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - lookbackDays);
     this._lastTabProxyError = null;
 
+    const paginateShopStream = async (endpointPath, buildPayload, labelSuffix = "") => {
+      let cursor = null;
+      const seenCursors = new Set();
+      let streamSucceeded = false;
+      let reachedCutoff = false;
+      let rawNodeCount = 0;
+
+      for (let page = 0; page < maxPagesPerStream && ordersById.size < orderLimit; page++) {
+        throwIfAborted(signal);
+        const payload = buildPayload(cursor);
+        const webResp = await this._fetchShopEndpoint(
+          endpointPath,
+          {
+            method: "POST",
+            headers: {
+              Accept: "application/json",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(payload),
+          },
+          { allowAutoTab: true }
+        );
+        if (!webResp.ok || !webResp.data) break;
+        streamSucceeded = true;
+        resolvedOrigin = webResp.origin || resolvedOrigin;
+
+        const rawNodes = webResp.data.deliveriesOrdersList?.nodes;
+        if (Array.isArray(rawNodes)) {
+          rawNodeCount += rawNodes.length;
+        }
+
+        const pageOrders = this._extractOrdersFromPayload(webResp.data);
+        if (pageOrders.length === 0) break;
+        this._mergeOrdersIntoMap(ordersById, pageOrders);
+
+        if ((page + 1) % 5 === 0) {
+          onProgress?.(
+            `Shop Pay: loaded ${ordersById.size} order(s) (page ${page + 1}${labelSuffix})...`
+          );
+        }
+
+        const datedInPage = pageOrders
+          .map((o) => new Date(o.created_at || o.createdAt || o.order_date || NaN))
+          .filter((d) => !isNaN(d.getTime()));
+        // Only stop on date cutoff when EVERY dated order on the page is older than cutoff,
+        // because Shop pins older unfulfilled/active deliveries at the top of page 1.
+        if (datedInPage.length > 0 && datedInPage.every((d) => d < cutoff)) {
+          reachedCutoff = true;
+          break;
+        }
+
+        const pageInfo = webResp.data.deliveriesOrdersList?.pageInfo;
+        const nextCursor = pageInfo?.endCursor;
+        if (!pageInfo?.hasNextPage || !nextCursor || seenCursors.has(nextCursor)) break;
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+      }
+
+      return { succeeded: streamSucceeded, reachedCutoff, rawNodeCount };
+    };
+
     try {
-      // 1. Primary live Shop web endpoint: POST /web/api/orders (with cursor pagination)
+      // 1. Primary live Shop web endpoints:
+      //    - POST /web/api/orders (active + recent overview; server-capped at ~100 nodes / 99 orders)
+      //    - POST /web/api/order-history (full Account Order History feed; paginates unbounded past 100 orders)
       onProgress?.(`Shop Pay: querying /web/api/orders feed (up to ${orderLimit} orders)...`);
       try {
-        let cursor = null;
-        const maxPages = 15;
-        for (let page = 0; page < maxPages && rawOrders.length < orderLimit; page++) {
-          throwIfAborted(signal);
-          const payload = cursor ? { status: "all", after: cursor } : { status: "all" };
-          const webResp = await this._fetchShopEndpoint(
+        const allRes = await paginateShopStream(
+          "/web/api/orders",
+          (cursor) => (cursor ? { status: "all", after: cursor } : { status: "all" }),
+          ""
+        );
+        if (allRes.succeeded && ordersById.size < orderLimit) {
+          await paginateShopStream(
             "/web/api/orders",
-            {
-              method: "POST",
-              headers: {
-                Accept: "application/json",
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify(payload),
-            },
-            { allowAutoTab: true }
+            (cursor) => (cursor ? { status: "archived", after: cursor } : { status: "archived" }),
+            ", archived"
           );
-          if (!webResp.ok || !webResp.data) break;
-          resolvedOrigin = webResp.origin || resolvedOrigin;
-
-          const pageOrders = this._extractOrdersFromPayload(webResp.data);
-          if (pageOrders.length === 0) break;
-          rawOrders.push(...pageOrders);
-
-          const pageInfo = webResp.data.deliveriesOrdersList?.pageInfo;
-          const oldestInPage = pageOrders
-            .map(o => new Date(o.created_at || o.createdAt || o.order_date || 0))
-            .filter(d => !isNaN(d.getTime()))
-            .sort((a, b) => a - b)[0];
-          if (oldestInPage && oldestInPage < cutoff) break;
-          if (!pageInfo?.hasNextPage || !pageInfo?.endCursor) break;
-          cursor = pageInfo.endCursor;
         }
+
+        // When /web/api/orders hits its 100-node (~99-order) server ceiling before reaching cutoff
+        // (or if /web/api/orders was unavailable), continue across /web/api/order-history!
+        const hitOverviewCeiling =
+          allRes.succeeded && !allRes.reachedCutoff && (allRes.rawNodeCount >= 80 || ordersById.size >= 80);
+        if ((!allRes.succeeded || hitOverviewCeiling) && ordersById.size < orderLimit) {
+          if (hitOverviewCeiling) {
+            onProgress?.(
+              `Shop Pay: continuing past ${ordersById.size} recent orders via /web/api/order-history...`
+            );
+          }
+          const histRes = await paginateShopStream(
+            "/web/api/order-history",
+            (cursor) => ({
+              pageSize: "10",
+              archived: "false",
+              locale: "en",
+              ...(cursor ? { after: cursor } : {}),
+            }),
+            ", history"
+          );
+          if (histRes.succeeded && ordersById.size < orderLimit) {
+            await paginateShopStream(
+              "/web/api/order-history",
+              (cursor) => ({
+                pageSize: "10",
+                archived: "true",
+                locale: "en",
+                ...(cursor ? { after: cursor } : {}),
+              }),
+              ", archived history"
+            );
+          }
+        }
+
+        rawOrders = Array.from(ordersById.values());
         if (rawOrders.length > 0) {
-          onProgress?.(`Shop Pay: /web/api/orders returned ${rawOrders.length} order(s).`);
+          onProgress?.(`Shop Pay: loaded ${rawOrders.length} total order(s).`);
         }
-      } catch (e) { logDiag("shopAppConnector:530", e); }
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        logDiag("shopAppConnector:530", e);
+      }
 
       // 2. Fallback to legacy GraphQL endpoint
       if (rawOrders.length === 0) {

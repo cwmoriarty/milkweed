@@ -157,10 +157,19 @@ export function buildRedactedDebugReports(data = {}, lastRetailerChecks = [], us
     lastGqlErrorDiag: data.monarch_gql_diag || null,
     recentErrors: errorsFor(/monarch/i),
   };
+  const redactedChecks = Array.isArray(lastRetailerChecks)
+    ? lastRetailerChecks.map((c) => ({
+        id: c.id,
+        displayName: c.displayName,
+        authenticated: Boolean(c.authenticated),
+        hasEmail: Boolean(c.email),
+        reason: c.reason || null,
+      }))
+    : [];
   const retailerReport = {
     version,
     enabledConnectors: Array.isArray(data.enabled_connectors) ? data.enabled_connectors : ["amazon"],
-    connectorChecks: lastRetailerChecks,
+    connectorChecks: redactedChecks,
     amazonDiag: data.amazon_diag || null,
     shopAppDiag: data.shop_app_diag || null,
     recentErrors: errorsFor(/registry|amazon|target|shop|walmart|costco|connector/i),
@@ -199,10 +208,26 @@ export function renderRetailerStatusRows(containerEl, checks = [], signinUrls = 
 
     const metaSpan = document.createElement("span");
     metaSpan.className = "retailer-status-meta";
-    metaSpan.appendChild(document.createTextNode(statusText));
+    if (item.authenticated && item.email) {
+      const emailSpan = document.createElement("span");
+      emailSpan.className = "retailer-status-email";
+      emailSpan.title = item.email;
+      emailSpan.textContent = item.email;
+      metaSpan.appendChild(emailSpan);
+    } else {
+      metaSpan.appendChild(document.createTextNode(statusText));
+    }
+    if (typeof item.lastScanCount === "number") {
+      const countSpan = document.createElement("span");
+      countSpan.className = "retailer-status-count tabular";
+      countSpan.textContent = `${item.lastScanCount} loaded`;
+      metaSpan.appendChild(countSpan);
+    }
     if (openUrl) {
       metaSpan.appendChild(document.createTextNode(" "));
-      metaSpan.appendChild(createExtLink(openUrl, "Open ↗"));
+      const link = createExtLink(openUrl, "Open ↗", "inline-ext-link", `Open ${item.displayName}`);
+      link.setAttribute("aria-label", `Open ${item.displayName}`);
+      metaSpan.appendChild(link);
     }
 
     row.append(nameSpan, metaSpan);

@@ -328,8 +328,20 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
   return activeScanPromise;
 }
 
+async function restoreBadgeFromStorage() {
+  try {
+    const stored = await browserAPI?.storage?.local?.get?.("last_badge_state");
+    const last = stored?.last_badge_state;
+    if (last && typeof last.count === "number") {
+      setBadge(last.count, last.lookbackDays ?? null);
+    }
+  } catch (e) {
+    logDiag("serviceWorker.restoreBadge", e);
+  }
+}
+
 async function updateBadgeAndMaybeAutoSync() {
-  await updateBadge();
+  await restoreBadgeFromStorage();
   try {
     const data = await browserAPI?.storage?.local?.get([
       "auto_sync_tier1",
@@ -340,6 +352,8 @@ async function updateBadgeAndMaybeAutoSync() {
       "custom_tag",
       "learned_category_rules",
     ]);
+    // Avoid unsolicited background GraphQL polling against api.monarch.com while the user
+    // is browsing Monarch unless background Tier-1 Auto-Sync is explicitly enabled.
     if (!data?.auto_sync_tier1) return;
 
     const lastRun = Number(data.last_auto_sync_at || 0);

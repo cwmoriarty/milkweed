@@ -116,15 +116,30 @@ export class ConnectorRegistry {
     );
 
     const allReceipts = [];
+    const scanCounts = {};
     results.forEach((res, index) => {
+      const connector = active[index];
       if (res.status === "fulfilled" && Array.isArray(res.value)) {
         allReceipts.push(...res.value);
+        scanCounts[connector.id] = { count: res.value.length, scannedAt: Date.now() };
       } else if (!isAbortError(res.reason)) {
-        onProgress?.(`${active[index].displayName}: error — ${res.reason?.message || res.reason}`);
-        logDiag(`registry.${active[index].id}`, res.reason);
-        console.warn(`Connector ${active[index].id} failed:`, res.reason);
+        onProgress?.(`${connector.displayName}: error — ${res.reason?.message || res.reason}`);
+        logDiag(`registry.${connector.id}`, res.reason);
+        console.warn(`Connector ${connector.id} failed:`, res.reason);
       }
     });
+
+    try {
+      const api = getBrowserAPI();
+      if (api?.storage?.local?.get && api?.storage?.local?.set && Object.keys(scanCounts).length > 0) {
+        const existing = await api.storage.local.get("retailer_last_scan_counts");
+        await api.storage.local.set({
+          retailer_last_scan_counts: { ...(existing?.retailer_last_scan_counts || {}), ...scanCounts },
+        });
+      }
+    } catch (e) {
+      logDiag("registry.saveScanCounts", e);
+    }
 
     return allReceipts;
   }

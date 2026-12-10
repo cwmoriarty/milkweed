@@ -30,7 +30,7 @@ import {
   mergeReceiptNoteWithExisting,
 } from "./monarchUtils.js";
 import { sendMonarchTabMessage, buildMonarchHttpError } from "../utils/monarchRecovery.js";
-
+import { sharedMonarchPacer, createShortLivedTxWindowCache } from "../utils/monarchRequestQueue.js";
 
 const GRAPHQL_URL = "https://api.monarch.com/graphql";
 const MAX_TRANSACTIONS_TO_SCAN = 2000;
@@ -42,6 +42,8 @@ export class MonarchClient {
     this.tagCache = new Map();
     this._workingTxVariant = null;
     this._cachedDynamicTxSpec = null;
+    this._pacer = sharedMonarchPacer;
+    this._txWindowCache = createShortLivedTxWindowCache(90_000);
   }
 
   async setToken(token) {
@@ -190,13 +192,17 @@ export class MonarchClient {
         for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
           throwIfAborted(this._signal);
           try {
-            const res = await sendMonarchTabMessage(browserAPI, tab.id, {
-              type: "MONARCH_GQL_PROXY",
-              operationName: resolvedOp,
-              query,
-              variables,
-              authHeader,
-            });
+            const res = await this._pacer.schedule(
+              () =>
+                sendMonarchTabMessage(browserAPI, tab.id, {
+                  type: "MONARCH_GQL_PROXY",
+                  operationName: resolvedOp,
+                  query,
+                  variables,
+                  authHeader,
+                }),
+              { signal: this._signal }
+            );
             proxyLog.attempts.push({
               tabId: tab.id,
               try: attemptIdx + 1,
@@ -207,6 +213,7 @@ export class MonarchClient {
               hadCsrf: res?.hadCsrf ?? null,
             });
             if (res && typeof res.status === "number") {
+              if (res.status === 429) this._pacer.noteRateLimitRetryAfter(res.retryAfter);
               const limitForStatus = res.status === 429 ? maxAttempts : 3;
               if (isTransientHttpStatus(res.status) && attemptIdx < limitForStatus - 1) {
                 await sleepMs(this._retryDelayMs(res.status, attemptIdx, res.retryAfter));
@@ -310,13 +317,24 @@ export class MonarchClient {
       let lastResp = null;
       for (let i = 0; i < maxAttempts; i++) {
         throwIfAborted(this._signal);
-        lastResp = await fetchWithTimeout(GRAPHQL_URL, {
-          method: "POST",
-          credentials: "include",
-          headers,
-          body: JSON.stringify(payload),
-          signal: this._signal || undefined,
-        }, 25_000);
+        lastResp = await this._pacer.schedule(
+          () =>
+            fetchWithTimeout(
+              GRAPHQL_URL,
+              {
+                method: "POST",
+                credentials: "include",
+                headers,
+                body: JSON.stringify(payload),
+                signal: this._signal || undefined,
+              },
+              25_000
+            ),
+          { signal: this._signal }
+        );
+        if (lastResp.status === 429) {
+          this._pacer.noteRateLimitRetryAfter(lastResp.headers?.get?.("retry-after"));
+        }
         const limitForStatus = lastResp.status === 429 ? maxAttempts : 3;
         if (!isTransientHttpStatus(lastResp.status) || i >= limitForStatus - 1) {
           return lastResp;
@@ -774,19 +792,13 @@ export class MonarchClient {
     }
 
     const res = await this._gql(SET_TRANSACTION_TAGS_MUTATION, {
-      input: {
-        transactionId,
-        tagIds: resolvedIds,
-      },
+      input: { transactionId, tagIds: resolvedIds },
     });
     this._throwIfMutationErrors(res?.setTransactionTags, "setTransactionTags");
+    this._txWindowCache.clear();
     return resolvedIds;
   }
 
-  /**
-   * Page through allTransactions (optionally filtered by `search`) until `totalCount` is reached.
-   * Stops at `maxTransactions` and reports `truncated: true` when rows were left unread.
-   */
   async _fetchAllPages({ startDate, endDate, search = "", pageSize = 200, maxTransactions = 25000, signal = null, onPage = null, initialData = null }) {
     const rows = [];
     let offset = 0;
@@ -847,27 +859,13 @@ export class MonarchClient {
     };
 
     await ingestRoot(roots[0], probeData);
-    const remaining = roots.slice(1);
-    // Keep server-side search concurrency at 2 to stay under Monarch's 429 rate limit
-    const concurrency = 2;
-    for (let i = 0; i < remaining.length; i += concurrency) {
+    for (const root of roots.slice(1)) {
       throwIfAborted(signal);
-      await Promise.all(remaining.slice(i, i + concurrency).map(root => ingestRoot(root)));
+      await ingestRoot(root);
     }
     return { rows: Array.from(byId.values()), truncated };
   }
 
-  /**
-   * Fetch untagged retail transactions for reconciliation across supported merchants.
-   * For lookbacks over 90 days, chooses server-side merchant search whenever it needs fewer requests
-   * than paging the whole ledger. Excludes pending, synced, and user-ignored charges.
-   * Sets `this.lastFetchTruncated` when the transaction cap stopped the fetch early.
-   * @param {Object} options
-   * @param {number} [options.daysBack=60]
-   * @param {string[]} [options.merchantPatterns=[]] - Substrings to filter against merchant/plaidName
-   * @param {string[]|Set<string>} [options.ignoredTxIds=null] - Optional ignored transaction IDs
-   * @param {AbortSignal} [options.signal=null] - Cancels pagination and in-flight direct requests
-   */
   async fetchUntaggedRetailTransactions({
     daysBack = 60,
     merchantPatterns = [],
@@ -907,11 +905,13 @@ export class MonarchClient {
 
       onProgress?.(`Monarch: querying transactions from ${startDate} to ${endDate}...`);
 
-      let allResults = null;
-      let truncated = false;
       const searchRoots = computeMinimalSearchRoots(merchantPatterns);
+      const cacheKey = `${startDate}:${endDate}:${maxTransactions}:${searchRoots.join("|")}`;
+      const cachedWin = this._txWindowCache.get(cacheKey);
+      let allResults = cachedWin ? cachedWin.rows : null;
+      let truncated = cachedWin ? cachedWin.truncated : false;
 
-      if (daysBack > 90 && searchRoots.length > 0) {
+      if (!allResults && daysBack > 90 && searchRoots.length > 0) {
         try {
           const countData = await this._fetchTransactionsPageWithRetry({ startDate, endDate, limit: 1, offset: 0 });
           const fullTotal = countData?.allTransactions?.totalCount ?? null;
@@ -956,6 +956,9 @@ export class MonarchClient {
         truncated = res.truncated;
       }
 
+      if (!cachedWin && Array.isArray(allResults)) {
+        this._txWindowCache.set(cacheKey, { rows: allResults, truncated });
+      }
       if (truncated) {
         this.lastFetchTruncated = true;
         onProgress?.(`Warning: stopped at ${maxTransactions.toLocaleString()} Monarch transactions; older charges in this window were not checked.`);
@@ -1017,6 +1020,7 @@ export class MonarchClient {
   }
 
   async _mutateUpdateTransaction(input, finalCategoryId = null) {
+    this._txWindowCache.clear();
     try {
       return await this._gql(UPDATE_TRANSACTION_MUTATION, { input });
     } catch (err) {
@@ -1077,11 +1081,8 @@ export class MonarchClient {
    * @param {Array<{amount: number, categoryId?: string, notes?: string}>} params.splits
    */
   async splitTransaction({ transactionId, splits }) {
-    const input = {
-      transactionId,
-      splitData: splits,
-    };
-    const result = await this._gql(UPDATE_TRANSACTION_SPLIT_MUTATION, { input });
+    this._txWindowCache.clear();
+    const result = await this._gql(UPDATE_TRANSACTION_SPLIT_MUTATION, { input: { transactionId, splitData: splits } });
     this._throwIfMutationErrors(result?.updateTransactionSplit, "updateTransactionSplit");
     return result?.updateTransactionSplit?.transaction;
   }

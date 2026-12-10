@@ -539,6 +539,7 @@ async function checkSessions() {
   // 2. Retailer Sessions
   try {
     const activeConnectors = await registry.getActiveConnectors();
+    const scanCountsMap = (await browserAPI.storage.local.get("retailer_last_scan_counts"))?.retailer_last_scan_counts || {};
     const checks = await Promise.all(
       activeConnectors.map(async (c) => {
         const res = await c.checkAuthStatus();
@@ -546,6 +547,8 @@ async function checkSessions() {
           id: c.id,
           displayName: c.displayName,
           authenticated: Boolean(res?.authenticated),
+          email: res?.email || null,
+          lastScanCount: typeof scanCountsMap[c.id]?.count === "number" ? scanCountsMap[c.id].count : null,
           reason: res?.reason || null,
         };
       })

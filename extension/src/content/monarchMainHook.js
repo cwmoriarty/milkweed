@@ -20,8 +20,10 @@
 
   const STORAGE_KEY_ACCOUNTS_RANGE = "milkweed_accounts_date_range";
   const STORAGE_KEY_PROFILE_ID = "milkweed_monarch_profile_id";
+  const STORAGE_KEY_COOLDOWN_UNTIL = "milkweed_monarch_cooldown_until";
   const CUSTOM_RANGE_SET = new Set(["2Y", "3Y", "5Y", "10Y"]);
   const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  let timeframeModulePatched = false;
 
   const EXTENDED_PRESETS = [
     { display: "2Y", longDisplay: "2 years", longDisplaySingular: "2 year", breakdownDisplay: "Past 2 Years", years: 2 },
@@ -37,6 +39,19 @@
   function isOnAccountsRoute() {
     const path = String(window.location?.pathname || "");
     return path === "/accounts" || path.startsWith("/accounts/");
+  }
+
+  function hasSavedCustomAccountsRange() {
+    try {
+      const saved = window.localStorage?.getItem?.(STORAGE_KEY_ACCOUNTS_RANGE);
+      return Boolean(saved && CUSTOM_RANGE_SET.has(saved));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function shouldExposeExtendedPresets() {
+    return isOnAccountsRoute() || hasSavedCustomAccountsRange();
   }
 
   function formatMonthYearShort(isoDate) {
@@ -78,8 +93,10 @@
   }
 
   function wrapTimeframePresetsModule(origFactory) {
+    timeframeModulePatched = true;
     if (origFactory.__milkweedWrapped) return origFactory;
     const wrapped = function milkweedTimeframeModule(module, exports, wpRequire) {
+      timeframeModulePatched = true;
       const proxyRequire = function (id) {
         return wpRequire(id);
       };
@@ -102,7 +119,7 @@
             if (/['"]breakdown['"]/.test(fnSrc) && /Past Year/i.test(fnSrc)) {
               const wrappedSF = function (chartType) {
                 const base = val.apply(this, arguments);
-                if (!isOnAccountsRoute()) return base;
+                if (!shouldExposeExtendedPresets()) return base;
                 return injectExtendedPresets(base, chartType === "breakdown");
               };
               val.__milkweedExportWrapped = wrappedSF;
@@ -117,7 +134,7 @@
             ) {
               const wrappedFD = function () {
                 const base = val.apply(this, arguments);
-                return isOnAccountsRoute() ? injectExtendedPresets(base, false) : base;
+                return shouldExposeExtendedPresets() ? injectExtendedPresets(base, false) : base;
               };
               val.__milkweedExportWrapped = wrappedFD;
               return wrappedFD;
@@ -130,7 +147,7 @@
                 if (typeof inner !== "function") return inner;
                 return function (snapshots) {
                   const filtered = inner.apply(this, arguments);
-                  if (!isOnAccountsRoute() || !Array.isArray(snapshots) || snapshots.length === 0) {
+                  if (!shouldExposeExtendedPresets() || !Array.isArray(snapshots) || snapshots.length === 0) {
                     return filtered;
                   }
                   if (!Array.isArray(presets) || !Array.isArray(filtered)) return filtered;
@@ -381,6 +398,57 @@
     }
   }
 
+  function isSingleReadOnlyQueryOperation(op) {
+    if (!op || typeof op !== "object" || typeof op.query !== "string") return false;
+    const stripped = op.query.replace(/^(?:\s*#[^\n]*\n|\s)+/, "");
+    if (!stripped) return false;
+    if (/^(?:mutation|subscription)\b/i.test(stripped)) return false;
+    return /^(?:query\b|\{)/i.test(stripped);
+  }
+
+  function isReadOnlyGraphqlPayload(parsedBody, input, init) {
+    if (!parsedBody) return false;
+    // Only retry when request body is replayable (string init.body, not a consumed Request stream)
+    if (!init || typeof init.body !== "string") {
+      if (typeof input !== "string" && input?.bodyUsed) return false;
+    }
+    if (Array.isArray(parsedBody)) {
+      return parsedBody.length > 0 && parsedBody.every(isSingleReadOnlyQueryOperation);
+    }
+    return isSingleReadOnlyQueryOperation(parsedBody);
+  }
+
+  function compute429RetryDelayMs(resp, attemptIndex) {
+    const baseMs =
+      typeof window.__milkweedRetryBaseMs === "number" && window.__milkweedRetryBaseMs >= 0
+        ? window.__milkweedRetryBaseMs
+        : 1600;
+    const fallbackMs = attemptIndex === 0 ? baseMs : Math.round(baseMs * 1.9);
+    try {
+      const headerVal = resp?.headers?.get?.("retry-after");
+      if (headerVal != null && headerVal !== "") {
+        const numericSec = Number(headerVal);
+        if (Number.isFinite(numericSec) && numericSec > 0) {
+          return Math.min(Math.max(Math.round(numericSec * 1000), baseMs), 6000);
+        }
+      }
+    } catch (_) {}
+    return fallbackMs;
+  }
+
+  function broadcastRateLimitCooldown(pauseMs) {
+    if (!(pauseMs > 0)) return;
+    const until = Date.now() + pauseMs;
+    safeSetStorage(STORAGE_KEY_COOLDOWN_UNTIL, until);
+    try {
+      window.dispatchEvent(
+        new CustomEvent("milkweed:rate-limit", {
+          detail: { retryAfterMs: pauseMs, cooldownUntil: until },
+        })
+      );
+    } catch (_) {}
+  }
+
   function installFetchHook() {
     const origFetch = window.fetch;
     if (typeof origFetch !== "function") return;
@@ -396,7 +464,12 @@
         (url.includes("monarch.com") || url.includes("monarchmoney.com") || url.startsWith("/"));
 
       let parsedBody = null;
-      if (isMonarchGraphql && init && typeof init.body === "string" && init.body.startsWith("{")) {
+      if (
+        isMonarchGraphql &&
+        init &&
+        typeof init.body === "string" &&
+        (init.body.startsWith("{") || init.body.startsWith("["))
+      ) {
         try {
           parsedBody = JSON.parse(init.body);
         } catch (_) {
@@ -404,10 +477,14 @@
         }
       }
 
-      const opName = parsedBody?.operationName || "";
+      const opName = !Array.isArray(parsedBody) ? parsedBody?.operationName || "" : "";
 
       // 1. Intercept UpdateDashboardConfig so Earning syncs immediately when user switches Spending's Compare dropdown
-      if (parsedBody && (opName.includes("UpdateDashboardConfig") || String(parsedBody.query || "").includes("updateDashboardConfig"))) {
+      if (
+        parsedBody &&
+        !Array.isArray(parsedBody) &&
+        (opName.includes("UpdateDashboardConfig") || String(parsedBody.query || "").includes("updateDashboardConfig"))
+      ) {
         try {
           const rawInput = parsedBody?.variables?.input;
           const cfg = typeof rawInput === "string" ? JSON.parse(rawInput) : rawInput;
@@ -418,6 +495,7 @@
       // 2. Intercept Common_UpdateNetWorthChartDateRangePreference for custom 2Y/3Y/5Y/10Y presets
       if (
         parsedBody &&
+        !Array.isArray(parsedBody) &&
         (opName === "Common_UpdateNetWorthChartDateRangePreference" ||
           String(parsedBody.query || "").includes("updateNetWorthChartDateRangePreference"))
       ) {
@@ -450,9 +528,25 @@
         }
       }
 
-      const response = await origFetch.apply(this, arguments);
+      let response = await origFetch.apply(this, arguments);
 
-      if (!isMonarchGraphql || !parsedBody) {
+      if (isMonarchGraphql && response && response.status === 429) {
+        const initialPauseMs = compute429RetryDelayMs(response, 0);
+        broadcastRateLimitCooldown(initialPauseMs);
+
+        // Transparently retry read-only GraphQL queries (NEVER mutations) up to 2 times
+        // so Monarch's Apollo Client never drops the page into "Oops! Something went wrong."
+        if (isReadOnlyGraphqlPayload(parsedBody, input, init)) {
+          for (let retryIdx = 0; retryIdx < 2 && response?.status === 429; retryIdx++) {
+            const waitMs = compute429RetryDelayMs(response, retryIdx);
+            broadcastRateLimitCooldown(waitMs);
+            await new Promise((r) => setTimeout(r, waitMs));
+            response = await origFetch.apply(this, arguments);
+          }
+        }
+      }
+
+      if (!isMonarchGraphql || !parsedBody || Array.isArray(parsedBody)) {
         return response;
       }
 
@@ -471,7 +565,7 @@
         } catch (_) {}
       }
 
-      // 4. Rehydrate Common_GetNetWorthChartDateRangePreference if a custom 2Y/3Y/5Y/10Y range is saved
+      // 4. Rehydrate Common_GetNetWorthChartDateRangePreference ONLY when timeframe presets module is patched
       if (
         opName === "Common_GetNetWorthChartDateRangePreference" ||
         String(parsedBody.query || "").includes("netWorthChartDateRange")
@@ -484,7 +578,12 @@
           if (profileId) {
             safeSetStorage(STORAGE_KEY_PROFILE_ID, profileId);
           }
-          if (savedCustom && CUSTOM_RANGE_SET.has(savedCustom) && json?.data?.me?.profile) {
+          if (
+            timeframeModulePatched &&
+            savedCustom &&
+            CUSTOM_RANGE_SET.has(savedCustom) &&
+            json?.data?.me?.profile
+          ) {
             json.data.me.profile.netWorthChartDateRange = savedCustom;
             return new Response(JSON.stringify(json), {
               status: response.status,

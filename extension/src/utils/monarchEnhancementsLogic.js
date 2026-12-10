@@ -329,8 +329,9 @@ function extractDailyIncome(row) {
 function extractDailySpending(row) {
   const raw = Number(row?.summary?.sumExpense);
   if (!Number.isFinite(raw) || raw === 0) return 0;
-  // Monarch returns sumExpense as negative (e.g. -125.40) and negates it (`-sumExpense`)
-  return raw < 0 ? -raw : raw;
+  // Monarch returns sumExpense as negative for purchases (e.g. -125.40) and positive on net-refund days;
+  // Monarch's native `$le` negates `sumExpense` (`-sumExpense`) so net refunds reduce cumulative spending.
+  return -raw;
 }
 
 export const DEFAULT_DASHBOARD_WIDGET_PREFS = Object.freeze({
@@ -768,6 +769,121 @@ export function computeXAxisTicks(mergedData, rawRange) {
   const ticks = [];
   for (let d = 1; d <= total; d += step) {
     ticks.push({ day: d, label: `Day ${d}` });
+  }
+  return ticks;
+}
+
+export const ZOOM_MIN = 1;
+export const ZOOM_MAX = 12;
+
+export function clampZoomFactor(zoom) {
+  const num = Number(zoom);
+  if (!Number.isFinite(num)) return ZOOM_MIN;
+  return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(num * 100) / 100));
+}
+
+/**
+ * Computes the horizontal scroll offset (`scrollLeft`) after changing plot width
+ * so the data point under `anchorViewportX` remains stationary under the cursor/center.
+ */
+export function computeAnchoredScrollLeft({
+  prevScrollLeft = 0,
+  prevPlotWidth = 1,
+  nextPlotWidth = 1,
+  anchorViewportX = 0,
+  viewportWidth = 0,
+} = {}) {
+  const safePrevW = Math.max(1, Number(prevPlotWidth) || 1);
+  const safeNextW = Math.max(1, Number(nextPlotWidth) || 1);
+  const safePrevScroll = Math.max(0, Number(prevScrollLeft) || 0);
+  const safeAnchor = Math.max(0, Number(anchorViewportX) || 0);
+  const frac = Math.min(1, Math.max(0, (safePrevScroll + safeAnchor) / safePrevW));
+  const rawNext = frac * safeNextW - safeAnchor;
+  const maxScroll =
+    viewportWidth > 0 ? Math.max(0, safeNextW - Number(viewportWidth)) : Infinity;
+  return Math.round(Math.min(maxScroll, Math.max(0, rawNext)));
+}
+
+function formatShortDayLabel(isoDate, includeYear = false) {
+  const parts = parseIsoParts(isoDate);
+  if (!parts) return "";
+  const base = `${SHORT_MONTHS[parts.month - 1]} ${parts.day}`;
+  return includeYear ? `${base} '${String(parts.year).slice(-2)}` : base;
+}
+
+/**
+ * Computes X-axis ticks that reveal finer date granularity (all months -> bi-weekly -> weekly -> daily)
+ * as the user zooms into the expanded chart.
+ */
+export function computeZoomAdaptiveXAxisTicks(mergedData, rawRange, zoomFactor = 1) {
+  const zoom = clampZoomFactor(zoomFactor);
+  if (zoom <= 1.05) {
+    return computeXAxisTicks(mergedData, rawRange);
+  }
+  const range = normalizeCompareRange(rawRange);
+  if (!Array.isArray(mergedData) || mergedData.length === 0) return [];
+
+  if (range === COMPARE_RANGES.THIS_WEEK_VS_LAST_WEEK) {
+    return mergedData.map((pt) => {
+      const wd = SHORT_WEEKDAYS_ISO[(pt.day - 1) % 7] || `Day ${pt.day}`;
+      const dateStr = zoom >= 2 ? formatShortDayLabel(pt.date || pt.previousDate, false) : "";
+      return {
+        day: pt.day,
+        label: dateStr ? `${wd} (${dateStr})` : wd,
+      };
+    });
+  }
+
+  const targetTicks = Math.max(6, Math.round(6 * zoom));
+  const total = mergedData.length;
+  const rollingYears = COMPARE_META[range]?.rollingYears || 0;
+  const isYearLike = rollingYears > 0 || range === COMPARE_RANGES.THIS_YEAR_VS_LAST_YEAR;
+
+  if (isYearLike) {
+    const approxStepDays = total / targetTicks;
+    if (approxStepDays >= 24) {
+      const monthStarts = [];
+      let lastKey = null;
+      for (const pt of mergedData) {
+        const iso = pt.date || pt.previousDate;
+        const parts = parseIsoParts(iso);
+        if (!parts) continue;
+        const key = `${parts.year}-${parts.month}`;
+        if (key !== lastKey) {
+          monthStarts.push({
+            day: pt.day,
+            label: rollingYears > 0 ? formatMonthYearShort(iso) : SHORT_MONTHS[parts.month - 1],
+          });
+          lastKey = key;
+        }
+      }
+      if (monthStarts.length <= targetTicks) return monthStarts;
+      const stride = Math.max(1, Math.ceil(monthStarts.length / targetTicks));
+      return monthStarts.filter((_, idx) => idx % stride === 0);
+    }
+
+    const step = Math.max(1, Math.ceil(total / targetTicks));
+    const ticks = [];
+    for (let idx = 0; idx < total; idx += step) {
+      const pt = mergedData[idx];
+      const iso = pt?.date || pt?.previousDate;
+      const label = formatShortDayLabel(iso, rollingYears > 0) || `Day ${pt.day}`;
+      ticks.push({ day: pt.day, label });
+    }
+    return ticks;
+  }
+
+  // Monthly comparison (28..31 days)
+  const step = Math.max(1, Math.ceil(total / targetTicks));
+  const ticks = [];
+  for (let idx = 0; idx < total; idx += step) {
+    const pt = mergedData[idx];
+    const iso = pt?.date || pt?.previousDate;
+    const dateStr = zoom >= 2.5 ? formatShortDayLabel(iso, false) : "";
+    ticks.push({
+      day: pt.day,
+      label: dateStr || `Day ${pt.day}`,
+    });
   }
   return ticks;
 }

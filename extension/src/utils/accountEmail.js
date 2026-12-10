@@ -1,0 +1,148 @@
+/**
+ * Shared helpers for extracting, validating, and caching signed-in retailer
+ * account email addresses without storing or leaking raw secrets.
+ */
+
+import { logDiag } from "./diag.js";
+
+const STORAGE_KEY = "retailer_account_emails";
+const EMAIL_RE = /\b([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})\b/i;
+const STRICT_EMAIL_RE = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i;
+const JWT_RE = /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Z0-9a-z_-]+$/;
+
+const IGNORED_EMAIL_DOMAINS = new Set([
+  "amazon.com",
+  "amazonsupport.com",
+  "marketplace.amazon.com",
+  "media-amazon.com",
+  "ssl-images-amazon.com",
+  "kindle.com",
+  "target.com",
+  "walmart.com",
+  "costco.com",
+  "shopify.com",
+  "shop.app",
+  "shop.com",
+  "example.com",
+  "example.org",
+  "sentry.io",
+  "w3.org",
+  "schema.org",
+]);
+
+/**
+ * Normalize and validate a candidate user email address, rejecting system/placeholder domains.
+ */
+export function normalizeAccountEmail(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  let cleaned = raw.trim().replace(/^["'<(\s]+|["'>)\s,;.]+$/g, "");
+  try {
+    if (cleaned.includes("%40")) {
+      cleaned = decodeURIComponent(cleaned).trim();
+    }
+  } catch (_) {
+    // Keep original if malformed URI sequence
+  }
+  if (!STRICT_EMAIL_RE.test(cleaned)) return null;
+  const lower = cleaned.toLowerCase();
+  const domain = lower.split("@")[1] || "";
+  if (!domain || IGNORED_EMAIL_DOMAINS.has(domain)) return null;
+  for (const blocked of IGNORED_EMAIL_DOMAINS) {
+    if (domain.endsWith(`.${blocked}`)) return null;
+  }
+  if (lower.startsWith("noreply@") || lower.startsWith("no-reply@") || lower.startsWith("donotreply@")) {
+    return null;
+  }
+  return lower;
+}
+
+/**
+ * Find the first valid user email address inside a freeform string or HTML snippet.
+ */
+export function findEmailInText(text) {
+  if (!text || typeof text !== "string") return null;
+  const matches = text.match(new RegExp(EMAIL_RE.source, "gi"));
+  if (!matches) return null;
+  for (const m of matches) {
+    const normalized = normalizeAccountEmail(m);
+    if (normalized) return normalized;
+  }
+  return null;
+}
+
+/**
+ * Decode a JWT payload (without verifying signature) and extract any email claim.
+ */
+export function extractEmailFromJwt(token) {
+  const raw = String(token || "").trim();
+  if (!JWT_RE.test(raw)) return null;
+  try {
+    const b64 = raw.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const jsonStr =
+      typeof atob === "function"
+        ? atob(padded)
+        : typeof Buffer !== "undefined"
+          ? Buffer.from(padded, "base64").toString("utf8")
+          : "";
+    if (!jsonStr) return null;
+    const payload = JSON.parse(jsonStr);
+    const candidates = [
+      payload?.email,
+      Array.isArray(payload?.emails) ? payload.emails[0] : null,
+      payload?.signInNames?.emailAddress,
+      payload?.preferred_username,
+      payload?.upn,
+      payload?.logonId,
+      payload?.username,
+      payload?.sub,
+    ];
+    for (const c of candidates) {
+      const normalized = normalizeAccountEmail(c);
+      if (normalized) return normalized;
+    }
+  } catch (e) {
+    logDiag("accountEmail.extractJwt", e);
+  }
+  return null;
+}
+
+/**
+ * Persist or clear a connector's last-known signed-in email in browser.storage.local.
+ */
+export async function cacheConnectorEmail(connectorId, email) {
+  const browserAPI = globalThis.browser || globalThis.chrome;
+  if (!connectorId || !browserAPI?.storage?.local?.get || !browserAPI?.storage?.local?.set) {
+    return;
+  }
+  const normalized = normalizeAccountEmail(email);
+  try {
+    const data = await browserAPI.storage.local.get(STORAGE_KEY);
+    const map = { ...(data?.[STORAGE_KEY] || {}) };
+    if (normalized) {
+      if (map[connectorId] === normalized) return;
+      map[connectorId] = normalized;
+    } else {
+      if (!(connectorId in map)) return;
+      delete map[connectorId];
+    }
+    await browserAPI.storage.local.set({ [STORAGE_KEY]: map });
+  } catch (e) {
+    logDiag("accountEmail.cache", e);
+  }
+}
+
+/**
+ * Read a connector's cached signed-in email from browser.storage.local.
+ */
+export async function getCachedConnectorEmail(connectorId) {
+  const browserAPI = globalThis.browser || globalThis.chrome;
+  if (!connectorId || !browserAPI?.storage?.local?.get) return null;
+  try {
+    const data = await browserAPI.storage.local.get(STORAGE_KEY);
+    return normalizeAccountEmail(data?.[STORAGE_KEY]?.[connectorId] || null);
+  } catch (e) {
+    logDiag("accountEmail.readCache", e);
+    return null;
+  }
+}

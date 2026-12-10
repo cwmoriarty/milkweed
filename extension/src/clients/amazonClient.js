@@ -7,22 +7,40 @@
 import { AmazonOrder, AmazonItem } from "../engine/models.js";
 import { parseHtmlDocument } from "../utils/htmlParser.js";
 import { logDiag, throwIfAborted, fetchWithTimeout } from "../utils/diag.js";
+import { normalizeAccountEmail, findEmailInText } from "../utils/accountEmail.js";
+
+const DATE_PATTERN_SRC =
+  "(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\\.?\\s+\\d{1,2},\\s+\\d{4}|\\d{1,2}\\s+[A-Za-z]+\\.?\\s+\\d{4}|\\d{4}-\\d{2}-\\d{2}";
+const DATE_RE = new RegExp(`(${DATE_PATTERN_SRC})`, "i");
+const LABELED_ORDER_DATE_RE = new RegExp(
+  `(?:Order\\s+placed|Subscription\\s+charged\\s+on|Ordered(?:\\s+on)?)\\s*:?\\s*(${DATE_PATTERN_SRC})`,
+  "i"
+);
 
 function parseOrderDate(rawText) {
   if (!rawText) return null;
-  const monthMatch = rawText.match(/([A-Za-z]+\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Za-z]+\s+\d{4}|\d{4}-\d{2}-\d{2})/);
-  const candidate = monthMatch ? monthMatch[1] : rawText.trim();
+  const labeledMatch = String(rawText).match(LABELED_ORDER_DATE_RE);
+  const monthMatch = labeledMatch || String(rawText).match(DATE_RE);
+  const candidate = monthMatch ? monthMatch[1] : String(rawText).trim();
   const d = new Date(candidate);
   return isNaN(d.getTime()) ? null : d;
 }
 
 function parseOrderIdFromCard(card) {
-  const link = card.querySelector('a[href*="orderID="]');
-  const href = link?.getAttribute("href") || "";
-  const hrefMatch = href.match(/orderID=([0-9]{3}-[0-9]{7}-[0-9]{7}|D0[0-9]-[0-9]{7}-[0-9]{7})/);
+  const link = card.querySelector('a[href*="orderID="], a[href*="orderId="], a[href*="orderNumber"]');
+  const rawHref = link?.getAttribute("href") || "";
+  let href = rawHref;
+  try {
+    href = decodeURIComponent(rawHref);
+  } catch (e) {
+    logDiag("amazonClient.decodeOrderHref", e);
+  }
+  const hrefMatch = href.match(/(?:orderID=|orderId=|orderNumber=)([0-9]{3}-[0-9]{7}-[0-9]{7}|D0[0-9]-[0-9]{7}-[0-9]{7})/i);
   if (hrefMatch) return hrefMatch[1];
 
-  const orderIdEl = card.querySelector(".yohtmlc-order-id span:last-child, .order-info .value");
+  const orderIdEl = card.querySelector(
+    ".yohtmlc-order-id span[dir='ltr'], .yohtmlc-order-id span:last-child, .order-info .value"
+  );
   const raw = orderIdEl ? orderIdEl.textContent : card.textContent || "";
   const idMatch = raw.match(/([0-9]{3}-[0-9]{7}-[0-9]{7}|D0[0-9]-[0-9]{7}-[0-9]{7})/);
   return idMatch ? idMatch[1] : null;
@@ -135,10 +153,13 @@ export class AmazonClient {
     }
   }
 
-  async _sendProxyMessageWithInject(tabId, url) {
+  async _sendProxyMessageWithInject(tabId, urlOrMsg) {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.tabs?.sendMessage || !tabId) return null;
-    const msg = { type: "AMAZON_FETCH_PROXY", url };
+    const msg =
+      typeof urlOrMsg === "string"
+        ? { type: "AMAZON_FETCH_PROXY", url: urlOrMsg }
+        : urlOrMsg;
     try {
       const res = await browserAPI.tabs.sendMessage(tabId, msg);
       if (res !== undefined) return res;
@@ -212,7 +233,10 @@ export class AmazonClient {
     }
   }
 
-  async _tryTabProxyFetch(url, { allowAutoTab = true } = {}) {
+  async _tryTabProxyFetch(
+    url,
+    { allowAutoTab = true, allowIframeHydration = true, method = "GET", headers = null, body = null } = {}
+  ) {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.tabs?.query || !browserAPI?.tabs?.sendMessage) {
       return null;
@@ -225,12 +249,29 @@ export class AmazonClient {
       }
     }
 
+    const proxyMsg =
+      method === "GET" && !headers && body === null && allowIframeHydration
+        ? url
+        : {
+            type: "AMAZON_FETCH_PROXY",
+            url,
+            ...(method !== "GET" ? { method } : {}),
+            ...(headers ? { headers } : {}),
+            ...(body !== null ? { body } : {}),
+            ...(allowIframeHydration === false ? { allowIframeHydration: false } : {}),
+          };
+
     for (const tab of sortedTabs) {
       if (String(tab.url || "").includes("/ap/signin")) {
         continue;
       }
-      const res = await this._sendProxyMessageWithInject(tab.id, url);
-      if (res?.ok && (res.html || (Array.isArray(res.parsedOrders) && res.parsedOrders.length > 0))) {
+      const res = await this._sendProxyMessageWithInject(tab.id, proxyMsg);
+      if (
+        res?.ok &&
+        (res.html ||
+          res.explicitZeroOrders ||
+          (Array.isArray(res.parsedOrders) && res.parsedOrders.length > 0))
+      ) {
         this._preferTabProxy = true;
         return {
           ok: true,
@@ -238,6 +279,9 @@ export class AmazonClient {
           parsedOrders: Array.isArray(res.parsedOrders) ? res.parsedOrders : null,
           rawOrderIdHits: res.rawOrderIdHits ?? null,
           usedLiveDom: Boolean(res.usedLiveDom),
+          hydratedViaIframe: Boolean(res.hydratedViaIframe),
+          explicitZeroOrders: Boolean(res.explicitZeroOrders),
+          accountEmail: normalizeAccountEmail(res.accountEmail) || null,
           via: "tabProxy",
           redirectedToSignin: false,
         };
@@ -249,20 +293,33 @@ export class AmazonClient {
     return null;
   }
 
-  async _fetchHtmlWithTabFallback(url, { allowAutoTab = true } = {}) {
+  async _fetchHtmlWithTabFallback(
+    url,
+    { allowAutoTab = true, allowIframeHydration = true, method = "GET", headers = null, body = null } = {}
+  ) {
     let directRedirected = false;
-    const isOrdersPage = url.includes("/your-orders/orders") || url.includes("/order-history");
+    const isOrdersPage =
+      method === "GET" && (url.includes("/your-orders/orders") || url.includes("/order-history"));
 
     // Once Safari SameSite=Lax tab proxy has succeeded in this session, prefer it first to avoid wasted 65KB sign-in fetches
     if (this._preferTabProxy) {
-      const proxiedFirst = await this._tryTabProxyFetch(url, { allowAutoTab });
+      const proxiedFirst = await this._tryTabProxyFetch(url, {
+        allowAutoTab,
+        allowIframeHydration,
+        method,
+        headers,
+        body,
+      });
       if (proxiedFirst?.ok) return proxiedFirst;
       if (proxiedFirst?.redirectedToSignin) directRedirected = true;
     }
 
     let directHtmlFallback = null;
     try {
-      const resp = await fetchWithTimeout(url, { credentials: "include" }, 20_000);
+      const fetchOpts = { method, credentials: "include" };
+      if (headers) fetchOpts.headers = headers;
+      if (method === "POST" && body !== null) fetchOpts.body = body;
+      const resp = await fetchWithTimeout(url, fetchOpts, 20_000);
       if (resp.ok && !this._isSigninUrl(resp.url)) {
         const html = await resp.text();
         if (!this._isSigninHtml(resp.url, html)) {
@@ -271,7 +328,7 @@ export class AmazonClient {
           if (!isOrdersPage || hasOrderId) {
             return { ok: true, html, parsedOrders: null, via: "direct", redirectedToSignin: false };
           }
-          // Only trust 0-order HTML when it actually has Amazon's signed-in order history container
+          // Only save 0-order direct HTML as a fallback after tab proxy (which can hydrate CSA/React pages) runs
           if (/your-orders|order-history|yohtmlc|timeFilter|a-box-group/i.test(html)) {
             directHtmlFallback = html;
           }
@@ -285,7 +342,13 @@ export class AmazonClient {
 
     // Safari strips SameSite=Lax Amazon cookies on cross-origin extension fetch();
     // proxy through any open https://www.amazon.com/* tab (or temporary background tab during scans).
-    const proxied = await this._tryTabProxyFetch(url, { allowAutoTab });
+    const proxied = await this._tryTabProxyFetch(url, {
+      allowAutoTab,
+      allowIframeHydration,
+      method,
+      headers,
+      body,
+    });
     if (proxied?.ok) return proxied;
     if (proxied?.redirectedToSignin) directRedirected = true;
 
@@ -294,6 +357,24 @@ export class AmazonClient {
     }
 
     return { ok: false, html: "", parsedOrders: null, via: "none", redirectedToSignin: directRedirected };
+  }
+
+  /**
+   * Fetch the signed-in Amazon account's email address from Amazon's read-only
+   * Communication Preferences Center (`/gp/cpc/homepage`), without triggering re-auth.
+   */
+  async fetchAccountEmail({ allowAutoTab = false } = {}) {
+    try {
+      const res = await this._fetchHtmlWithTabFallback(`${this.baseUrl}/gp/cpc/homepage`, {
+        allowAutoTab,
+        allowIframeHydration: false,
+      });
+      if (!res?.ok) return null;
+      return normalizeAccountEmail(res.accountEmail) || findEmailInText(res.html || "");
+    } catch (e) {
+      logDiag("amazonClient.fetchAccountEmail", e);
+      return null;
+    }
   }
 
   /**
@@ -307,8 +388,12 @@ export class AmazonClient {
       if (nonSigninTabs.length > 0) {
         const proxied = await this._tryTabProxyFetch(`${this.baseUrl}/your-orders/orders`, {
           allowAutoTab: false,
+          allowIframeHydration: false,
         });
-        if (proxied?.ok) return true;
+        if (proxied?.ok) {
+          this.lastAccountEmail = proxied.accountEmail || findEmailInText(proxied.html || "") || this.lastAccountEmail || null;
+          return true;
+        }
         if (proxied?.redirectedToSignin) return false;
       }
 
@@ -321,6 +406,7 @@ export class AmazonClient {
       // 3. Fallback direct check when cookies API is unavailable
       const res = await this._fetchHtmlWithTabFallback(`${this.baseUrl}/your-orders/orders`, {
         allowAutoTab: false,
+        allowIframeHydration: false,
       });
       return Boolean(res.ok);
     } catch (e) {
@@ -357,52 +443,143 @@ export class AmazonClient {
 
     // Kick off Digital Orders (Prime Video, Kindle, Subscriptions) in parallel with physical orders
     const digitalPromise = includeDigital
-      ? this._fetchOrdersPage(`${this.baseUrl}/gp/your-account/order-history?opt=digital`, diag).catch(e => {
-          logDiag("amazonClient.digitalOrders", e);
-          return [];
-        })
+      ? (async () => {
+          const allDigital = [];
+          for (let dPage = 0; dPage < (lookbackDays > 90 ? 10 : 3); dPage++) {
+            const dUrl =
+              dPage === 0
+                ? `${this.baseUrl}/gp/your-account/order-history?opt=digital`
+                : `${this.baseUrl}/gp/your-account/order-history?opt=digital&startIndex=${dPage * 10}`;
+            const batch = await this._fetchOrdersPage(dUrl, diag).catch((e) => {
+              logDiag("amazonClient.digitalOrders", e);
+              return [];
+            });
+            if (batch.length === 0) break;
+            allDigital.push(...batch);
+            const dated = batch.filter((o) => o.orderDate);
+            if (batch.length < 8 || (dated.length > 0 && dated.every((o) => o.orderDate < cutoff))) {
+              break;
+            }
+          }
+          return allDigital;
+        })()
       : Promise.resolve([]);
 
-    // 1. Fetch Physical Orders across relevant years with pagination
-    const maxPagesPerYear = lookbackDays > 90 ? 30 : 6;
-    for (const year of years) {
-      let addedNewInYear = false;
-      for (let page = 0; page < maxPagesPerYear; page++) {
-        throwIfAborted(signal);
-        const startIndex = page * 10;
-        const url = `${this.baseUrl}/your-orders/orders?timeFilter=year-${year}&startIndex=${startIndex}`;
-        let pageOrders = await this._fetchOrdersPage(url, diag);
-        // Fallback on current-year page 0: try default `/your-orders/orders` without timeFilter if year filter returned 0
-        if (pageOrders.length === 0 && page === 0 && year === currentYear && !diag.redirectedToSignin) {
-          pageOrders = await this._fetchOrdersPage(`${this.baseUrl}/your-orders/orders`, diag);
-        }
-        if (pageOrders.length === 0) {
-          if (page === 0) {
-            onProgress?.(
-              diag.redirectedToSignin
-                ? `Amazon ${year}: redirected to sign-in (open amazon.com/your-orders in a tab & sign in).`
-                : `Amazon ${year}: 0 order cards returned on page 1.`
-            );
-          }
-          break;
-        }
-        onProgress?.(`Amazon ${year} page ${page + 1}: parsed ${pageOrders.length} order card(s)${diag.viaTabProxy ? " (via Safari tab proxy)" : ""}...`);
-
-        let reachedCutoff = false;
-        let newOnThisPage = 0;
-        for (const order of pageOrders) {
-          if (order.orderDate && order.orderDate < cutoff) {
-            reachedCutoff = true;
+    const ingestPageOrders = (pageOrders, pageNum, year, state) => {
+      onProgress?.(
+        `Amazon ${year} page ${pageNum + 1}: parsed ${pageOrders.length} order card(s)${diag.viaTabProxy ? " (via Safari tab proxy)" : ""}...`
+      );
+      let datedOnPage = 0;
+      let olderThanCutoffOnPage = 0;
+      let newOnThisPage = 0;
+      for (const order of pageOrders) {
+        if (order.orderDate) {
+          datedOnPage += 1;
+          if (order.orderDate < cutoff) {
+            olderThanCutoffOnPage += 1;
             continue;
           }
-          if (!ordersById.has(order.orderId)) {
-            ordersById.set(order.orderId, order);
-            newOnThisPage++;
-            addedNewInYear = true;
+        }
+        if (!ordersById.has(order.orderId)) {
+          ordersById.set(order.orderId, order);
+          newOnThisPage += 1;
+          state.addedNewInYear = true;
+        }
+      }
+      // Only stop on date cutoff when ALL dated cards on the page are older than cutoff
+      const reachedCutoff = datedOnPage > 0 && olderThanCutoffOnPage === datedOnPage;
+      const loopedDuplicates = pageNum > 0 && newOnThisPage === 0 && state.addedNewInYear;
+      return { reachedCutoff, loopedDuplicates };
+    };
+
+    // 1. Fetch Physical Orders across relevant years with parallel batch pagination
+    const maxPagesPerYear = lookbackDays > 90 ? 60 : 8;
+    for (const year of years) {
+      throwIfAborted(signal);
+      const yearState = { addedNewInYear: false };
+      const url0 = `${this.baseUrl}/your-orders/orders?timeFilter=year-${year}&startIndex=0&language=en_US`;
+      let firstPage = await this._fetchOrdersPageWithMeta(url0, diag);
+
+      // Fallback on current-year page 0: try default `/your-orders/orders` without timeFilter if year filter returned 0
+      if (
+        firstPage.orders.length === 0 &&
+        year === currentYear &&
+        !diag.redirectedToSignin &&
+        !firstPage.explicitZeroOrders
+      ) {
+        firstPage = await this._fetchOrdersPageWithMeta(`${this.baseUrl}/your-orders/orders`, diag);
+      }
+
+      // Dedicated background auto-tab navigation fallback if iframe hydration did not yield cards
+      if (
+        firstPage.orders.length === 0 &&
+        !diag.redirectedToSignin &&
+        !firstPage.explicitZeroOrders &&
+        this._autoProxyTabId != null &&
+        browserAPI?.tabs?.update
+      ) {
+        try {
+          await browserAPI.tabs.update(this._autoProxyTabId, { url: url0 });
+          if (browserAPI.tabs.get) {
+            const deadline = Date.now() + 5000;
+            while (Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 200));
+              const cur = await browserAPI.tabs.get(this._autoProxyTabId).catch(() => null);
+              if (!cur || cur.status === "complete") break;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 450));
+          firstPage = await this._fetchOrdersPageWithMeta(url0, diag);
+        } catch (e) {
+          logDiag("amazonClient.autoTabNavigate", e);
+        }
+      }
+
+      if (firstPage.orders.length === 0) {
+        onProgress?.(
+          diag.redirectedToSignin
+            ? `Amazon ${year}: redirected to sign-in (open amazon.com/your-orders in a tab & sign in).`
+            : `Amazon ${year}: 0 order cards returned on page 1.`
+        );
+        if (diag.redirectedToSignin) break;
+        continue;
+      }
+
+      const firstStatus = ingestPageOrders(firstPage.orders, 0, year, yearState);
+      if (firstStatus.reachedCutoff) continue;
+
+      const batchSize = firstPage.orders.length >= 8 ? 3 : 1;
+      let nextPage = 1;
+      while (nextPage < maxPagesPerYear) {
+        throwIfAborted(signal);
+        const pageNums = [];
+        for (let b = 0; b < batchSize && nextPage < maxPagesPerYear; b++, nextPage++) {
+          pageNums.push(nextPage);
+        }
+        const batchResults = await Promise.all(
+          pageNums.map((p) => {
+            const pUrl = `${this.baseUrl}/your-orders/orders?timeFilter=year-${year}&startIndex=${p * 10}&language=en_US`;
+            return this._fetchOrdersPageWithMeta(pUrl, diag);
+          })
+        );
+
+        let lastNonEmptyIdx = -1;
+        for (let i = 0; i < batchResults.length; i++) {
+          if (batchResults[i].orders.length > 0) lastNonEmptyIdx = i;
+        }
+        if (lastNonEmptyIdx === -1) break;
+
+        let stopYear = false;
+        for (let i = 0; i <= lastNonEmptyIdx; i++) {
+          const pOrders = batchResults[i].orders;
+          if (pOrders.length === 0) continue;
+          const status = ingestPageOrders(pOrders, pageNums[i], year, yearState);
+          if (status.reachedCutoff || status.loopedDuplicates) {
+            stopYear = true;
+            break;
           }
         }
-        // Stop paging this year if we reached cutoff or Amazon looped back to duplicate cards
-        if (reachedCutoff || (page > 0 && newOnThisPage === 0 && addedNewInYear)) break;
+        if (stopYear || lastNonEmptyIdx < batchResults.length - 1) break;
       }
     }
 
@@ -421,23 +598,29 @@ export class AmazonClient {
   }
 
   async _fetchOrdersPage(url, diag = null) {
-    const orders = [];
+    const res = await this._fetchOrdersPageWithMeta(url, diag);
+    return res.orders;
+  }
+
+  async _fetchOrdersPageWithMeta(url, diag = null) {
+    const empty = { orders: [], explicitZeroOrders: false };
     try {
       if (diag) diag.pagesChecked++;
       const res = await this._fetchHtmlWithTabFallback(url);
       if (diag && res.via === "tabProxy") diag.viaTabProxy = true;
       if (diag && res.redirectedToSignin) diag.redirectedToSignin = true;
       if (diag && res.usedLiveDom) diag.usedLiveDom = true;
+      if (diag && res.hydratedViaIframe) diag.hydratedViaIframe = true;
       if (diag && typeof res.rawOrderIdHits === "number") {
         diag.rawOrderIdHits = (diag.rawOrderIdHits || 0) + res.rawOrderIdHits;
       }
-      if (!res.ok) return orders;
+      if (!res.ok) return empty;
 
       // Prefer native C++ DOMParser extraction performed directly inside amazonProxy.js when available
       if (Array.isArray(res.parsedOrders) && res.parsedOrders.length > 0) {
-        return res.parsedOrders.map(raw => {
+        const orders = res.parsedOrders.map((raw) => {
           const items = (raw.items || []).map(
-            it => new AmazonItem({ title: it.title, price: it.unitPrice ?? it.price, quantity: it.quantity || 1 })
+            (it) => new AmazonItem({ title: it.title, price: it.unitPrice ?? it.price, quantity: it.quantity || 1 })
           );
           if (items.length === 1 && items[0].price === null && raw.totalAmount !== null) {
             items[0].price = raw.totalAmount;
@@ -453,13 +636,20 @@ export class AmazonClient {
             items,
           });
         });
+        return { orders, explicitZeroOrders: false };
       }
 
-      if (!res.html) return orders;
-      return this._parseOrdersHtml(res.html);
+      if (!res.html) {
+        return { orders: [], explicitZeroOrders: Boolean(res.explicitZeroOrders) };
+      }
+      const parsed = this._parseOrdersHtml(res.html);
+      const explicitZero =
+        Boolean(res.explicitZeroOrders) ||
+        (parsed.length === 0 && /\b0\s+orders\s+placed\s+in\b|have\s+not\s+placed\s+any\s+orders/i.test(res.html));
+      return { orders: parsed, explicitZeroOrders: explicitZero };
     } catch (e) {
       console.error("Error fetching Amazon orders:", e);
-      return orders;
+      return empty;
     }
   }
 
@@ -477,11 +667,34 @@ export class AmazonClient {
       if (!orderId) continue;
 
       const cardText = card.textContent || "";
-      const dateEl = card.querySelector(".order-date-invoice-item span:last-child, .order-info .order-date-invoice-item, .a-color-secondary");
-      const orderDate = parseOrderDate(dateEl?.textContent || cardText);
+      const headerEls = card.querySelectorAll(
+        ".order-header, .order-info, li.order-header__header-list-item, .order-date-invoice-item, [data-component='orderDate']"
+      );
+      const headerText =
+        headerEls && headerEls.length > 0
+          ? Array.from(headerEls)
+              .map((n) => n.textContent || "")
+              .join(" | ")
+          : "";
+      const dateEl = card.querySelector(
+        ".order-date-invoice-item span:last-child, .order-info .order-date-invoice-item, [data-component='orderDate']"
+      );
+      let strippedCardText = cardText;
+      for (const itemLink of card.querySelectorAll(".yohtmlc-product-title, a[href*='/dp/'], a[href*='/gp/product/']") || []) {
+        const t = (itemLink.textContent || "").trim();
+        if (t.length > 3) strippedCardText = strippedCardText.split(t).join(" ");
+      }
+      const orderDate =
+        parseOrderDate(headerText) ||
+        parseOrderDate(dateEl?.textContent) ||
+        parseOrderDate(strippedCardText);
 
-      const totalEl = card.querySelector(".yohtmlc-order-total span.value, .order-info .yohtmlc-order-total, .a-color-price");
-      const totalAmount = parseMoney(totalEl?.textContent || cardText);
+      const totalEl = card.querySelector(
+        ".yohtmlc-order-total span.value, .order-info .yohtmlc-order-total, [data-component='totalPrice']"
+      );
+      const totalAmount =
+        parseLabeledAmount(headerText || cardText, "(?:Total|Order\\s+Total|Grand\\s+Total)") ??
+        parseMoney(totalEl?.textContent || headerText || cardText);
 
       const giftCardAmount = parseLabeledAmount(cardText, "(?:Gift Card|Gift Certificate|Rewards Points)");
       const tipAmount = parseLabeledAmount(cardText, "(?:Delivery Tip|Driver Tip|Tip)");
@@ -534,24 +747,151 @@ export class AmazonClient {
     return orders;
   }
 
+  _extractPaymentsNextForm(html) {
+    if (!html) return null;
+    const doc = parseHtmlDocument(html);
+    const forms = doc.querySelectorAll("form");
+    for (const form of forms || []) {
+      const stateInput = form.querySelector("input[name='ppw-widgetState']");
+      const nextSubmit =
+        form.querySelector("input[name*='DefaultNextPageNavigationEvent'], button[name*='DefaultNextPageNavigationEvent']") ||
+        form.querySelector("input[name*='NextPage'], button[name*='NextPage']");
+      if (!stateInput || !nextSubmit) continue;
+
+      const params = new URLSearchParams();
+      for (const inp of form.querySelectorAll("input") || []) {
+        const type = String(inp.getAttribute("type") || "").toLowerCase();
+        const name = inp.getAttribute("name");
+        if (!name) continue;
+        if (type === "hidden") {
+          params.set(name, inp.getAttribute("value") || "");
+        }
+      }
+      const submitName = nextSubmit.getAttribute("name");
+      if (submitName) {
+        params.set(submitName, nextSubmit.getAttribute("value") || "Next Page");
+      }
+      const rawAction = form.getAttribute("action") || "/cpe/yourpayments/transactions";
+      let actionUrl = `${this.baseUrl}/cpe/yourpayments/transactions`;
+      try {
+        actionUrl = new URL(rawAction, this.baseUrl).href;
+      } catch (e) {
+        logDiag("amazonClient.paymentsFormAction", e);
+      }
+      if (!actionUrl.startsWith("https://www.amazon.com/")) {
+        actionUrl = `${this.baseUrl}/cpe/yourpayments/transactions`;
+      }
+      return { actionUrl, body: params.toString(), stateToken: stateInput.getAttribute("value") || "" };
+    }
+    return null;
+  }
+
   /**
    * Fetch Amazon payments transactions feed (/cpe/yourpayments/transactions)
-   * to deterministically map per-shipment card charges and gift-card net charges to order IDs.
+   * across multiple pages to map per-shipment card charges and gift-card net charges to order IDs.
    * @returns {Promise<Array<{orderId: string, amount: number, isRefund: boolean, date: Date|null, last4: string|null, cardBrand: string|null}>>}
    */
-  async fetchPaymentsFeed({ onProgress = null } = {}) {
+  async fetchPaymentsFeed({ lookbackDays = 60, onProgress = null, signal = null } = {}) {
     try {
       onProgress?.("Amazon: fetching payment transactions feed (/cpe/yourpayments/transactions)...");
-      const res = await this._fetchHtmlWithTabFallback(`${this.baseUrl}/cpe/yourpayments/transactions`);
+      const paymentsUrl = `${this.baseUrl}/cpe/yourpayments/transactions`;
+      const cutoff = new Date();
+      cutoff.setDate(cutoff.getDate() - (lookbackDays + 14));
+      const maxPages = lookbackDays >= 1095 ? 30 : lookbackDays >= 365 ? 18 : 6;
+
+      const collected = new Map();
+      const mergeEntries = (list) => {
+        let added = 0;
+        let datedCount = 0;
+        let olderCount = 0;
+        for (const entry of list || []) {
+          const dateKey =
+            entry.date instanceof Date && !isNaN(entry.date.getTime())
+              ? entry.date.toISOString().slice(0, 10)
+              : "";
+          if (entry.date instanceof Date && !isNaN(entry.date.getTime())) {
+            datedCount += 1;
+            if (entry.date < cutoff) olderCount += 1;
+          }
+          const key = `${entry.orderId}|${entry.amount}|${entry.isRefund}|${dateKey}|${entry.last4 || ""}`;
+          if (!collected.has(key)) {
+            collected.set(key, entry);
+            added += 1;
+          }
+        }
+        return { added, reachedCutoff: datedCount > 0 && olderCount === datedCount };
+      };
+
+      let res = await this._fetchHtmlWithTabFallback(paymentsUrl, { allowIframeHydration: false });
       if (!res.ok || !res.html) {
         onProgress?.("Amazon: payment transactions feed unavailable or signed out (continuing with order cards).");
         return [];
       }
 
-      const parsed = this._parsePaymentsFeedHtml(res.html);
-      onProgress?.(`Amazon: parsed ${parsed.length} payment swipe/refund entries.`);
-      return parsed;
+      const seenStates = new Set();
+      let hadNextForm = false;
+      for (let page = 0; page < maxPages; page++) {
+        throwIfAborted(signal);
+        const pageEntries = this._parsePaymentsFeedHtml(res.html);
+        if (pageEntries.length === 0) break;
+        const { added, reachedCutoff } = mergeEntries(pageEntries);
+        if ((page > 0 && added === 0) || reachedCutoff) break;
+
+        const nextForm = this._extractPaymentsNextForm(res.html);
+        if (!nextForm || (nextForm.stateToken && seenStates.has(nextForm.stateToken))) {
+          break;
+        }
+        hadNextForm = true;
+        if (nextForm.stateToken) seenStates.add(nextForm.stateToken);
+
+        res = await this._fetchHtmlWithTabFallback(nextForm.actionUrl, {
+          allowIframeHydration: false,
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: nextForm.body,
+        });
+        if (!res.ok || !res.html) break;
+      }
+
+      // If modern React payments portal returned a full first page (~20 entries) with no SSR Next-Page form
+      // and hasn't reached cutoff yet, paginate via same-origin iframe in the open/helper Amazon tab.
+      const currentList = Array.from(collected.values());
+      const anyNewerThanCutoff = currentList.some((e) => !e.date || e.date >= cutoff);
+      const allNewerThanCutoff =
+        currentList.length >= 18 && currentList.every((e) => !e.date || e.date >= cutoff);
+      if (!hadNextForm && lookbackDays > 30 && allNewerThanCutoff && anyNewerThanCutoff) {
+        let tabs = await this._queryAmazonTabs();
+        if (tabs.length === 0) {
+          const autoTab = await this._ensureAutoProxyTab();
+          if (autoTab?.id) tabs = [autoTab];
+        }
+        for (const tab of tabs) {
+          if (String(tab.url || "").includes("/ap/signin")) continue;
+          const hydrated = await this._sendProxyMessageWithInject(tab.id, {
+            type: "AMAZON_PAYMENTS_HYDRATE",
+            maxPages,
+            cutoffMs: cutoff.getTime(),
+          });
+          if (hydrated?.ok && Array.isArray(hydrated.entries) && hydrated.entries.length > 0) {
+            const normalized = hydrated.entries.map((e) => ({
+              orderId: e.orderId,
+              amount: e.amount,
+              isRefund: Boolean(e.isRefund),
+              date: parseOrderDate(e.dateStr),
+              last4: e.last4 || null,
+              cardBrand: e.cardBrand || null,
+            }));
+            mergeEntries(normalized);
+            break;
+          }
+        }
+      }
+
+      const finalEntries = Array.from(collected.values());
+      onProgress?.(`Amazon: parsed ${finalEntries.length} payment swipe/refund entries.`);
+      return finalEntries;
     } catch (e) {
+      if (signal?.aborted) throw e;
       console.warn("Could not parse payments transactions feed:", e);
       return [];
     }

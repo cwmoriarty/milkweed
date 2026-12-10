@@ -21,6 +21,11 @@ import {
   computeNiceYAxisTicks,
   computeNiceSymmetricYAxisTicks,
   computeXAxisTicks,
+  ZOOM_MIN,
+  ZOOM_MAX,
+  clampZoomFactor,
+  computeAnchoredScrollLeft,
+  computeZoomAdaptiveXAxisTicks,
   formatTooltipHeader,
   formatMonthYearShort,
   injectExtendedAccountPresets,
@@ -775,4 +780,648 @@ test("reasonTooltip explains sync errors and builds accessible trigger buttons w
   } finally {
     globalThis.document = prevDoc;
   }
+});
+
+test("single in-place orange Spending graph subtracts net refund days and supports full-dashboard expand, zoom, and pan", () => {
+  // 1. Net refund days (positive sumExpense) subtract from cumulative Spending to match Monarch native total
+  const rowsWithRefundDay = [
+    { groupBy: { day: "2026-01-10" }, summary: { sumExpense: -245801.27 } },
+    { groupBy: { day: "2026-03-14" }, summary: { sumExpense: 2417.57 } }, // net refund day
+  ];
+  const merged = buildMergedSpendingSeries({
+    currentByDay: rowsWithRefundDay,
+    previousYearByDay: [],
+    timeRangeType: COMPARE_RANGES.THIS_YEAR_VS_LAST_YEAR,
+    todayIso: "2026-12-09",
+  });
+  assert.equal(merged[0].balance, 245801.27);
+  assert.equal(merged[1].balance, 243383.7);
+
+  // 2. Zoom clamping & cursor-anchored scroll preservation
+  assert.equal(ZOOM_MIN, 1);
+  assert.equal(ZOOM_MAX, 12);
+  assert.equal(clampZoomFactor(0.25), 1);
+  assert.equal(clampZoomFactor(25), 12);
+  assert.equal(clampZoomFactor(3.456), 3.46);
+
+  // Point at x=300 inside a 600px plot (50% mark) under cursor anchorViewportX=300 (scrollLeft=0):
+  // zooming 2x to 1200px puts the 50% mark at x=600, so scrollLeft must become 600 - 300 = 300
+  const nextScroll = computeAnchoredScrollLeft({
+    prevScrollLeft: 0,
+    prevPlotWidth: 600,
+    nextPlotWidth: 1200,
+    anchorViewportX: 300,
+    viewportWidth: 600,
+  });
+  assert.equal(nextScroll, 300);
+
+  // Clamped to max scroll (nextPlotWidth - viewportWidth) near right edge
+  const clampedRight = computeAnchoredScrollLeft({
+    prevScrollLeft: 550,
+    prevPlotWidth: 600,
+    nextPlotWidth: 1200,
+    anchorViewportX: 590,
+    viewportWidth: 600,
+  });
+  assert.equal(clampedRight, 600);
+
+  // 3. Zoom-adaptive X-axis ticks expand from 6 bi-monthly labels -> all 12 months -> finer day labels
+  const fullYearDays = Array.from({ length: 365 }, (_, idx) => {
+    const dt = new Date(Date.UTC(2026, 0, 1 + idx));
+    const iso = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(
+      dt.getUTCDate()
+    ).padStart(2, "0")}`;
+    return { day: idx + 1, date: iso, balance: (idx + 1) * 100 };
+  });
+  const ticks1x = computeZoomAdaptiveXAxisTicks(
+    fullYearDays,
+    COMPARE_RANGES.THIS_YEAR_VS_LAST_YEAR,
+    1
+  );
+  const ticks2x = computeZoomAdaptiveXAxisTicks(
+    fullYearDays,
+    COMPARE_RANGES.THIS_YEAR_VS_LAST_YEAR,
+    2
+  );
+  const ticks6x = computeZoomAdaptiveXAxisTicks(
+    fullYearDays,
+    COMPARE_RANGES.THIS_YEAR_VS_LAST_YEAR,
+    6
+  );
+  assert.equal(ticks1x.length, 6);
+  assert.equal(ticks2x.length, 12);
+  assert.ok(ticks6x.length > ticks2x.length);
+  assert.match(ticks6x[0].label, /^[A-Z][a-z]{2} \d{1,2}$/);
+
+  // 4. Structural checks on monarchEnhancements.js:
+  //    - single in-place card inside spendingCard (never sibling afterend)
+  //    - native Monarch orange (no --chart-fill-red)
+  //    - expand button immediately left of ... menu button
+  //    - Top-Layer <dialog> with zoom toolbar and scrollable plot viewport
+  const enhSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchEnhancements.js"), "utf8");
+  assert.match(enhSrc, /data-milkweed-enhanced-spending/);
+  assert.match(enhSrc, /spendingCard\.appendChild\(card\)/);
+  assert.doesNotMatch(enhSrc, /spendingCard\.insertAdjacentElement\("afterend"/);
+  assert.doesNotMatch(enhSrc, /--chart-fill-red/);
+  assert.match(enhSrc, /#ff692d/);
+  assert.match(enhSrc, /actions\.append\(expandBtn,\s*menuBtn,\s*comparePopover\)/);
+  assert.match(enhSrc, /milkweed-expanded-chart-dialog/);
+  assert.match(enhSrc, /dialog\.showModal\(\)/);
+  assert.match(enhSrc, /mw-zoom-toolbar/);
+  assert.match(enhSrc, /mw-chart-scroll-viewport/);
+  assert.match(enhSrc, /mw-expanded-yaxis-pane/);
+});
+
+test("Kill Goldi reads Safari 1-arg browser.storage.local.get and hides lower-right Open assistant floating avatar", async () => {
+  const enhSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchEnhancements.js"), "utf8");
+  assert.match(enhSrc, /button\[aria-label="Open assistant"\]/);
+  assert.match(enhSrc, /\[data-external-id="floating-assistant"\]/);
+  assert.match(enhSrc, /\[data-external-id="assistant-avatar"\]/);
+  assert.match(enhSrc, /\[data-testid="goldi-body"\]/);
+
+  const floatingBtn = {
+    tagName: "BUTTON",
+    attrs: new Map([["aria-label", "Open assistant"]]),
+    styleProps: new Map(),
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+    },
+    getAttribute(k) {
+      return this.attrs.get(k) ?? null;
+    },
+    removeAttribute(k) {
+      this.attrs.delete(k);
+    },
+    style: {
+      setProperty(k, v, pr) {
+        floatingBtn.styleProps.set(k, `${v}${pr ? " !" + pr : ""}`);
+      },
+      removeProperty(k) {
+        floatingBtn.styleProps.delete(k);
+      },
+    },
+  };
+
+  const docElAttrs = new Map();
+  let injectedStyle = null;
+  const ctx = vm.createContext({
+    console,
+    Promise,
+    requestAnimationFrame: (fn) => fn(),
+    browser: {
+      storage: {
+        local: {
+          get(...args) {
+            if (args.length > 1) {
+              throw new TypeError("Too many arguments. Expected at most 1 argument, got 2.");
+            }
+            return Promise.resolve({ kill_goldi: true, enable_evs_chart: true });
+          },
+          set() {
+            return Promise.resolve();
+          },
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+    localStorage: {
+      getItem: () => null,
+      setItem() {},
+    },
+    location: { pathname: "/accounts", hostname: "app.monarch.com" },
+    addEventListener() {},
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    matchMedia: () => ({ matches: true }),
+    document: {
+      cookie: "",
+      head: {
+        appendChild(el) {
+          injectedStyle = el;
+        },
+      },
+      body: null,
+      documentElement: {
+        setAttribute(k, v) {
+          docElAttrs.set(k, String(v));
+        },
+        getAttribute(k) {
+          return docElAttrs.get(k) ?? null;
+        },
+        removeAttribute(k) {
+          docElAttrs.delete(k);
+        },
+      },
+      getElementById(id) {
+        if (id === "milkweed-monarch-enhancements-style") return injectedStyle;
+        return null;
+      },
+      createElement(tag) {
+        const attrs = new Map();
+        return {
+          tagName: tag.toUpperCase(),
+          id: "",
+          textContent: "",
+          setAttribute(k, v) {
+            attrs.set(k, String(v));
+          },
+          getAttribute(k) {
+            return attrs.get(k) ?? null;
+          },
+        };
+      },
+      querySelector() {
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel.includes('button[aria-label="Open assistant"]')) {
+          return [floatingBtn];
+        }
+        return [];
+      },
+      addEventListener() {},
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInContext(enhSrc, ctx);
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(docElAttrs.get("data-milkweed-kill-goldi"), "1");
+  assert.equal(floatingBtn.getAttribute("data-mw-killed-goldi"), "1");
+  assert.equal(floatingBtn.styleProps.get("display"), "none !important");
+});
+
+test("Compare pulldown uses Top-Layer popover pinned to dashboard panel on scroll, and switching Compare modes works in Expanded View (including Safari dialog focusin on mousedown)", async () => {
+  const enhSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchEnhancements.js"), "utf8");
+
+  // Minimal DOM tree supporting querySelector, closest, events, showModal, and showPopover
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const elementsById = new Map();
+
+  function makeEl(tag, ns = null) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const classSet = new Set();
+    let _id = "";
+    let _hidden = false;
+    let _popoverOpen = false;
+    let _rect = { left: 900, right: 932, top: 120, bottom: 152, width: 32, height: 32 };
+
+    const el = {
+      nodeType: 1,
+      tagName: String(tag).toUpperCase(),
+      namespaceURI: ns,
+      parentElement: null,
+      children: [],
+      dataset: {},
+      textContent: "",
+      tabIndex: 0,
+      scrollLeft: 0,
+      clientWidth: 820,
+      clientHeight: 420,
+      offsetWidth: 262,
+      offsetHeight: 310,
+      open: false,
+      style: {
+        left: "",
+        top: "",
+        width: "",
+        height: "",
+        setProperty(k, v) {
+          this[k] = v;
+        },
+        removeProperty(k) {
+          delete this[k];
+        },
+      },
+      classList: {
+        add(...cs) {
+          cs.forEach((c) => c && classSet.add(c));
+        },
+        remove(...cs) {
+          cs.forEach((c) => classSet.delete(c));
+        },
+        toggle(c, force) {
+          const next = force !== undefined ? Boolean(force) : !classSet.has(c);
+          if (next) classSet.add(c);
+          else classSet.delete(c);
+          return next;
+        },
+        contains(c) {
+          return classSet.has(c);
+        },
+      },
+      get id() {
+        return _id;
+      },
+      set id(v) {
+        if (_id) elementsById.delete(_id);
+        _id = String(v || "");
+        if (_id) elementsById.set(_id, el);
+      },
+      get className() {
+        return Array.from(classSet).join(" ");
+      },
+      set className(v) {
+        classSet.clear();
+        String(v || "")
+          .split(/\s+/)
+          .filter(Boolean)
+          .forEach((c) => classSet.add(c));
+      },
+      get hidden() {
+        return _hidden;
+      },
+      set hidden(v) {
+        _hidden = Boolean(v);
+        if (_hidden) attrs.set("hidden", "");
+        else attrs.delete("hidden");
+      },
+      get firstChild() {
+        return this.children[0] || null;
+      },
+      setRect(r) {
+        _rect = { ..._rect, ...r };
+      },
+      getBoundingClientRect() {
+        return { ..._rect };
+      },
+      setAttribute(k, v) {
+        if (k === "id") {
+          this.id = v;
+          return;
+        }
+        if (k === "class") {
+          this.className = v;
+          return;
+        }
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        if (k === "id") return _id || null;
+        if (k === "class") return this.className || null;
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      removeAttribute(k) {
+        if (k === "hidden") _hidden = false;
+        attrs.delete(k);
+      },
+      appendChild(child) {
+        if (!child || typeof child !== "object") return child;
+        if (child.parentElement) {
+          const idx = child.parentElement.children.indexOf(child);
+          if (idx !== -1) child.parentElement.children.splice(idx, 1);
+        }
+        child.parentElement = el;
+        el.children.push(child);
+        return child;
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (typeof n === "string") {
+            this.textContent += n;
+          } else if (n) {
+            this.appendChild(n);
+          }
+        }
+      },
+      removeChild(child) {
+        const idx = el.children.indexOf(child);
+        if (idx !== -1) {
+          el.children.splice(idx, 1);
+          child.parentElement = null;
+        }
+        return child;
+      },
+      remove() {
+        if (el.parentElement) el.parentElement.removeChild(el);
+        if (_id && elementsById.get(_id) === el) elementsById.delete(_id);
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      matches(sel) {
+        return matchSingleSelector(el, sel);
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (matchSingleSelector(cur, sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) {
+        return el.querySelectorAll(sel)[0] || null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const selectors = String(sel)
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const visit = (node) => {
+          for (const child of node.children || []) {
+            if (selectors.some((s) => matchSingleSelector(child, s))) {
+              out.push(child);
+            }
+            visit(child);
+          }
+        };
+        visit(el);
+        return out;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatchEvent(evt) {
+        evt.target = evt.target || el;
+        let stopped = false;
+        evt.stopPropagation = () => {
+          stopped = true;
+        };
+        evt.preventDefault = () => {
+          evt.defaultPrevented = true;
+        };
+        let cur = el;
+        while (cur) {
+          const fns = cur._listeners?.get(evt.type) || [];
+          for (const fn of fns) fn(evt);
+          if (stopped) break;
+          cur = cur.parentElement;
+        }
+        if (!stopped) {
+          for (const fn of docListeners.get(evt.type) || []) fn(evt);
+        }
+        return !evt.defaultPrevented;
+      },
+      focus() {
+        mockDocument.activeElement = el;
+      },
+      showModal() {
+        el.open = true;
+        el.setAttribute("open", "");
+      },
+      close() {
+        el.open = false;
+        el.removeAttribute("open");
+        for (const fn of listeners.get("close") || []) fn({ type: "close", target: el });
+      },
+      showPopover() {
+        _popoverOpen = true;
+        _hidden = false;
+        for (const fn of listeners.get("toggle") || []) {
+          fn({ type: "toggle", newState: "open", oldState: "closed", target: el });
+        }
+      },
+      hidePopover() {
+        _popoverOpen = false;
+        for (const fn of listeners.get("toggle") || []) {
+          fn({ type: "toggle", newState: "closed", oldState: "open", target: el });
+        }
+      },
+      get _isPopoverOpen() {
+        return _popoverOpen;
+      },
+      _listeners: listeners,
+    };
+    return el;
+  }
+
+  function matchSingleSelector(node, sel) {
+    if (!node || !sel) return false;
+    if (sel === ":popover-open") return Boolean(node._isPopoverOpen);
+    if (sel.startsWith("#")) return node.id === sel.slice(1);
+    if (sel.startsWith(".")) return node.classList.contains(sel.slice(1));
+    const attrMatch = sel.match(/^([a-zA-Z0-9_-]*)\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/);
+    if (attrMatch) {
+      const [, tagPart, attrName, attrVal] = attrMatch;
+      if (tagPart && node.tagName !== tagPart.toUpperCase()) return false;
+      const actual = node.getAttribute(attrName);
+      if (actual === null) return false;
+      return attrVal === undefined ? true : actual === attrVal;
+    }
+    return node.tagName === sel.toUpperCase();
+  }
+
+  const docEl = makeEl("html");
+  const headEl = makeEl("head");
+  const bodyEl = makeEl("body");
+  const mainEl = makeEl("main");
+  mainEl.setRect({ left: 240, top: 64, right: 1380, bottom: 860, width: 1140, height: 796 });
+  const spendingCard = makeEl("div");
+  spendingCard.setAttribute("data-external-id", "cash-flow-dashboard-widget");
+  mainEl.appendChild(spendingCard);
+  bodyEl.appendChild(mainEl);
+  docEl.append(headEl, bodyEl);
+
+  const graphqlRequests = [];
+  const mockDocument = {
+    cookie: "monarch_client_token=test-token",
+    documentElement: docEl,
+    head: headEl,
+    body: bodyEl,
+    activeElement: bodyEl,
+    createElement: (t) => makeEl(t),
+    createElementNS: (ns, t) => makeEl(t, ns),
+    createTextNode: (txt) => String(txt),
+    getElementById: (id) => elementsById.get(id) || null,
+    querySelector: (s) => docEl.querySelector(s),
+    querySelectorAll: (s) => docEl.querySelectorAll(s),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+
+  function FakeHTMLElement() {}
+  FakeHTMLElement.prototype.popover = null;
+  FakeHTMLElement.prototype.showPopover = function () {};
+  FakeHTMLElement.prototype.hidePopover = function () {};
+  function FakeHTMLDialogElement() {}
+
+  const ctx = vm.createContext({
+    console,
+    Promise,
+    setTimeout,
+    clearTimeout,
+    HTMLElement: FakeHTMLElement,
+    HTMLDialogElement: FakeHTMLDialogElement,
+    PopStateEvent: class {
+      constructor(t) {
+        this.type = t;
+      }
+    },
+    innerWidth: 1440,
+    innerHeight: 900,
+    requestAnimationFrame: (fn) => fn(),
+    fetch: async (_url, opts) => {
+      const parsed = JSON.parse(opts.body || "{}");
+      graphqlRequests.push(parsed.variables?.filters);
+      const startDate = parsed.variables?.filters?.startDate || "2026-01-01";
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: {
+            byDay: [{ groupBy: { day: startDate }, summary: { sumIncome: 500, sumExpense: -200 } }],
+          },
+        }),
+      };
+    },
+    browser: {
+      storage: {
+        local: {
+          get: () => Promise.resolve({ kill_goldi: false, enable_evs_chart: true }),
+          set: () => Promise.resolve(),
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+    localStorage: {
+      getItem: (k) => (k === "persist:root" ? JSON.stringify({ user: JSON.stringify({ token: "tok-123" }) }) : null),
+      setItem() {},
+    },
+    location: { pathname: "/dashboard", hostname: "app.monarch.com" },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    getComputedStyle: () => ({
+      backgroundColor: "rgb(25, 25, 24)",
+      color: "rgb(255, 255, 255)",
+      border: "1px solid rgba(255,255,255,0.1)",
+      borderRadius: "16px",
+      boxShadow: "none",
+      fontFamily: "sans-serif",
+      marginBottom: "12px",
+      getPropertyValue: () => "",
+    }),
+    matchMedia: () => ({ matches: true }),
+    document: mockDocument,
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInContext(enhSrc, ctx);
+  await new Promise((r) => setTimeout(r, 25));
+
+  const card = elementsById.get("milkweed-cashflow-pulldown-widget");
+  assert.ok(card, "In-place dashboard chart widget must mount");
+
+  // 1. Compare menu uses Top-Layer popover="auto" so it never clips behind sibling dashboard cards,
+  //    and repositions pinned to the dashboard panel's ... trigger button when scrolling
+  const cardCompareBtn = card.querySelector(".mw-earn-menu-btn");
+  const cardCompareMenu = card.querySelector(".mw-compare-menu-popover");
+  assert.equal(cardCompareMenu.getAttribute("popover"), "auto");
+
+  cardCompareBtn.setRect({ left: 900, right: 932, top: 200, bottom: 232, width: 32, height: 32 });
+  cardCompareBtn.dispatchEvent({ type: "click", detail: 1, button: 0 });
+  assert.equal(cardCompareBtn.getAttribute("aria-expanded"), "true");
+  const initialTop = cardCompareMenu.style.top;
+  assert.equal(initialTop, "238px");
+
+  // Simulate scrolling the dashboard panel up by 60px -> Compare menu moves with the panel (178px), never floating at 238px
+  cardCompareBtn.setRect({ left: 900, right: 932, top: 140, bottom: 172, width: 32, height: 32 });
+  for (const fn of docListeners.get("scroll") || []) fn({ type: "scroll" });
+  assert.equal(
+    cardCompareMenu.style.top,
+    "178px",
+    "Compare pulldown must stay pinned to the dashboard panel as it scrolls"
+  );
+
+  // 2. Open Expanded View <dialog>, open Compare menu, simulate Safari mousedown -> focusin(dialog) -> click on "This week vs. last week"
+  const expandBtn = card.querySelector(".mw-earn-expand-btn");
+  expandBtn.dispatchEvent({ type: "click", detail: 1, button: 0 });
+
+  const dialog = elementsById.get("milkweed-expanded-chart-dialog");
+  assert.ok(dialog && dialog.open, "Expanded view <dialog> must open via showModal()");
+
+  const expCompareBtn = dialog.querySelector(".mw-earn-menu-btn");
+  const expCompareMenu = dialog.querySelector(".mw-compare-menu-popover");
+  assert.equal(expCompareMenu.getAttribute("popover"), "auto");
+
+  expCompareBtn.dispatchEvent({ type: "click", detail: 1, button: 0 });
+  assert.equal(expCompareBtn.getAttribute("aria-expanded"), "true");
+
+  const weekOption = expCompareMenu
+    .querySelectorAll('[role="menuitemradio"]')
+    .find((b) => b.getAttribute("data-range-value") === "This week vs. last week");
+  assert.ok(weekOption);
+
+  // Simulate Safari macOS sequence when clicking a <button> inside <dialog>:
+  // pointerdown -> mousedown -> focusin(target: dialog) -> click
+  const mousedownEvt = { type: "mousedown", button: 0 };
+  weekOption.dispatchEvent(mousedownEvt);
+  for (const fn of docListeners.get("focusin") || []) {
+    fn({ type: "focusin", target: dialog });
+  }
+  assert.equal(
+    expCompareBtn.getAttribute("aria-expanded"),
+    "true",
+    "Safari focusin on <dialog> during mousedown must NOT prematurely close the Compare menu before click fires"
+  );
+
+  const reqCountBefore = graphqlRequests.length;
+  weekOption.dispatchEvent({ type: "click", detail: 1, button: 0 });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.ok(
+    graphqlRequests.length > reqCountBefore,
+    "Selecting a Compare mode in Expanded View must fetch new timeframe data"
+  );
+  const expSubtitle = dialog.querySelector(".mw-earn-subtitle");
+  assert.match(
+    expSubtitle.textContent,
+    /this week/,
+    "Expanded View header subtitle and chart must update to the newly selected Compare mode"
+  );
 });

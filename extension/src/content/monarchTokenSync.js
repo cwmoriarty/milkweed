@@ -163,7 +163,6 @@
       const existing = await browserAPI.storage.local.get("monarch_token");
       if (existing?.monarch_token !== token) {
         await browserAPI.storage.local.set({ monarch_token: token });
-        browserAPI.runtime?.sendMessage?.({ type: "UPDATE_BADGE" });
       }
     } catch (_) {}
     return token;
@@ -219,18 +218,36 @@
             payload.operationName = message.operationName;
           }
 
+          // Respect shared 429 cooldown before sending proxy GraphQL requests
+          try {
+            const cooldownUntil = Number(window.localStorage?.getItem?.("milkweed_monarch_cooldown_until") || 0);
+            const waitMs = cooldownUntil - Date.now();
+            if (Number.isFinite(waitMs) && waitMs > 0) {
+              await new Promise((r) => setTimeout(r, Math.min(waitMs, 8000)));
+            }
+          } catch (_) {}
+
           const resp = await fetch("https://api.monarch.com/graphql", {
             method: "POST",
             credentials: "include",
             headers,
             body: JSON.stringify(payload),
           });
+          const retryAfter = resp.headers?.get?.("retry-after") || null;
+          if (resp.status === 429) {
+            try {
+              const sec = Number(retryAfter);
+              const pauseMs = Number.isFinite(sec) && sec > 0 ? Math.min(sec * 1000, 12000) : 2500;
+              const until = Date.now() + pauseMs;
+              window.localStorage?.setItem?.("milkweed_monarch_cooldown_until", String(until));
+            } catch (_) {}
+          }
           const text = await resp.text();
           return {
             ok: resp.ok,
             status: resp.status,
             statusText: resp.statusText,
-            retryAfter: resp.headers?.get?.("retry-after") || null,
+            retryAfter,
             text,
             origin: window.location.origin,
             hadCsrf: Boolean(csrf),

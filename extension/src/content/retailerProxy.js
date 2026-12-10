@@ -35,17 +35,32 @@
     }
   }
 
-  function extractCostcoSession() {
+  const COSTCO_MSAL_TOKEN_URL =
+    "https://signin.costco.com/e0714dd4-784d-46d6-a278-3e29553483eb/b2c_1a_sso_wcs_signup_signin_201/oauth2/v2.0/token";
+  const COSTCO_DEFAULT_MSAL_CLIENT_ID = "a3a5186b-7c89-4b4c-93a8-dd604e930757";
+
+  function extractCostcoSessionOnce() {
     let idToken = null;
     let clientID = null;
     let warehouseNumber = null;
+    let refreshToken = null;
+    let msalClientId = null;
+    let accountEmail = null;
 
     const stores = [];
     try { if (globalThis.localStorage) stores.push(globalThis.localStorage); } catch (_) {}
     try { if (globalThis.sessionStorage) stores.push(globalThis.sessionStorage); } catch (_) {}
 
     const directTokenKeys = ["idToken", "id_token", "costco_id_token", "accessToken", "access_token"];
-    const directClientKeys = ["clientID", "clientId", "costco_client_id", "wcs_client_id"];
+    const directRefreshKeys = ["refreshToken", "refresh_token", "costco_refresh_token"];
+    const directClientKeys = [
+      "clientID",
+      "clientId",
+      "costco_client_id",
+      "wcs_client_id",
+      "C_WCS_CLIENT_ID",
+      "WC_CLIENT_ID",
+    ];
 
     for (const store of stores) {
       for (const key of directTokenKeys) {
@@ -53,6 +68,14 @@
           const val = store.getItem(key);
           if (val && val.length > 20 && (!JWT_RE.test(val) || isJwtFresh(val))) {
             idToken = idToken || val.replace(/^"|"$/g, "");
+          }
+        } catch (_) {}
+      }
+      for (const key of directRefreshKeys) {
+        try {
+          const val = store.getItem(key);
+          if (val && val.length > 20) {
+            refreshToken = refreshToken || val.replace(/^"|"$/g, "");
           }
         } catch (_) {}
       }
@@ -72,8 +95,8 @@
       } catch (_) {}
     }
 
-    // Fallback: scan MSAL / Azure AD B2C / OIDC JSON entries in storage
-    if (!idToken) {
+    // Fallback: scan all storage entries for MSAL / Azure AD B2C / OIDC tokens (including RefreshToken) and clientID
+    if (!idToken || !clientID || !refreshToken) {
       let fallbackJwt = null;
       for (const store of stores) {
         let len = 0;
@@ -87,41 +110,88 @@
           } catch (_) {
             continue;
           }
-          if (!raw || raw.length < 20) continue;
+          if (!raw) continue;
           const trimmed = raw.trim().replace(/^"|"$/g, "");
-          if (JWT_RE.test(trimmed) && /token|msal|b2c|oidc|auth|costco/i.test(key)) {
-            if (isJwtFresh(trimmed)) {
+
+          if (!clientID && /client[_-]?id|wcs.*client/i.test(key) && /^[A-Za-z0-9_-]{8,64}$/.test(trimmed)) {
+            clientID = trimmed;
+          }
+
+          if (!refreshToken && /refreshtoken|refresh_token/i.test(key) && !raw.startsWith("{") && trimmed.length > 20) {
+            refreshToken = trimmed;
+          }
+
+          if (trimmed.length >= 20) {
+            if (!idToken && JWT_RE.test(trimmed) && isJwtFresh(trimmed)) {
               if (/idtoken|id_token/i.test(key)) {
                 idToken = trimmed;
-                break;
+              } else {
+                fallbackJwt = fallbackJwt || trimmed;
               }
-              fallbackJwt = fallbackJwt || trimmed;
+              continue;
             }
-            continue;
-          }
-          if (raw.startsWith("{") && /token|msal|b2c|oidc|auth|user/i.test(key)) {
-            try {
-              const obj = JSON.parse(raw);
-              const candidate =
-                (String(obj?.credentialType || "").toLowerCase() === "idtoken" ? obj.secret : null) ||
-                obj?.idToken ||
-                obj?.id_token ||
-                obj?.secret ||
-                obj?.token ||
-                null;
-              if (typeof candidate === "string" && candidate.length > 20 && (!JWT_RE.test(candidate) || isJwtFresh(candidate))) {
-                if (/idtoken|id_token/i.test(String(obj?.credentialType || key))) {
-                  idToken = candidate;
-                  break;
+            if (raw.startsWith("{")) {
+              try {
+                const obj = JSON.parse(raw);
+                if (!accountEmail && typeof obj?.username === "string" && obj.username.includes("@")) {
+                  accountEmail = obj.username.trim().toLowerCase();
                 }
-                fallbackJwt = fallbackJwt || candidate;
-              }
-            } catch (_) {}
+                const credType = String(obj?.credentialType || "").toLowerCase();
+                if (credType === "refreshtoken" && typeof obj?.secret === "string" && obj.secret.length > 20) {
+                  refreshToken = refreshToken || obj.secret;
+                  if (typeof obj?.clientId === "string" && obj.clientId.length >= 8) {
+                    msalClientId = msalClientId || obj.clientId;
+                  }
+                  continue;
+                }
+                if (!refreshToken) {
+                  const rawRt = obj?.refresh_token || obj?.refreshToken || null;
+                  if (typeof rawRt === "string" && rawRt.length > 20) {
+                    refreshToken = rawRt;
+                  }
+                }
+                if (!clientID && credType !== "idtoken" && credType !== "accesstoken") {
+                  const objClient = obj?.clientID || obj?.wcsClientId || (!credType ? obj?.clientId : null) || null;
+                  if (typeof objClient === "string" && objClient.length >= 8) {
+                    clientID = objClient;
+                  }
+                }
+                const candidate =
+                  (credType === "idtoken" ? obj.secret : null) ||
+                  obj?.idToken ||
+                  obj?.id_token ||
+                  obj?.secret ||
+                  obj?.token ||
+                  obj?.accessToken ||
+                  null;
+                if (
+                  !idToken &&
+                  typeof candidate === "string" &&
+                  candidate.length > 20 &&
+                  (!JWT_RE.test(candidate) || isJwtFresh(candidate))
+                ) {
+                  if (/idtoken|id_token/i.test(String(obj?.credentialType || key))) {
+                    idToken = candidate;
+                  } else {
+                    fallbackJwt = fallbackJwt || candidate;
+                  }
+                }
+              } catch (_) {}
+            }
           }
         }
-        if (idToken) break;
       }
       idToken = idToken || fallbackJwt;
+    }
+
+    if (!clientID) {
+      try {
+        const cookieStr = String(globalThis.document?.cookie || "");
+        const m = cookieStr.match(/(?:^|;\s*)(?:C_WCS_CLIENT_ID|clientID|client_id)=([^;]+)/i);
+        if (m && m[1] && decodeURIComponent(m[1]).trim().length >= 8) {
+          clientID = decodeURIComponent(m[1]).trim();
+        }
+      } catch (_) {}
     }
 
     return {
@@ -129,7 +199,76 @@
       idToken: idToken || null,
       clientID: clientID || null,
       warehouseNumber: warehouseNumber || null,
+      refreshToken: refreshToken || null,
+      msalClientId: msalClientId || null,
+      accountEmail: accountEmail || null,
       url: String(globalThis.location?.href || ""),
+    };
+  }
+
+  async function refreshCostcoIdTokenViaMsal(refreshToken, msalClientId) {
+    if (!refreshToken || typeof fetch !== "function") return null;
+    try {
+      const body = new URLSearchParams({
+        client_id: msalClientId || COSTCO_DEFAULT_MSAL_CLIENT_ID,
+        scope: "openid profile offline_access",
+        grant_type: "refresh_token",
+        refresh_token: refreshToken,
+      }).toString();
+      const resp = await fetch(COSTCO_MSAL_TOKEN_URL, {
+        method: "POST",
+        credentials: "omit",
+        headers: {
+          Accept: "application/json, */*",
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body,
+      });
+      if (!resp?.ok) return null;
+      const text = await resp.text();
+      const data = text ? JSON.parse(text) : null;
+      const freshToken = data?.id_token || data?.access_token || null;
+      if (typeof freshToken === "string" && freshToken.length > 20) {
+        try {
+          globalThis.localStorage?.setItem?.("idToken", freshToken);
+        } catch (_) {}
+        return freshToken;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  async function extractCostcoSession() {
+    let snap = extractCostcoSessionOnce();
+    if (!snap.idToken && snap.refreshToken) {
+      const refreshed = await refreshCostcoIdTokenViaMsal(snap.refreshToken, snap.msalClientId);
+      if (refreshed) {
+        snap.idToken = refreshed;
+      }
+    }
+    if (!snap.idToken && globalThis.document) {
+      const deadline = Date.now() + 4200;
+      while (Date.now() < deadline) {
+        if (/signin|LogonForm/i.test(String(globalThis.location?.href || ""))) break;
+        await new Promise((r) => setTimeout(r, 200));
+        snap = extractCostcoSessionOnce();
+        if (snap.idToken) break;
+        if (snap.refreshToken) {
+          const refreshed = await refreshCostcoIdTokenViaMsal(snap.refreshToken, snap.msalClientId);
+          if (refreshed) {
+            snap.idToken = refreshed;
+            break;
+          }
+        }
+      }
+    }
+    return {
+      ok: true,
+      idToken: snap.idToken || null,
+      clientID: snap.clientID || null,
+      warehouseNumber: snap.warehouseNumber || null,
+      accountEmail: snap.accountEmail || null,
+      url: snap.url,
     };
   }
 
@@ -138,27 +277,33 @@
     if (!doc) return { ok: true, orders: [] };
     const orders = [];
     const cards = doc.querySelectorAll(
-      "[data-automation-id*='order'], [automation-id*='order'], .order-item, .order-history-row, tr.myaccount-orders, [class*='OrderCard'], [class*='receipt']"
+      "[data-automation-id*='order' i], [automation-id*='order' i], [data-automation-id*='receipt' i], [automation-id*='receipt' i], .order-item, .order-history-row, tr.myaccount-orders, [class*='OrderCard'], [class*='receipt' i], [class*='MuiPaper-root']"
     );
     const seen = new Set();
     for (const card of cards) {
       const text = (card.textContent || "").replace(/\s+/g, " ").trim();
-      if (!text) continue;
-      const totalMatch = text.match(/\$([0-9]{1,3}(?:,[0-9]{3})*\.\d{2})/);
+      if (!text || text.length > 4000) continue;
+      const isWarehouseCard = /\bIn-Warehouse\b/i.test(text);
+      const totalMatch =
+        text.match(/Total\s*\$([0-9]{1,3}(?:,[0-9]{3})*\.\d{2})/i) ||
+        text.match(/\$([0-9]{1,3}(?:,[0-9]{3})*\.\d{2})/);
       const dateMatch = text.match(
-        /\b(\d{1,2}\/\d{1,2}\/\d{4}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},\s+\d{4})\b/i
+        /\b(\d{1,2}\/\d{1,2}\/\d{4}(?:\s*-\s*\d{1,2}:\d{2}\s*(?:am|pm))?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},\s+\d{4})\b/i
       );
       if (!totalMatch || !dateMatch) continue;
       const idMatch =
         text.match(/(?:Order|Confirmation|Transaction|Receipt)\s*#?\s*:?\s*([A-Z0-9-]{5,28})/i) ||
+        text.match(/\b(\d{16,26})\b/) ||
         text.match(/\b(\d{8,22})\b/);
-      const orderNumber = idMatch ? idMatch[1] : `${dateMatch[1]}-${totalMatch[1]}`;
+      const orderNumber = idMatch
+        ? idMatch[1]
+        : `${dateMatch[1].replace(/\s+/g, "")}-${totalMatch[1]}`;
       if (seen.has(orderNumber)) continue;
       seen.add(orderNumber);
 
       const items = [];
       const itemEls = card.querySelectorAll(
-        "[data-automation-id*='product'], [automation-id*='description'], .item-description, a[href*='.product.']"
+        "[data-automation-id*='product' i], [automation-id*='description' i], .item-description, a[href*='.product.']"
       );
       for (const el of itemEls) {
         const name = (el.textContent || "").replace(/\s+/g, " ").trim();
@@ -166,9 +311,105 @@
       }
       orders.push({
         orderNumber,
+        receiptType: isWarehouseCard ? "In-Warehouse" : undefined,
         orderPlacedDate: dateMatch[1],
         orderTotal: parseFloat(totalMatch[1].replace(/,/g, "")),
         items,
+      });
+    }
+    return { ok: true, orders, url: String(globalThis.location?.href || "") };
+  }
+
+  function hasFreshTargetMemberIdToken() {
+    try {
+      const rawCookie = String(globalThis.document?.cookie || "");
+      const m = rawCookie.match(/(?:^|;\s*)(?:stage_tdc-|gcp_dev-)?idToken=([^;]+)/);
+      if (!m || !m[1]) return false;
+      const val = decodeURIComponent(m[1]).trim();
+      if (!JWT_RE.test(val)) return false;
+      const payloadB64 = val.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+      const padded = payloadB64 + "=".repeat((4 - (payloadB64.length % 4)) % 4);
+      const payload = JSON.parse(atob(padded));
+      const sut = String(payload?.sut ?? payload?.subjectType ?? "").toUpperCase();
+      if (sut === "G") return false;
+      if (typeof payload?.exp === "number" && payload.exp * 1000 < Date.now() + 5_000) {
+        return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function extractTargetSession() {
+    // Give Target's on-load AUTH_INIT (`gsp.target.com` refresh_token exchange) up to 2.2s
+    // to write a fresh non-guest `idToken` cookie when a background `/orders` tab first opens.
+    if (globalThis.document && !hasFreshTargetMemberIdToken()) {
+      const deadline = Date.now() + 2200;
+      while (Date.now() < deadline) {
+        if (/\/login\b/i.test(String(globalThis.location?.pathname || ""))) break;
+        await new Promise((r) => setTimeout(r, 150));
+        if (hasFreshTargetMemberIdToken()) break;
+      }
+    }
+
+    let apiKey = null;
+    try {
+      const mainCfgKey = globalThis.__CONFIG__?.services?.apiPlatform?.apiKey;
+      if (typeof mainCfgKey === "string" && /^[a-zA-Z0-9_-]{24,64}$/.test(mainCfgKey)) {
+        apiKey = mainCfgKey;
+      }
+    } catch (_) {}
+
+    if (!apiKey && globalThis.document?.querySelectorAll) {
+      for (const scriptEl of globalThis.document.querySelectorAll("script")) {
+        const txt = scriptEl.textContent || "";
+        if (!txt || (!txt.includes("apiPlatform") && !txt.includes("__CONFIG__"))) continue;
+        const m =
+          txt.match(/apiPlatform\\?":\{[\s\S]{0,6000}?\\?"apiKey\\?":\\?"([a-fA-F0-9]{32,64})\\?"/) ||
+          txt.match(/\\?"apiKey\\?":\\?"([a-fA-F0-9]{32,64})\\?"/);
+        if (m && m[1]) {
+          apiKey = m[1];
+          break;
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      apiKey,
+      hasFreshIdToken: hasFreshTargetMemberIdToken(),
+      url: String(globalThis.location?.href || ""),
+    };
+  }
+
+  function scrapeTargetDomOrders() {
+    const doc = globalThis.document;
+    if (!doc) return { ok: true, orders: [] };
+    const orders = [];
+    const seen = new Set();
+    const cards = doc.querySelectorAll(
+      '[data-test="store-order-details-link"], [data-test="order-details-link"], [data-test="order-card"], [class*="orderCard"]'
+    );
+    for (const card of cards) {
+      const text = (card.textContent || "").replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      const link =
+        card.querySelector('a[href*="/orders/"]') ||
+        (card.tagName === "A" ? card : null);
+      const href = link?.getAttribute?.("href") || "";
+      const storeMatch = href.match(/\/orders\/stores\/([0-9A-Za-z-]{6,40})/);
+      const onlineMatch = !storeMatch && href.match(/\/orders\/(\d{8,24})/);
+      const orderId = storeMatch?.[1] || onlineMatch?.[1] || null;
+      const totalMatch = text.match(/\$([0-9]{1,3}(?:,[0-9]{3})*\.\d{2})/);
+      const dateMatch = text.match(
+        /\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},\s+\d{4}|\d{1,2}\/\d{1,2}\/\d{4})\b/i
+      );
+      if (!orderId || !totalMatch || !dateMatch || seen.has(orderId)) continue;
+      seen.add(orderId);
+      orders.push({
+        ...(storeMatch ? { store_receipt_id: orderId, order_date: dateMatch[1] } : { order_number: orderId, placed_date: dateMatch[1] }),
+        summary: { grand_total: parseFloat(totalMatch[1].replace(/,/g, "")) },
       });
     }
     return { ok: true, orders, url: String(globalThis.location?.href || "") };
@@ -181,21 +422,43 @@
     if (
       type !== "RETAILER_FETCH_PROXY" &&
       type !== "COSTCO_SESSION_SYNC" &&
-      type !== "COSTCO_DOM_SCRAPE"
+      type !== "COSTCO_DOM_SCRAPE" &&
+      type !== "TARGET_SESSION_SYNC" &&
+      type !== "TARGET_DOM_SCRAPE"
     ) {
       return false;
     }
 
     const pageRoot = getMatchedRoot(globalThis.location?.hostname);
 
-    if (type === "COSTCO_SESSION_SYNC") {
+    if (type === "TARGET_SESSION_SYNC") {
+      const p =
+        pageRoot === "target.com"
+          ? extractTargetSession()
+          : Promise.resolve({ ok: false, error: "Not a Target page" });
+      if (typeof globalThis.browser !== "undefined") return p;
+      p.then((res) => sendResponse?.(res));
+      return true;
+    }
+
+    if (type === "TARGET_DOM_SCRAPE") {
       const res =
-        pageRoot === "costco.com"
-          ? extractCostcoSession()
-          : { ok: false, error: "Not a Costco page" };
+        pageRoot === "target.com"
+          ? scrapeTargetDomOrders()
+          : { ok: false, orders: [], error: "Not a Target page" };
       if (typeof globalThis.browser !== "undefined") return Promise.resolve(res);
       sendResponse?.(res);
       return false;
+    }
+
+    if (type === "COSTCO_SESSION_SYNC") {
+      const p =
+        pageRoot === "costco.com"
+          ? extractCostcoSession()
+          : Promise.resolve({ ok: false, error: "Not a Costco page" });
+      if (typeof globalThis.browser !== "undefined") return p;
+      p.then((res) => sendResponse?.(res));
+      return true;
     }
 
     if (type === "COSTCO_DOM_SCRAPE") {

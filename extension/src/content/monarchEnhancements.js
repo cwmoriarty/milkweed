@@ -18,13 +18,25 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-monarch-enhancements-style";
+  const STYLE_VERSION = "6";
   const PULLDOWN_CARD_ID = "milkweed-cashflow-pulldown-widget";
+  const EXPANDED_DIALOG_ID = "milkweed-expanded-chart-dialog";
   const LEGACY_EARNING_CARD_ID = "milkweed-earning-dashboard-widget";
   const LEGACY_EVS_CARD_ID = "milkweed-earning-vs-spending-dashboard-widget";
   const CUSTOMIZE_GROUP_ID = "milkweed-customize-dashboard-toggles";
   const MONARCH_PREFS_KEY = "milkweed_monarch_prefs";
   const LEGACY_WIDGET_PREFS_KEY = "milkweed_dashboard_widgets";
-  const CACHE_TTL_MS = 2 * 60 * 1000;
+  const PERSISTENT_CHUNK_PREFIX = "milkweed_cf_chunk_v1:";
+  const SHARED_COOLDOWN_LS_KEY = "milkweed_monarch_cooldown_until";
+  const ACTIVE_CACHE_TTL_MS = 15 * 60 * 1000;
+  const HISTORICAL_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+  const DASHBOARD_SETTLE_MS =
+    typeof window.__milkweedDashboardSettleMs === "number" ? window.__milkweedDashboardSettleMs : 950;
+  const CHUNK_SPACING_MS =
+    typeof window.__milkweedChunkSpacingMs === "number" ? window.__milkweedChunkSpacingMs : 260;
+  const ZOOM_MIN = 1;
+  const ZOOM_MAX = 12;
+  const ZOOM_STEP = 1.4;
 
   const CHART_MODES = {
     SPENDING: "spending",
@@ -171,7 +183,14 @@
     fetchGen: 0,
     modeMenuOpen: false,
     compareMenuOpen: false,
+    openMenuHost: null,
     resizeObserver: null,
+    isExpanded: false,
+    zoomFactor: 1,
+    expandedScrollLeft: 0,
+    lastExpandedBasePlotW: 0,
+    expandedResizeObserver: null,
+    sampledNativeOrange: null,
   };
 
   let spendingCardObserver = null;
@@ -258,31 +277,88 @@
     }
   }
 
+  const FLOATING_GOLDI_SWEEP_SELECTOR = [
+    'button[aria-label="Open assistant"]',
+    'button[aria-label="Open Monarch assistant"]',
+    'button[title="Open Monarch assistant"]',
+    'button[title="Open assistant"]',
+    'button[aria-label="Restore AI Assistant"]',
+    'button[aria-label*="Goldi" i]',
+    '[data-external-id="minimized-assistant-button"]',
+    '[data-external-id="floating-assistant"]',
+    '[data-external-id="persistent-assistant"]',
+    '[data-external-id="modal-assistant"]',
+    '[data-external-id="animated-modal-assistant"]',
+    '[data-external-id="assistant-rail"]',
+    '[data-external-id="assistant-avatar"]',
+    '[data-external-id="assistant-avatar-legacy"]',
+    '[data-testid="assistant-face-hop"]',
+    '[data-testid="goldi-body"]',
+    'div[style*="--goldi-drawer-width"]',
+    'div[aria-hidden="true"][style*="2147483646"]',
+  ].join(", ");
+
+  function sweepFloatingGoldiNodes(kill) {
+    if (!document.documentElement) return;
+    if (!kill) {
+      document.querySelectorAll('[data-mw-killed-goldi="1"]').forEach((el) => {
+        el.style.removeProperty("display");
+        el.removeAttribute("data-mw-killed-goldi");
+      });
+      return;
+    }
+    document.querySelectorAll(FLOATING_GOLDI_SWEEP_SELECTOR).forEach((el) => {
+      const target =
+        el.tagName === "SPAN" && el.parentElement?.tagName === "BUTTON"
+          ? el.parentElement
+          : el;
+      if (target.getAttribute("data-mw-killed-goldi") !== "1") {
+        target.setAttribute("data-mw-killed-goldi", "1");
+        target.style.setProperty("display", "none", "important");
+      }
+    });
+  }
+
   function applyKillGoldiState() {
     ensureStylesheet();
     const root = document.documentElement;
     if (!root) return;
     if (prefs.killGoldi) {
       root.setAttribute("data-milkweed-kill-goldi", "1");
+      sweepFloatingGoldiNodes(true);
       const path = String(window.location?.pathname || "");
       if (path === "/assistant" || path.startsWith("/assistant/")) {
         navigateSpa("/dashboard");
       }
     } else {
       root.removeAttribute("data-milkweed-kill-goldi");
+      sweepFloatingGoldiNodes(false);
     }
   }
 
   function initExtensionStorageSync() {
     if (!browserAPI?.storage?.local?.get) return;
+    const keys = ["kill_goldi", "enable_evs_chart"];
     try {
-      const maybePromise = browserAPI.storage.local.get(["kill_goldi", "enable_evs_chart"], (res) => {
-        applyStorageValues(res);
-      });
-      if (maybePromise && typeof maybePromise.then === "function") {
-        maybePromise.then(applyStorageValues).catch(() => {});
+      // Safari & Firefox `browser.storage.local.get` reject >1 argument with TypeError ("Too many arguments");
+      // Chrome MV3, Safari, and Firefox all return a Promise when called with 1 argument.
+      if (globalThis.browser?.storage?.local?.get) {
+        Promise.resolve(globalThis.browser.storage.local.get(keys))
+          .then(applyStorageValues)
+          .catch(() => {});
+      } else {
+        const maybePromise = browserAPI.storage.local.get(keys);
+        if (maybePromise && typeof maybePromise.then === "function") {
+          maybePromise.then(applyStorageValues).catch(() => {});
+        } else {
+          browserAPI.storage.local.get(keys, applyStorageValues);
+        }
       }
-    } catch (_) {}
+    } catch (_) {
+      try {
+        globalThis.chrome?.storage?.local?.get?.(keys, applyStorageValues);
+      } catch (_) {}
+    }
 
     try {
       browserAPI.storage.onChanged?.addListener((changes, area) => {
@@ -503,7 +579,7 @@
   function extractDailySpending(row) {
     const raw = Number(row?.summary?.sumExpense);
     if (!Number.isFinite(raw) || raw === 0) return 0;
-    return raw < 0 ? -raw : raw;
+    return -raw;
   }
 
   function sortByDayAsc(rows) {
@@ -853,6 +929,105 @@
     return ticks;
   }
 
+  function clampZoomFactor(zoom) {
+    const num = Number(zoom);
+    if (!Number.isFinite(num)) return ZOOM_MIN;
+    return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(num * 100) / 100));
+  }
+
+  function computeAnchoredScrollLeft({
+    prevScrollLeft = 0,
+    prevPlotWidth = 1,
+    nextPlotWidth = 1,
+    anchorViewportX = 0,
+    viewportWidth = 0,
+  } = {}) {
+    const safePrevW = Math.max(1, Number(prevPlotWidth) || 1);
+    const safeNextW = Math.max(1, Number(nextPlotWidth) || 1);
+    const safePrevScroll = Math.max(0, Number(prevScrollLeft) || 0);
+    const safeAnchor = Math.max(0, Number(anchorViewportX) || 0);
+    const frac = Math.min(1, Math.max(0, (safePrevScroll + safeAnchor) / safePrevW));
+    const rawNext = frac * safeNextW - safeAnchor;
+    const maxScroll =
+      viewportWidth > 0 ? Math.max(0, safeNextW - Number(viewportWidth)) : Infinity;
+    return Math.round(Math.min(maxScroll, Math.max(0, rawNext)));
+  }
+
+  function formatShortDayLabel(isoDate, includeYear = false) {
+    const parts = parseIsoParts(isoDate);
+    if (!parts) return "";
+    const base = `${SHORT_MONTHS[parts.month - 1]} ${parts.day}`;
+    return includeYear ? `${base} '${String(parts.year).slice(-2)}` : base;
+  }
+
+  function computeZoomAdaptiveXAxisTicks(mergedData, rawRange, zoomFactor = 1) {
+    const zoom = clampZoomFactor(zoomFactor);
+    if (zoom <= 1.05) {
+      return computeXAxisTicks(mergedData, rawRange);
+    }
+    const range = normalizeCompareRange(rawRange);
+    if (!mergedData.length) return [];
+
+    if (range === COMPARE_RANGES.THIS_WEEK_VS_LAST_WEEK) {
+      return mergedData.map((pt) => {
+        const wd = SHORT_WEEKDAYS_ISO[(pt.day - 1) % 7] || `Day ${pt.day}`;
+        const dateStr = zoom >= 2 ? formatShortDayLabel(pt.date || pt.previousDate, false) : "";
+        return { day: pt.day, label: dateStr ? `${wd} (${dateStr})` : wd };
+      });
+    }
+
+    const targetTicks = Math.max(6, Math.round(6 * zoom));
+    const total = mergedData.length;
+    const rollingYears = COMPARE_META[range]?.rollingYears || 0;
+    const isYearLike = rollingYears > 0 || range === COMPARE_RANGES.THIS_YEAR_VS_LAST_YEAR;
+
+    if (isYearLike) {
+      const approxStepDays = total / targetTicks;
+      if (approxStepDays >= 24) {
+        const monthStarts = [];
+        let lastKey = null;
+        for (const pt of mergedData) {
+          const iso = pt.date || pt.previousDate;
+          const parts = parseIsoParts(iso);
+          if (!parts) continue;
+          const key = `${parts.year}-${parts.month}`;
+          if (key !== lastKey) {
+            monthStarts.push({
+              day: pt.day,
+              label: rollingYears > 0 ? formatMonthYearShort(iso) : SHORT_MONTHS[parts.month - 1],
+            });
+            lastKey = key;
+          }
+        }
+        if (monthStarts.length <= targetTicks) return monthStarts;
+        const stride = Math.max(1, Math.ceil(monthStarts.length / targetTicks));
+        return monthStarts.filter((_, idx) => idx % stride === 0);
+      }
+
+      const step = Math.max(1, Math.ceil(total / targetTicks));
+      const ticks = [];
+      for (let idx = 0; idx < total; idx += step) {
+        const pt = mergedData[idx];
+        const iso = pt?.date || pt?.previousDate;
+        ticks.push({
+          day: pt.day,
+          label: formatShortDayLabel(iso, rollingYears > 0) || `Day ${pt.day}`,
+        });
+      }
+      return ticks;
+    }
+
+    const step = Math.max(1, Math.ceil(total / targetTicks));
+    const ticks = [];
+    for (let idx = 0; idx < total; idx += step) {
+      const pt = mergedData[idx];
+      const iso = pt?.date || pt?.previousDate;
+      const dateStr = zoom >= 2.5 ? formatShortDayLabel(iso, false) : "";
+      ticks.push({ day: pt.day, label: dateStr || `Day ${pt.day}` });
+    }
+    return ticks;
+  }
+
   function formatTooltipDateSuffix(point, rawRange) {
     const range = normalizeCompareRange(rawRange);
     if (!point) return "";
@@ -932,8 +1107,9 @@
     const descEl =
       spendingEl.querySelector('[data-external-id="dashboard-widget-card-description"]') ||
       spendingEl.querySelector('[data-external-id="dashboard-widget-card-header"]');
+    const graphEl = spendingEl.querySelector('[data-external-id="cash-flow-dashboard-widget-graph"]');
     const descText = String(descEl?.textContent || "").toLowerCase();
-    const fullText = String(spendingEl.textContent || "").toLowerCase();
+    const fullText = `${descText} ${String(graphEl?.textContent || "").toLowerCase()}`;
 
     if (fullText.includes("average month (last 12 months)")) {
       return COMPARE_RANGES.THIS_MONTH_VS_AVERAGE_MONTH;
@@ -961,17 +1137,120 @@
     return "https://api.monarch.com/graphql";
   }
 
+  let chartQueueChain = Promise.resolve();
+  let lastChartFetchAt = 0;
+  let observedRateLimitUntilMs = 0;
+
+  function readSharedCooldownUntilMs() {
+    let until = observedRateLimitUntilMs;
+    try {
+      const lsVal = Number(window.localStorage?.getItem?.(SHARED_COOLDOWN_LS_KEY) || 0);
+      if (Number.isFinite(lsVal) && lsVal > until) until = lsVal;
+    } catch (_) {}
+    if (until > observedRateLimitUntilMs) observedRateLimitUntilMs = until;
+    return observedRateLimitUntilMs;
+  }
+
+  function recordSharedCooldownMs(pauseMs) {
+    const safe = Math.min(Math.max(Number(pauseMs) || 0, 0), 20_000);
+    if (!(safe > 0)) return;
+    const until = Date.now() + safe;
+    if (until > observedRateLimitUntilMs) observedRateLimitUntilMs = until;
+    try {
+      window.localStorage?.setItem?.(SHARED_COOLDOWN_LS_KEY, String(observedRateLimitUntilMs));
+    } catch (_) {}
+  }
+
+  function chunkTtlMs(endDate) {
+    const historicalCutoffIso = addDaysIso(localTodayIso(), -14);
+    if (endDate && historicalCutoffIso && String(endDate) < historicalCutoffIso) {
+      return HISTORICAL_CACHE_TTL_MS;
+    }
+    return ACTIVE_CACHE_TTL_MS;
+  }
+
+  function readCachedCashFlowChunk(startDate, endDate, { allowStale = false } = {}) {
+    const cacheKey = `${startDate}:${endDate}`;
+    const ttl = chunkTtlMs(endDate);
+    const now = Date.now();
+    const mem = aggregateCache.get(cacheKey);
+    if (mem && (allowStale || now - mem.ts < ttl)) {
+      return mem.rows;
+    }
+    try {
+      const raw = window.localStorage?.getItem?.(`${PERSISTENT_CHUNK_PREFIX}${cacheKey}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.rows) && typeof parsed.ts === "number") {
+          if (allowStale || now - parsed.ts < ttl) {
+            aggregateCache.set(cacheKey, { ts: parsed.ts, rows: parsed.rows });
+            return parsed.rows;
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function writeCachedCashFlowChunk(startDate, endDate, rows) {
+    const cacheKey = `${startDate}:${endDate}`;
+    const ts = Date.now();
+    aggregateCache.set(cacheKey, { ts, rows });
+    try {
+      const ls = window.localStorage;
+      if (!ls || typeof ls.setItem !== "function") return;
+      if (typeof ls.length === "number" && typeof ls.key === "function") {
+        const chunkEntries = [];
+        for (let i = 0; i < ls.length; i++) {
+          const k = ls.key(i);
+          if (k && k.startsWith(PERSISTENT_CHUNK_PREFIX)) {
+            let entryTs = 0;
+            try {
+              entryTs = Number(JSON.parse(ls.getItem(k) || "{}").ts || 0);
+            } catch (_) {}
+            chunkEntries.push({ key: k, ts: entryTs });
+          }
+        }
+        if (chunkEntries.length >= 24) {
+          chunkEntries.sort((a, b) => a.ts - b.ts);
+          const toRemove = chunkEntries.slice(0, chunkEntries.length - 23);
+          for (const old of toRemove) ls.removeItem?.(old.key);
+        }
+      }
+      ls.setItem(`${PERSISTENT_CHUNK_PREFIX}${cacheKey}`, JSON.stringify({ ts, rows }));
+    } catch (_) {}
+  }
+
+  function runPacedChartNetworkTask(taskFn) {
+    const run = async () => {
+      const cooldownUntil = readSharedCooldownUntilMs();
+      const earliest = Math.max(cooldownUntil, lastChartFetchAt > 0 ? lastChartFetchAt + CHUNK_SPACING_MS : 0);
+      const waitMs = earliest - Date.now();
+      if (waitMs > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(waitMs, 15_000)));
+      }
+      lastChartFetchAt = Date.now();
+      return taskFn();
+    };
+    const next = chartQueueChain.then(run, run);
+    chartQueueChain = next.catch(() => {});
+    return next;
+  }
+
   async function fetchSingleCashFlowChunk(startDate, endDate) {
     const cacheKey = `${startDate}:${endDate}`;
-    const cached = aggregateCache.get(cacheKey);
-    if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
-      return cached.rows;
+    const freshCached = readCachedCashFlowChunk(startDate, endDate, { allowStale: false });
+    if (freshCached) {
+      return freshCached;
     }
     if (inFlightRequests.has(cacheKey)) {
       return inFlightRequests.get(cacheKey);
     }
 
-    const promise = (async () => {
+    const promise = runPacedChartNetworkTask(async () => {
+      const rechecked = readCachedCashFlowChunk(startDate, endDate, { allowStale: false });
+      if (rechecked) return rechecked;
+
       const headers = {
         Accept: "application/json",
         "Content-Type": "application/json",
@@ -997,24 +1276,34 @@
         },
       });
 
-      const backoffs = [0, 1400, 3000];
+      const backoffs = [0, 1600, 3200];
       let lastErr = null;
       for (let attempt = 0; attempt < backoffs.length; attempt++) {
         if (backoffs[attempt] > 0) {
           await new Promise((r) => setTimeout(r, backoffs[attempt]));
         }
+        const cooldownWait = readSharedCooldownUntilMs() - Date.now();
+        if (cooldownWait > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(cooldownWait, 10_000)));
+        }
+        lastChartFetchAt = Date.now();
         const resp = await fetch(getGraphqlEndpoint(), {
           method: "POST",
           credentials: "include",
           headers,
           body: payload,
         });
-        if (resp.status === 429 && attempt < backoffs.length - 1) {
+        if (resp.status === 429) {
           const retryAfterSec = Number(resp.headers?.get?.("retry-after"));
-          if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
-            await new Promise((r) => setTimeout(r, Math.min(retryAfterSec * 1000, 8000)));
+          const pauseMs =
+            Number.isFinite(retryAfterSec) && retryAfterSec > 0
+              ? Math.min(retryAfterSec * 1000, 8000)
+              : 2400;
+          recordSharedCooldownMs(pauseMs);
+          if (attempt < backoffs.length - 1) {
+            await new Promise((r) => setTimeout(r, pauseMs));
+            continue;
           }
-          continue;
         }
         if (!resp.ok) {
           lastErr = new Error(`Monarch API returned ${resp.status}`);
@@ -1026,11 +1315,13 @@
           break;
         }
         const rows = Array.isArray(json?.data?.byDay) ? json.data.byDay : [];
-        aggregateCache.set(cacheKey, { ts: Date.now(), rows });
+        writeCachedCashFlowChunk(startDate, endDate, rows);
         return rows;
       }
+      const staleFallback = readCachedCashFlowChunk(startDate, endDate, { allowStale: true });
+      if (staleFallback) return staleFallback;
       throw lastErr || new Error("Unable to load cash flow data");
-    })();
+    });
 
     inFlightRequests.set(cacheKey, promise);
     try {
@@ -1040,23 +1331,23 @@
     }
   }
 
+  function isCashFlowWindowFullyCached(startDate, endDate) {
+    const chunks = splitIsoWindowIntoYearlyChunks(startDate, endDate, 365);
+    return chunks.every((c) => readCachedCashFlowChunk(c.startDate, c.endDate, { allowStale: false }) !== null);
+  }
+
   async function fetchDailyCashFlowWindow(startDate, endDate) {
     const chunks = splitIsoWindowIntoYearlyChunks(startDate, endDate, 365);
     if (chunks.length <= 1) {
       return fetchSingleCashFlowChunk(startDate, endDate);
     }
     const byDay = new Map();
-    const concurrency = 3;
-    for (let i = 0; i < chunks.length; i += concurrency) {
-      const slice = chunks.slice(i, i + concurrency);
-      const results = await Promise.all(
-        slice.map((c) => fetchSingleCashFlowChunk(c.startDate, c.endDate))
-      );
-      for (const rows of results) {
-        for (const r of rows) {
-          const day = r?.groupBy?.day;
-          if (day) byDay.set(day, r);
-        }
+    // Paced sequential execution (concurrency = 1) so multi-year comparisons never burst 6-10 queries at once
+    for (const c of chunks) {
+      const rows = await fetchSingleCashFlowChunk(c.startDate, c.endDate);
+      for (const r of rows) {
+        const day = r?.groupBy?.day;
+        if (day) byDay.set(day, r);
       }
     }
     return sortByDayAsc(Array.from(byDay.values()));
@@ -1089,14 +1380,64 @@
     return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches || false;
   }
 
+  function isWarmNativeOrange(colorStr) {
+    const s = String(colorStr || "").trim();
+    if (!s) return false;
+    const hex = /^#([0-9a-f]{6})$/i.exec(s);
+    if (hex) {
+      const r = parseInt(hex[1].slice(0, 2), 16);
+      const g = parseInt(hex[1].slice(2, 4), 16);
+      const b = parseInt(hex[1].slice(4, 6), 16);
+      return r >= 200 && g >= 75 && g <= 170 && b <= 120 && r - g >= 60;
+    }
+    const rgb = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(s);
+    if (rgb) {
+      const r = Number(rgb[1]);
+      const g = Number(rgb[2]);
+      const b = Number(rgb[3]);
+      return r >= 200 && g >= 75 && g <= 170 && b <= 120 && r - g >= 60;
+    }
+    return false;
+  }
+
+  function sampleNativeSpendingOrange(spendingCard) {
+    if (!spendingCard) return;
+    const nativeGraph = spendingCard.querySelector(
+      '[data-external-id="cash-flow-dashboard-widget-graph"]'
+    );
+    if (!nativeGraph) return;
+    const candidates = nativeGraph.querySelectorAll(
+      ".recharts-area-curve, .recharts-line-curve, .recharts-area-area, path[stroke]"
+    );
+    for (const el of candidates) {
+      const attrStroke = el.getAttribute("stroke");
+      if (isWarmNativeOrange(attrStroke)) {
+        widget.sampledNativeOrange = attrStroke.trim();
+        return;
+      }
+      const attrFill = el.getAttribute("fill");
+      if (isWarmNativeOrange(attrFill)) {
+        widget.sampledNativeOrange = attrFill.trim();
+        return;
+      }
+      const cs = window.getComputedStyle(el);
+      if (isWarmNativeOrange(cs?.stroke)) {
+        widget.sampledNativeOrange = cs.stroke.trim();
+        return;
+      }
+    }
+  }
+
   function resolveThemePalette(referenceCard) {
-    const ref = referenceCard || findAnyReferenceWidgetCard();
+    const ref = referenceCard || findSpendingCard() || findAnyReferenceWidgetCard();
     const dark = isDarkTheme(ref);
     const rootStyle = document.documentElement ? window.getComputedStyle(document.documentElement) : null;
     const monarchGreen = rootStyle?.getPropertyValue("--chart-fill-green")?.trim();
-    const monarchRed = rootStyle?.getPropertyValue("--chart-fill-red")?.trim();
-    const monarchOrange = rootStyle?.getPropertyValue("--chart-fill-orange")?.trim();
+    const monarchOrangeRaw = rootStyle?.getPropertyValue("--chart-fill-orange")?.trim();
+    const monarchOrange = isWarmNativeOrange(monarchOrangeRaw) ? monarchOrangeRaw : null;
     const monarchBlue = rootStyle?.getPropertyValue("--chart-fill-blue")?.trim();
+    const nativeSpendingOrange =
+      widget.sampledNativeOrange || monarchOrange || (dark ? "#ff692d" : "#f25f22");
     const cardStyle = ref ? window.getComputedStyle(ref) : null;
 
     const cardBg =
@@ -1130,13 +1471,13 @@
       gridLine: dark ? "rgba(255, 255, 255, 0.08)" : "rgba(25, 25, 24, 0.08)",
       zeroLine: dark ? "rgba(255, 255, 255, 0.24)" : "rgba(25, 25, 24, 0.22)",
       earningColor: monarchGreen || (dark ? "#29b87a" : "#1f9d6b"),
-      spendingOrangeColor: monarchOrange || (dark ? "#ff692d" : "#e5571e"),
-      spendingColor: monarchRed || monarchOrange || (dark ? "#f26444" : "#e54d2e"),
+      spendingOrangeColor: nativeSpendingOrange,
+      spendingColor: nativeSpendingOrange,
       netBarColor: monarchBlue || (dark ? "#38bdf8" : "#0284c7"),
       netLineColor: dark ? "#f5f4f1" : "#191918",
       previousColor: dark ? "#9c9a94" : "#8b8983",
       buttonBorder: dark ? "rgba(255, 255, 255, 0.16)" : "rgba(25, 25, 24, 0.15)",
-      buttonHoverBg: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(25, 25, 24, 0.05)",
+      buttonHoverBg: dark ? "rgba(255, 255, 255, 0.07)" : "rgba(25, 25, 24, 0.06)",
       menuBg: dark ? "#242422" : "#ffffff",
       menuBorder: dark ? "rgba(255, 255, 255, 0.12)" : "rgba(25, 25, 24, 0.12)",
       menuHeaderBg: dark ? "rgba(255, 255, 255, 0.05)" : "rgba(25, 25, 24, 0.045)",
@@ -1149,11 +1490,19 @@
   }
 
   function ensureStylesheet() {
-    if (document.getElementById(STYLE_ID)) return;
-    const style = document.createElement("style");
-    style.id = STYLE_ID;
+    let style = document.getElementById(STYLE_ID);
+    if (style && style.getAttribute("data-mw-ver") === STYLE_VERSION) return;
+    const isNew = !style;
+    if (!style) {
+      style = document.createElement("style");
+      style.id = STYLE_ID;
+    }
+    style.setAttribute("data-mw-ver", STYLE_VERSION);
     style.textContent = `
-      /* Hide native Spending card while Milkweed's unified Spending ▾ pulldown card replaces it in-slot */
+      /* Replace native Spending card contents in-place so there is strictly ONE Spending graph */
+      [data-milkweed-enhanced-spending="1"] > :not(#${PULLDOWN_CARD_ID}) {
+        display: none !important;
+      }
       [data-milkweed-hidden-native-spending="1"] {
         display: none !important;
       }
@@ -1165,9 +1514,25 @@
         --goldi-drawer-width: 0px !important;
       }
       html[data-milkweed-kill-goldi="1"] [data-external-id="minimized-assistant-button"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="floating-assistant"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="persistent-assistant"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="modal-assistant"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="animated-modal-assistant"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="assistant-rail"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="assistant-avatar"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="assistant-avatar-legacy"],
       html[data-milkweed-kill-goldi="1"] [data-testid="assistant-face-hop"],
       html[data-milkweed-kill-goldi="1"] button:has([data-testid="assistant-face-hop"]),
+      html[data-milkweed-kill-goldi="1"] [data-testid="goldi-body"],
+      html[data-milkweed-kill-goldi="1"] button:has([data-testid="goldi-body"]),
+      html[data-milkweed-kill-goldi="1"] .goldi-avatar__eyes--blink,
+      html[data-milkweed-kill-goldi="1"] button:has(.goldi-avatar__eyes--blink),
+      html[data-milkweed-kill-goldi="1"] svg[aria-label="Goldi" i],
+      html[data-milkweed-kill-goldi="1"] button:has(svg[aria-label="Goldi" i]),
       html[data-milkweed-kill-goldi="1"] div[style*="--goldi-drawer-width"],
+      html[data-milkweed-kill-goldi="1"] div[aria-hidden="true"][style*="2147483646"],
+      html[data-milkweed-kill-goldi="1"] button[aria-label="Open assistant"],
+      html[data-milkweed-kill-goldi="1"] button[title="Open assistant"],
       html[data-milkweed-kill-goldi="1"] button[title="Open Monarch assistant"],
       html[data-milkweed-kill-goldi="1"] button[aria-label="Open Monarch assistant"],
       html[data-milkweed-kill-goldi="1"] button[aria-label="Restore AI Assistant"],
@@ -1200,13 +1565,17 @@
         display: none !important;
       }
 
-      .mw-monarch-card {
+      .mw-monarch-card,
+      dialog#${EXPANDED_DIALOG_ID} {
         box-sizing: border-box;
+      }
+      .mw-monarch-card *,
+      dialog#${EXPANDED_DIALOG_ID} * {
+        box-sizing: border-box;
+      }
+      .mw-monarch-card {
         width: 100%;
         position: relative;
-      }
-      .mw-monarch-card * {
-        box-sizing: border-box;
       }
       .mw-earn-header {
         display: flex;
@@ -1215,6 +1584,7 @@
         min-height: 56px;
         padding: 12px 20px;
         gap: 12px;
+        flex-shrink: 0;
       }
       .mw-earn-title-group {
         display: flex;
@@ -1259,46 +1629,80 @@
         font-weight: 400;
         line-height: 1.35;
         white-space: nowrap;
-        font-variant-numeric: tabular-nums;
       }
       .mw-earn-actions {
         display: flex;
         align-items: center;
-        gap: 6px;
+        gap: 4px;
         position: relative;
         flex-shrink: 0;
       }
-      .mw-earn-menu-btn {
-        width: 34px;
-        height: 34px;
-        border-radius: 999px;
+      .mw-earn-icon-btn {
+        width: 32px;
+        height: 32px;
+        min-inline-size: 28px;
+        min-block-size: 28px;
+        border: 0;
+        border-radius: 8px;
         display: inline-flex;
         align-items: center;
         justify-content: center;
         background: transparent;
         cursor: pointer;
         padding: 0;
-        transition: background-color 120ms ease;
+        transition: background-color 120ms ease, color 120ms ease;
       }
-      .mw-earn-menu-btn:focus-visible {
+      .mw-earn-icon-btn:focus-visible {
         outline: 2px solid #3cc3f0;
         outline-offset: 2px;
       }
       .mw-earn-menu-popover {
-        position: fixed;
-        inset: auto;
-        margin: 0;
-        z-index: 9999;
         width: 262px;
         padding: 6px;
         border-radius: 12px;
         box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36), 0 2px 8px rgba(0, 0, 0, 0.18);
+        max-height: min(440px, calc(100dvh - 24px));
+        overflow-y: auto;
+      }
+      .mw-earn-menu-popover:not([popover]) {
+        position: fixed;
+        inset: auto;
+        margin: 0;
+        z-index: 2147483645;
+      }
+      .mw-earn-menu-popover[popover]:not(:is(:popover-open, .\:popover-open)) {
+        display: none;
+      }
+      @supports (anchor-name: --mw-a) and (position-area: block-end) {
+        .mw-earn-menu-popover[popover] {
+          inset: auto;
+          margin: 0;
+          margin-block: 6px;
+          position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+        }
+        .mw-mode-menu-popover[popover] {
+          position-area: block-end span-inline-end;
+        }
+        .mw-compare-menu-popover[popover] {
+          position-area: block-end span-inline-start;
+        }
+      }
+      @supports not ((anchor-name: --mw-a) and (position-area: block-end)) {
+        .mw-earn-menu-popover[popover] {
+          position: fixed;
+          inset: auto;
+          margin: 0;
+        }
       }
       .mw-earn-menu-popover.is-mode-menu {
         width: 244px;
       }
       .mw-earn-menu-popover[hidden] {
         display: none !important;
+      }
+      .mw-earn-menu-inner {
+        display: flex;
+        flex-direction: column;
       }
       .mw-earn-menu-header {
         padding: 8px 12px;
@@ -1402,7 +1806,7 @@
       .mw-earn-tooltip {
         position: absolute;
         pointer-events: none;
-        z-index: 20;
+        z-index: 30;
         min-width: 214px;
         padding: 10px 12px;
         border-radius: 10px;
@@ -1457,6 +1861,123 @@
         justify-content: center;
         font-size: 13.5px;
       }
+
+      /* Full-Dashboard Expanded Chart <dialog> + Zoom & Left/Right Pan */
+      dialog#${EXPANDED_DIALOG_ID} {
+        position: fixed;
+        inset: auto;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        max-width: none;
+        max-height: none;
+        overflow: hidden;
+      }
+      dialog#${EXPANDED_DIALOG_ID}[open] {
+        display: flex;
+        flex-direction: column;
+      }
+      dialog#${EXPANDED_DIALOG_ID}:modal {
+        overscroll-behavior: contain;
+      }
+      dialog#${EXPANDED_DIALOG_ID}::backdrop {
+        background: rgba(0, 0, 0, 0.44);
+        overflow: hidden;
+        overscroll-behavior: contain;
+      }
+      dialog#${EXPANDED_DIALOG_ID} .mw-earn-body {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        padding: 16px 22px 18px 22px;
+      }
+      dialog#${EXPANDED_DIALOG_ID} .mw-earn-chart-stage {
+        flex: 1;
+        min-height: 240px;
+        height: auto;
+      }
+      .mw-expanded-stage-row {
+        display: flex;
+        align-items: stretch;
+        width: 100%;
+        height: 100%;
+        position: relative;
+      }
+      .mw-expanded-yaxis-pane {
+        flex-shrink: 0;
+        pointer-events: none;
+      }
+      .mw-chart-scroll-viewport {
+        flex: 1;
+        min-width: 0;
+        overflow-x: auto;
+        overflow-y: hidden;
+        overscroll-behavior-x: contain;
+        scrollbar-width: thin;
+        position: relative;
+      }
+      .mw-chart-scroll-viewport.is-zoomed {
+        cursor: grab;
+      }
+      .mw-chart-scroll-viewport.is-dragging {
+        cursor: grabbing;
+      }
+      .mw-chart-scroll-viewport:focus-visible {
+        outline: 2px solid #3cc3f0;
+        outline-offset: -2px;
+        border-radius: 6px;
+      }
+      .mw-zoom-toolbar {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        padding: 2px;
+        border-radius: 8px;
+        margin-right: 4px;
+      }
+      .mw-zoom-btn {
+        min-inline-size: 28px;
+        min-block-size: 28px;
+        height: 28px;
+        padding: 0 7px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        transition: background-color 110ms ease, opacity 110ms ease;
+      }
+      .mw-zoom-btn.mw-zoom-reset-btn {
+        min-inline-size: 44px;
+        font-size: 12.5px;
+      }
+      .mw-zoom-btn[aria-disabled="true"] {
+        opacity: 0.38;
+        cursor: not-allowed;
+      }
+      .mw-zoom-btn:focus-visible {
+        outline: 2px solid #3cc3f0;
+        outline-offset: 1px;
+      }
+      .mw-expanded-hint {
+        font-size: 12px;
+        margin-left: 6px;
+        opacity: 0.72;
+        white-space: nowrap;
+      }
+      @media (max-width: 820px) {
+        .mw-expanded-hint {
+          display: none;
+        }
+      }
+
       #${CUSTOMIZE_GROUP_ID} {
         display: flex;
         flex-direction: column;
@@ -1486,7 +2007,9 @@
         transform: translateX(18px);
       }
     `;
-    (document.head || document.documentElement).appendChild(style);
+    if (isNew) {
+      (document.head || document.documentElement).appendChild(style);
+    }
   }
 
   function isOnDashboardRoute() {
@@ -1547,10 +2070,50 @@
 
   // --- Menu Positioning & Keyboard Focus Helpers ---
 
+  function supportsNativePopover(el) {
+    return Boolean(
+      typeof HTMLElement !== "undefined" &&
+        Object.hasOwn(HTMLElement.prototype, "popover") &&
+        el &&
+        typeof el.showPopover === "function" &&
+        typeof el.hidePopover === "function"
+    );
+  }
+
+  function supportsCssAnchorPositioning() {
+    try {
+      return Boolean(
+        typeof CSS !== "undefined" &&
+          typeof CSS.supports === "function" &&
+          CSS.supports("anchor-name: --mw-a") &&
+          CSS.supports("position-area: block-end")
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isMenuPopoverOpen(menuEl) {
+    if (!menuEl) return false;
+    if (supportsNativePopover(menuEl)) {
+      try {
+        return menuEl.matches(":popover-open");
+      } catch (_) {
+        return !menuEl.hidden;
+      }
+    }
+    return !menuEl.hidden;
+  }
+
   function positionMenuViewportAware(triggerBtn, menuEl, align = "end") {
+    if (supportsNativePopover(menuEl) && supportsCssAnchorPositioning()) {
+      menuEl.style.left = "";
+      menuEl.style.top = "";
+      return;
+    }
     const rect = triggerBtn.getBoundingClientRect();
     const menuWidth = menuEl.offsetWidth || (align === "start" ? 244 : 262);
-    const estHeight = menuEl.offsetHeight || 260;
+    const estHeight = menuEl.offsetHeight || 290;
     const gap = 6;
     const margin = 10;
 
@@ -1569,39 +2132,119 @@
     menuEl.style.top = `${Math.round(Math.max(margin, top))}px`;
   }
 
-  function closeMenus({ restoreFocusTo = null } = {}) {
-    const cardEl = document.getElementById(widget.cardId);
-    widget.modeMenuOpen = false;
-    widget.compareMenuOpen = false;
-    if (!cardEl) return;
-
-    const modeMenu = cardEl.querySelector(".mw-mode-menu-popover");
-    const modeBtn = cardEl.querySelector(".mw-mode-pulldown-btn");
-    const compareMenu = cardEl.querySelector(".mw-compare-menu-popover");
-    const compareBtn = cardEl.querySelector(".mw-earn-menu-btn");
-
-    if (modeMenu) modeMenu.hidden = true;
-    if (modeBtn) modeBtn.setAttribute("aria-expanded", "false");
-    if (compareMenu) compareMenu.hidden = true;
-    if (compareBtn) compareBtn.setAttribute("aria-expanded", "false");
-
-    if (restoreFocusTo === "mode") modeBtn?.focus();
-    if (restoreFocusTo === "compare") compareBtn?.focus();
+  function showMenuOverlay(menuEl, btnEl, align = "end") {
+    menuEl.removeAttribute("hidden");
+    menuEl.hidden = false;
+    if (supportsNativePopover(menuEl)) {
+      if (!isMenuPopoverOpen(menuEl)) {
+        try {
+          menuEl.showPopover({ source: btnEl });
+        } catch (_) {
+          try {
+            menuEl.showPopover();
+          } catch (_err) {
+            // Fallback to attribute display if disconnected
+          }
+        }
+      }
+    }
+    positionMenuViewportAware(btnEl, menuEl, align);
   }
 
-  function openModeMenu({ focusFirst = false } = {}) {
+  function hideMenuOverlay(menuEl) {
+    if (!menuEl) return;
+    if (supportsNativePopover(menuEl)) {
+      if (isMenuPopoverOpen(menuEl)) {
+        try {
+          menuEl.hidePopover();
+        } catch (_) {}
+      }
+    } else {
+      menuEl.hidden = true;
+    }
+  }
+
+  function syncOpenMenusOnScroll() {
+    if (!widget.modeMenuOpen && !widget.compareMenuOpen) return;
+    const host = widget.openMenuHost || document.getElementById(widget.cardId);
+    if (!host) return;
+
+    const isMode = widget.modeMenuOpen;
+    const btn = host.querySelector(isMode ? ".mw-mode-pulldown-btn" : ".mw-earn-menu-btn");
+    const menu = host.querySelector(isMode ? ".mw-mode-menu-popover" : ".mw-compare-menu-popover");
+    if (!btn || !menu || !isMenuPopoverOpen(menu)) return;
+
+    // If the dashboard panel scrolled underneath Monarch's sticky top bar or off-screen, close cleanly
+    // so the pulldown never floats detached over other UI chrome.
+    if (host.id !== EXPANDED_DIALOG_ID) {
+      const rect = btn.getBoundingClientRect();
+      const mainEl = host.closest?.("main") || document.querySelector("main");
+      const minVisibleTop = mainEl ? Math.max(0, mainEl.getBoundingClientRect().top) : 0;
+      if (rect.bottom <= minVisibleTop + 4 || rect.top >= (window.innerHeight || 900) - 4) {
+        closeMenus();
+        return;
+      }
+      if (typeof document.elementFromPoint === "function" && rect.width > 0 && rect.height > 0) {
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const topHit = document.elementFromPoint(cx, cy);
+        if (topHit && !btn.contains(topHit) && !menu.contains(topHit) && !host.contains(topHit)) {
+          closeMenus();
+          return;
+        }
+      }
+    }
+
+    positionMenuViewportAware(btn, menu, isMode ? "start" : "end");
+  }
+
+  function getMenuHosts() {
+    const hosts = [];
     const cardEl = document.getElementById(widget.cardId);
-    if (!cardEl) return;
+    if (cardEl) hosts.push(cardEl);
+    const dlgEl = document.getElementById(EXPANDED_DIALOG_ID);
+    if (dlgEl) hosts.push(dlgEl);
+    return hosts;
+  }
+
+  function closeMenus({ restoreFocusTo = null } = {}) {
+    const prevHost = widget.openMenuHost;
+    widget.modeMenuOpen = false;
+    widget.compareMenuOpen = false;
+    widget.openMenuHost = null;
+
+    for (const hostEl of getMenuHosts()) {
+      const modeMenu = hostEl.querySelector(".mw-mode-menu-popover");
+      const modeBtn = hostEl.querySelector(".mw-mode-pulldown-btn");
+      const compareMenu = hostEl.querySelector(".mw-compare-menu-popover");
+      const compareBtn = hostEl.querySelector(".mw-earn-menu-btn");
+
+      if (modeMenu) hideMenuOverlay(modeMenu);
+      if (modeBtn) modeBtn.setAttribute("aria-expanded", "false");
+      if (compareMenu) hideMenuOverlay(compareMenu);
+      if (compareBtn) compareBtn.setAttribute("aria-expanded", "false");
+    }
+
+    const focusHost = prevHost || document.getElementById(widget.cardId);
+    if (focusHost) {
+      if (restoreFocusTo === "mode") focusHost.querySelector(".mw-mode-pulldown-btn")?.focus();
+      if (restoreFocusTo === "compare") focusHost.querySelector(".mw-earn-menu-btn")?.focus();
+    }
+  }
+
+  function openModeMenu(hostEl, { focusFirst = false } = {}) {
+    const targetHost = hostEl || document.getElementById(widget.cardId);
+    if (!targetHost) return;
     closeMenus();
-    const menuEl = cardEl.querySelector(".mw-mode-menu-popover");
-    const btnEl = cardEl.querySelector(".mw-mode-pulldown-btn");
+    const menuEl = targetHost.querySelector(".mw-mode-menu-popover");
+    const btnEl = targetHost.querySelector(".mw-mode-pulldown-btn");
     if (!menuEl || !btnEl) return;
 
     widget.modeMenuOpen = true;
-    menuEl.hidden = false;
+    widget.openMenuHost = targetHost;
     btnEl.setAttribute("aria-expanded", "true");
-    renderAllMenuStates(cardEl);
-    positionMenuViewportAware(btnEl, menuEl, "start");
+    renderAllMenuStates(targetHost);
+    showMenuOverlay(menuEl, btnEl, "start");
     if (focusFirst) {
       const target =
         menuEl.querySelector('[aria-checked="true"]') ||
@@ -1610,19 +2253,19 @@
     }
   }
 
-  function openCompareMenu({ focusFirst = false } = {}) {
-    const cardEl = document.getElementById(widget.cardId);
-    if (!cardEl) return;
+  function openCompareMenu(hostEl, { focusFirst = false } = {}) {
+    const targetHost = hostEl || document.getElementById(widget.cardId);
+    if (!targetHost) return;
     closeMenus();
-    const menuEl = cardEl.querySelector(".mw-compare-menu-popover");
-    const btnEl = cardEl.querySelector(".mw-earn-menu-btn");
+    const menuEl = targetHost.querySelector(".mw-compare-menu-popover");
+    const btnEl = targetHost.querySelector(".mw-earn-menu-btn");
     if (!menuEl || !btnEl) return;
 
     widget.compareMenuOpen = true;
-    menuEl.hidden = false;
+    widget.openMenuHost = targetHost;
     btnEl.setAttribute("aria-expanded", "true");
-    renderAllMenuStates(cardEl);
-    positionMenuViewportAware(btnEl, menuEl, "end");
+    renderAllMenuStates(targetHost);
+    showMenuOverlay(menuEl, btnEl, "end");
     if (focusFirst) {
       const target =
         menuEl.querySelector('[aria-checked="true"]') ||
@@ -1631,13 +2274,28 @@
     }
   }
 
-  function wireMenuKeyboardNavigation(popoverEl, menuKind) {
-    if (!("focusGroup" in HTMLElement.prototype)) {
-      popoverEl.setAttribute("role", "menu");
-      popoverEl.querySelectorAll("a[href]:not([role]), button:not([role])").forEach((item) => {
+  function wireMenuKeyboardNavigation(popoverEl, focusGroupEl, triggerBtn, hostEl, menuKind) {
+    if (
+      typeof HTMLElement === "undefined" ||
+      !("focusGroup" in HTMLElement.prototype)
+    ) {
+      focusGroupEl.setAttribute("role", "menu");
+      focusGroupEl.querySelectorAll("a[href]:not([role]), button:not([role])").forEach((item) => {
         item.setAttribute("role", "menuitem");
       });
     }
+    popoverEl.addEventListener("toggle", (e) => {
+      if (e?.newState === "closed") {
+        triggerBtn.setAttribute("aria-expanded", "false");
+        if (menuKind === "mode" && widget.openMenuHost === hostEl) {
+          widget.modeMenuOpen = false;
+          if (!widget.compareMenuOpen) widget.openMenuHost = null;
+        } else if (menuKind === "compare" && widget.openMenuHost === hostEl) {
+          widget.compareMenuOpen = false;
+          if (!widget.modeMenuOpen) widget.openMenuHost = null;
+        }
+      }
+    });
     popoverEl.addEventListener("keydown", (e) => {
       const items = Array.from(popoverEl.querySelectorAll("button, a[href]")).filter(
         (el) => !el.disabled && el.getAttribute("aria-disabled") !== "true"
@@ -1717,46 +2375,189 @@
     }
   }
 
-  // --- Card Mounting & Unmounting ---
+  // --- Card Mounting, In-Place Native Replacement & Expanded Dashboard <dialog> ---
 
   function restoreNativeSpendingCard() {
-    const hiddenCards = document.querySelectorAll('[data-milkweed-hidden-native-spending="1"]');
-    hiddenCards.forEach((el) => el.removeAttribute("data-milkweed-hidden-native-spending"));
+    document
+      .querySelectorAll('[data-milkweed-hidden-native-spending="1"]')
+      .forEach((el) => el.removeAttribute("data-milkweed-hidden-native-spending"));
+    document
+      .querySelectorAll('[data-milkweed-enhanced-spending="1"]')
+      .forEach((el) => el.removeAttribute("data-milkweed-enhanced-spending"));
+    document.querySelectorAll('[data-mw-hidden-native-child="1"]').forEach((el) => {
+      el.style.removeProperty("display");
+      el.removeAttribute("data-mw-hidden-native-child");
+    });
+  }
+
+  function closeExpandedChartDialog() {
+    const dlg = document.getElementById(EXPANDED_DIALOG_ID);
+    if (dlg && dlg.open) {
+      try {
+        dlg.close();
+      } catch (_) {
+        dlg.removeAttribute("open");
+      }
+    }
+    widget.isExpanded = false;
+    const cardExpandBtn = document
+      .getElementById(widget.cardId)
+      ?.querySelector(".mw-earn-expand-btn");
+    if (cardExpandBtn) {
+      cardExpandBtn.setAttribute("aria-expanded", "false");
+    }
   }
 
   function unmountPulldownCard() {
+    closeExpandedChartDialog();
+    if (widget.expandedResizeObserver) {
+      widget.expandedResizeObserver.disconnect();
+      widget.expandedResizeObserver = null;
+    }
+    document.getElementById(EXPANDED_DIALOG_ID)?.remove();
     if (widget.resizeObserver) {
       widget.resizeObserver.disconnect();
       widget.resizeObserver = null;
     }
     widget.modeMenuOpen = false;
     widget.compareMenuOpen = false;
-    const el = document.getElementById(widget.cardId);
-    if (el) el.remove();
+    widget.openMenuHost = null;
+    document.querySelectorAll(`#${widget.cardId}`).forEach((el) => el.remove());
     document.getElementById(LEGACY_EARNING_CARD_ID)?.remove();
     document.getElementById(LEGACY_EVS_CARD_ID)?.remove();
     restoreNativeSpendingCard();
   }
 
-  function buildPulldownCardDom() {
-    const card = document.createElement("section");
-    card.id = widget.cardId;
-    card.className = "mw-monarch-card";
-    card.setAttribute("data-external-id", widget.externalId);
-    card.setAttribute("aria-label", `${modeTitle(widget.selectedMode)} comparison`);
+  function createExpandIconSvg(isCollapse = false) {
+    const svg = createSvgEl("svg", {
+      width: "15",
+      height: "15",
+      viewBox: "0 0 16 16",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.75",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    });
+    if (isCollapse) {
+      svg.appendChild(createSvgEl("path", { d: "M14 6h-4V2" }));
+      svg.appendChild(createSvgEl("path", { d: "M10 6l4.2-4.2" }));
+      svg.appendChild(createSvgEl("path", { d: "M2 10h4v4" }));
+      svg.appendChild(createSvgEl("path", { d: "M6 10l-4.2 4.2" }));
+    } else {
+      svg.appendChild(createSvgEl("path", { d: "M10 2h4v4" }));
+      svg.appendChild(createSvgEl("path", { d: "M14 2L9.5 6.5" }));
+      svg.appendChild(createSvgEl("path", { d: "M6 14H2v-4" }));
+      svg.appendChild(createSvgEl("path", { d: "M2 14l4.5-4.5" }));
+    }
+    return svg;
+  }
 
+  function formatZoomLabel(zoom) {
+    const rounded = Math.round(zoom * 10) / 10;
+    return Number.isInteger(rounded) ? `${rounded}×` : `${rounded.toFixed(1)}×`;
+  }
+
+  function wireToolbarRovingFallback(toolbarEl) {
+    if ("focusGroup" in HTMLElement.prototype) return;
+    const getItems = () =>
+      Array.from(toolbarEl.querySelectorAll("button")).filter((el) => !el.disabled);
+    const initItems = getItems();
+    initItems.forEach((btn, i) => {
+      btn.tabIndex = i === 0 ? 0 : -1;
+    });
+    toolbarEl.addEventListener("keydown", (e) => {
+      const items = getItems();
+      const idx = items.indexOf(document.activeElement);
+      if (idx < 0) return;
+      let next = -1;
+      if (e.key === "ArrowRight") next = (idx + 1) % items.length;
+      else if (e.key === "ArrowLeft") next = (idx - 1 + items.length) % items.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = items.length - 1;
+      if (next < 0) return;
+      e.preventDefault();
+      items[idx].tabIndex = -1;
+      items[next].tabIndex = 0;
+      items[next].focus({ preventScroll: true });
+    });
+  }
+
+  function buildZoomToolbarDom() {
+    const toolbar = document.createElement("div");
+    toolbar.className = "mw-zoom-toolbar";
+    toolbar.setAttribute("role", "toolbar");
+    toolbar.setAttribute("focusgroup", "toolbar wrap");
+    toolbar.setAttribute("aria-label", "Chart zoom controls");
+
+    const zoomOutBtn = document.createElement("button");
+    zoomOutBtn.type = "button";
+    zoomOutBtn.className = "mw-zoom-btn mw-zoom-out-btn";
+    zoomOutBtn.setAttribute("aria-label", "Zoom out");
+    zoomOutBtn.setAttribute("title", "Zoom out (-)");
+    zoomOutBtn.textContent = "−";
+
+    const zoomResetBtn = document.createElement("button");
+    zoomResetBtn.type = "button";
+    zoomResetBtn.className = "mw-zoom-btn mw-zoom-reset-btn";
+    zoomResetBtn.setAttribute("aria-label", "Reset zoom to 1x");
+    zoomResetBtn.setAttribute("title", "Reset zoom (0)");
+    zoomResetBtn.textContent = formatZoomLabel(widget.zoomFactor);
+
+    const zoomInBtn = document.createElement("button");
+    zoomInBtn.type = "button";
+    zoomInBtn.className = "mw-zoom-btn mw-zoom-in-btn";
+    zoomInBtn.setAttribute("aria-label", "Zoom in");
+    zoomInBtn.setAttribute("title", "Zoom in (+)");
+    zoomInBtn.textContent = "+";
+
+    for (const btn of [zoomOutBtn, zoomResetBtn, zoomInBtn]) {
+      btn.addEventListener("mouseenter", () => {
+        if (btn.getAttribute("aria-disabled") !== "true") {
+          btn.style.backgroundColor = resolveThemePalette().buttonHoverBg;
+        }
+      });
+      btn.addEventListener("mouseleave", () => {
+        btn.style.backgroundColor = "transparent";
+      });
+    }
+
+    zoomOutBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (zoomOutBtn.getAttribute("aria-disabled") === "true") return;
+      setExpandedZoom(widget.zoomFactor / ZOOM_STEP);
+    });
+    zoomResetBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (zoomResetBtn.getAttribute("aria-disabled") === "true") return;
+      setExpandedZoom(ZOOM_MIN);
+    });
+    zoomInBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (zoomInBtn.getAttribute("aria-disabled") === "true") return;
+      setExpandedZoom(widget.zoomFactor * ZOOM_STEP);
+    });
+
+    toolbar.append(zoomOutBtn, zoomResetBtn, zoomInBtn);
+    wireToolbarRovingFallback(toolbar);
+    return toolbar;
+  }
+
+  function buildSurfaceHeaderDom(hostEl, { idPrefix, isExpanded = false }) {
     const header = document.createElement("div");
     header.className = "mw-earn-header";
 
     const titleGroup = document.createElement("div");
     titleGroup.className = "mw-earn-title-group";
 
-    // Left pull-down trigger: "Spending ▾" / "Earning ▾" / "Earning versus Spending ▾"
-    const modeBtnId = "mw-mode-pulldown-trigger";
+    const modeAnchorName = `--${idPrefix}-mode-anchor`;
+    const modeBtnId = `${idPrefix}-mode-pulldown-trigger`;
     const modeBtn = document.createElement("button");
     modeBtn.id = modeBtnId;
     modeBtn.type = "button";
     modeBtn.className = "mw-mode-pulldown-btn";
+    modeBtn.style.setProperty("anchor-name", modeAnchorName);
     modeBtn.setAttribute("aria-haspopup", "menu");
     modeBtn.setAttribute("aria-expanded", "false");
     modeBtn.setAttribute("aria-label", "Select chart view");
@@ -1782,12 +2583,19 @@
     chevronWrap.appendChild(chevronSvg);
     modeBtn.append(modeLabel, chevronWrap);
 
-    // Immediately-following mode menu popover (avoids implicit aria-details)
     const modePopover = document.createElement("div");
+    modePopover.id = `${idPrefix}-mode-menu-popover`;
     modePopover.className = "mw-earn-menu-popover is-mode-menu mw-mode-menu-popover";
-    modePopover.setAttribute("focusgroup", "menu nomemory");
-    modePopover.setAttribute("aria-labelledby", modeBtnId);
-    modePopover.hidden = true;
+    modePopover.setAttribute("popover", "auto");
+    modePopover.style.setProperty("position-anchor", modeAnchorName);
+    if (!supportsNativePopover(modePopover)) {
+      modePopover.hidden = true;
+    }
+
+    const modeMenuInner = document.createElement("div");
+    modeMenuInner.className = "mw-earn-menu-inner";
+    modeMenuInner.setAttribute("focusgroup", "menu nomemory");
+    modeMenuInner.setAttribute("aria-labelledby", modeBtnId);
 
     const modeRadioGroup = document.createElement("div");
     modeRadioGroup.setAttribute("role", "group");
@@ -1802,6 +2610,10 @@
       item.setAttribute("aria-checked", opt.key === widget.selectedMode ? "true" : "false");
       item.textContent = opt.label;
 
+      // Prevent Safari on macOS from blurring the menu onto <dialog> during mousedown before click fires
+      item.addEventListener("mousedown", (e) => {
+        if (e.button === 0) e.preventDefault();
+      });
       item.addEventListener("pointermove", () => {
         item.focus({ preventScroll: true });
       });
@@ -1828,12 +2640,12 @@
       });
       modeRadioGroup.appendChild(item);
     });
-    modePopover.appendChild(modeRadioGroup);
+    modeMenuInner.appendChild(modeRadioGroup);
 
     const modeSep = document.createElement("hr");
     modeSep.className = "mw-menu-sep";
     modeSep.setAttribute("aria-hidden", "true");
-    modePopover.appendChild(modeSep);
+    modeMenuInner.appendChild(modeSep);
 
     const cashLink = document.createElement("a");
     cashLink.className = "mw-earn-menu-item mw-cashflow-link";
@@ -1845,6 +2657,9 @@
     cashLinkHint.setAttribute("aria-hidden", "true");
     cashLinkHint.textContent = "↗";
     cashLink.append(cashLinkLabel, cashLinkHint);
+    cashLink.addEventListener("mousedown", (e) => {
+      if (e.button === 0) e.preventDefault();
+    });
     cashLink.addEventListener("pointermove", () => {
       cashLink.focus({ preventScroll: true });
     });
@@ -1858,26 +2673,28 @@
       const href = resolveCashFlowHref();
       cashLink.href = href;
       closeMenus();
+      if (isExpanded) closeExpandedChartDialog();
       if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
       e.preventDefault();
       navigateSpa(href);
     });
-    modePopover.appendChild(cashLink);
-    wireMenuKeyboardNavigation(modePopover, "mode");
+    modeMenuInner.appendChild(cashLink);
+    modePopover.appendChild(modeMenuInner);
+    wireMenuKeyboardNavigation(modePopover, modeMenuInner, modeBtn, hostEl, "mode");
 
     modeBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       const keyboardOpen = e.detail === 0;
-      if (widget.modeMenuOpen) {
+      if (widget.modeMenuOpen && widget.openMenuHost === hostEl) {
         closeMenus({ restoreFocusTo: keyboardOpen ? "mode" : null });
       } else {
-        openModeMenu({ focusFirst: keyboardOpen });
+        openModeMenu(hostEl, { focusFirst: keyboardOpen });
       }
     });
     modeBtn.addEventListener("keydown", (e) => {
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        openModeMenu({ focusFirst: true });
+        openModeMenu(hostEl, { focusFirst: true });
       }
     });
     modeBtn.addEventListener("mouseenter", () => {
@@ -1893,15 +2710,63 @@
 
     titleGroup.append(modeBtn, modePopover, subtitle);
 
-    // Right Compare (...) trigger & menu
+    if (isExpanded) {
+      const hint = document.createElement("span");
+      hint.className = "mw-expanded-hint";
+      hint.textContent = "· Pinch, wheel, or +/− to zoom · Scroll or drag to pan";
+      titleGroup.appendChild(hint);
+    }
+
+    // Right actions: [Zoom toolbar in expanded view] + Expand/Collapse button (left of ...) + ... Compare button
     const actions = document.createElement("div");
     actions.className = "mw-earn-actions";
 
-    const compareBtnId = "mw-compare-menu-trigger";
+    if (isExpanded) {
+      actions.appendChild(buildZoomToolbarDom());
+    }
+
+    const expandBtn = document.createElement("button");
+    expandBtn.type = "button";
+    expandBtn.className = "mw-earn-icon-btn mw-earn-expand-btn";
+    if (isExpanded) {
+      expandBtn.setAttribute("aria-label", "Collapse chart");
+      expandBtn.setAttribute("title", "Collapse chart (Esc)");
+      expandBtn.setAttribute("aria-pressed", "true");
+      expandBtn.appendChild(createExpandIconSvg(true));
+      expandBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeMenus();
+        closeExpandedChartDialog();
+      });
+    } else {
+      expandBtn.setAttribute("aria-label", "Expand chart to dashboard");
+      expandBtn.setAttribute("title", "Expand chart");
+      expandBtn.setAttribute("aria-haspopup", "dialog");
+      expandBtn.setAttribute("aria-expanded", widget.isExpanded ? "true" : "false");
+      expandBtn.appendChild(createExpandIconSvg(false));
+      expandBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeMenus();
+        openExpandedChartDialog();
+      });
+    }
+    expandBtn.addEventListener("mouseenter", () => {
+      const pal = resolveThemePalette();
+      expandBtn.style.backgroundColor = pal.buttonHoverBg;
+      expandBtn.style.color = pal.textPrimary;
+    });
+    expandBtn.addEventListener("mouseleave", () => {
+      expandBtn.style.backgroundColor = "transparent";
+      expandBtn.style.color = resolveThemePalette().textSecondary;
+    });
+
+    const compareAnchorName = `--${idPrefix}-compare-anchor`;
+    const compareBtnId = `${idPrefix}-compare-menu-trigger`;
     const menuBtn = document.createElement("button");
     menuBtn.id = compareBtnId;
     menuBtn.type = "button";
-    menuBtn.className = "mw-earn-menu-btn";
+    menuBtn.className = "mw-earn-icon-btn mw-earn-menu-btn";
+    menuBtn.style.setProperty("anchor-name", compareAnchorName);
     menuBtn.setAttribute("aria-label", "Compare timeframe options");
     menuBtn.setAttribute("aria-haspopup", "menu");
     menuBtn.setAttribute("aria-expanded", "false");
@@ -1919,16 +2784,24 @@
     menuBtn.appendChild(dotsSvg);
 
     const comparePopover = document.createElement("div");
+    comparePopover.id = `${idPrefix}-compare-menu-popover`;
     comparePopover.className = "mw-earn-menu-popover mw-compare-menu-popover";
-    comparePopover.setAttribute("focusgroup", "menu nomemory");
-    comparePopover.setAttribute("aria-labelledby", compareBtnId);
-    comparePopover.hidden = true;
+    comparePopover.setAttribute("popover", "auto");
+    comparePopover.style.setProperty("position-anchor", compareAnchorName);
+    if (!supportsNativePopover(comparePopover)) {
+      comparePopover.hidden = true;
+    }
+
+    const compareMenuInner = document.createElement("div");
+    compareMenuInner.className = "mw-earn-menu-inner";
+    compareMenuInner.setAttribute("focusgroup", "menu nomemory");
+    compareMenuInner.setAttribute("aria-labelledby", compareBtnId);
 
     const menuHeader = document.createElement("div");
     menuHeader.className = "mw-earn-menu-header";
     menuHeader.setAttribute("aria-hidden", "true");
     menuHeader.textContent = "Compare";
-    comparePopover.appendChild(menuHeader);
+    compareMenuInner.appendChild(menuHeader);
 
     const appendCompareOptionGroup = (groupLabel, optionsList) => {
       const grp = document.createElement("div");
@@ -1943,6 +2816,10 @@
         item.setAttribute("aria-checked", optLabel === widget.selectedRange ? "true" : "false");
         item.textContent = optLabel;
 
+        // Prevent Safari on macOS from blurring the menu onto <dialog> during mousedown before click fires
+        item.addEventListener("mousedown", (e) => {
+          if (e.button === 0) e.preventDefault();
+        });
         item.addEventListener("pointermove", () => {
           item.focus({ preventScroll: true });
         });
@@ -1963,47 +2840,70 @@
           closeMenus({ restoreFocusTo: keyboardActivated ? "compare" : null });
           if (widget.selectedRange !== optLabel) {
             widget.selectedRange = optLabel;
+            widget.expandedScrollLeft = 0;
+            const expScroller = document
+              .getElementById(EXPANDED_DIALOG_ID)
+              ?.querySelector(".mw-chart-scroll-viewport");
+            if (expScroller) expScroller.scrollLeft = 0;
+            widget.spendingSeries = [];
+            widget.earningSeries = [];
+            widget.evsSeries = [];
             saveLocalPrefs({ selectedRange: optLabel });
-            refreshWidgetData();
+            refreshWidgetData({ immediate: true });
           }
         });
         grp.appendChild(item);
       });
-      comparePopover.appendChild(grp);
+      compareMenuInner.appendChild(grp);
     };
 
     appendCompareOptionGroup("Standard timeframes", STANDARD_COMPARE_OPTIONS);
     const compareSep = document.createElement("hr");
     compareSep.className = "mw-menu-sep";
     compareSep.setAttribute("aria-hidden", "true");
-    comparePopover.appendChild(compareSep);
+    compareMenuInner.appendChild(compareSep);
     appendCompareOptionGroup("Multi-year comparisons", MULTI_YEAR_COMPARE_OPTIONS);
-    wireMenuKeyboardNavigation(comparePopover, "compare");
+    comparePopover.appendChild(compareMenuInner);
+    wireMenuKeyboardNavigation(comparePopover, compareMenuInner, menuBtn, hostEl, "compare");
 
     menuBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       const keyboardOpen = e.detail === 0;
-      if (widget.compareMenuOpen) {
+      if (widget.compareMenuOpen && widget.openMenuHost === hostEl) {
         closeMenus({ restoreFocusTo: keyboardOpen ? "compare" : null });
       } else {
-        openCompareMenu({ focusFirst: keyboardOpen });
+        openCompareMenu(hostEl, { focusFirst: keyboardOpen });
       }
     });
     menuBtn.addEventListener("keydown", (e) => {
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        openCompareMenu({ focusFirst: true });
+        openCompareMenu(hostEl, { focusFirst: true });
       }
     });
     menuBtn.addEventListener("mouseenter", () => {
-      menuBtn.style.backgroundColor = resolveThemePalette().buttonHoverBg;
+      const pal = resolveThemePalette();
+      menuBtn.style.backgroundColor = pal.buttonHoverBg;
+      menuBtn.style.color = pal.textPrimary;
     });
     menuBtn.addEventListener("mouseleave", () => {
       menuBtn.style.backgroundColor = "transparent";
+      menuBtn.style.color = resolveThemePalette().textSecondary;
     });
 
-    actions.append(menuBtn, comparePopover);
+    actions.append(expandBtn, menuBtn, comparePopover);
     header.append(titleGroup, actions);
+    return header;
+  }
+
+  function buildPulldownCardDom() {
+    const card = document.createElement("section");
+    card.id = widget.cardId;
+    card.className = "mw-monarch-card";
+    card.setAttribute("data-external-id", widget.externalId);
+    card.setAttribute("aria-label", `${modeTitle(widget.selectedMode)} comparison`);
+
+    const header = buildSurfaceHeaderDom(card, { idPrefix: "mw-card", isExpanded: false });
 
     const body = document.createElement("div");
     body.className = "mw-earn-body";
@@ -2023,28 +2923,237 @@
     return card;
   }
 
-  function applyCardChromeStyles(card, refCard) {
+  function computeDashboardAreaBounds() {
+    const vw = Math.max(320, window.innerWidth || 1024);
+    const vh = Math.max(320, window.innerHeight || 768);
+    const spendingCard = findSpendingCard();
+    const mainEl = spendingCard?.closest("main") || document.querySelector("main");
+    const inset = 12;
+
+    if (mainEl) {
+      const r = mainEl.getBoundingClientRect();
+      const visLeft = Math.max(0, r.left);
+      const visTop = Math.max(0, r.top);
+      const visRight = Math.min(vw, r.right);
+      const visBottom = Math.min(vh, r.bottom);
+      const availW = visRight - visLeft - inset * 2;
+      const availH = visBottom - visTop - inset * 2;
+      if (availW >= 320 && availH >= 280) {
+        return {
+          left: Math.round(visLeft + inset),
+          top: Math.round(visTop + inset),
+          width: Math.round(availW),
+          height: Math.round(availH),
+        };
+      }
+    }
+
+    return {
+      left: 16,
+      top: 16,
+      width: Math.max(288, vw - 32),
+      height: Math.max(288, vh - 32),
+    };
+  }
+
+  function positionExpandedDialogToDashboard(dialog) {
+    if (!dialog) return;
+    const b = computeDashboardAreaBounds();
+    dialog.style.left = `${b.left}px`;
+    dialog.style.top = `${b.top}px`;
+    dialog.style.width = `${b.width}px`;
+    dialog.style.height = `${b.height}px`;
+  }
+
+  function ensureExpandedChartDialog() {
+    let dialog = document.getElementById(EXPANDED_DIALOG_ID);
+    if (dialog) return dialog;
+
+    dialog = document.createElement("dialog");
+    dialog.id = EXPANDED_DIALOG_ID;
+    dialog.setAttribute("closedby", "any");
+    dialog.setAttribute("aria-label", `${modeTitle(widget.selectedMode)} expanded chart`);
+
+    const header = buildSurfaceHeaderDom(dialog, { idPrefix: "mw-exp", isExpanded: true });
+
+    const body = document.createElement("div");
+    body.className = "mw-earn-body";
+
+    const stage = document.createElement("div");
+    stage.className = "mw-earn-chart-stage";
+
+    const tooltip = document.createElement("div");
+    tooltip.className = "mw-earn-tooltip";
+    tooltip.hidden = true;
+
+    const legend = document.createElement("div");
+    legend.className = "mw-earn-legend";
+
+    body.append(stage, tooltip, legend);
+    dialog.append(header, body);
+
+    if (
+      typeof HTMLDialogElement === "undefined" ||
+      !("closedBy" in HTMLDialogElement.prototype)
+    ) {
+      let downOutside = false;
+      const inBounds = (x, y) => {
+        const r = dialog.getBoundingClientRect();
+        return r.left <= x && x <= r.right && r.top <= y && y <= r.bottom;
+      };
+      dialog.addEventListener("pointerdown", (e) => {
+        downOutside = e.target === dialog && !inBounds(e.clientX, e.clientY);
+      });
+      dialog.addEventListener("pointerup", (e) => {
+        if (downOutside && e.target === dialog && !inBounds(e.clientX, e.clientY)) {
+          dialog.close();
+        }
+        downOutside = false;
+      });
+    }
+
+    dialog.addEventListener("keydown", (e) => {
+      if (widget.modeMenuOpen || widget.compareMenuOpen) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        setExpandedZoom(widget.zoomFactor * ZOOM_STEP);
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        setExpandedZoom(widget.zoomFactor / ZOOM_STEP);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        setExpandedZoom(ZOOM_MIN);
+      } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        const toolbar = dialog.querySelector(".mw-zoom-toolbar");
+        if (toolbar && toolbar.contains(document.activeElement)) return;
+        const scroller = dialog.querySelector(".mw-chart-scroll-viewport");
+        if (scroller && widget.zoomFactor > 1) {
+          e.preventDefault();
+          const delta = e.key === "ArrowLeft" ? -90 : 90;
+          scroller.scrollLeft = Math.max(0, scroller.scrollLeft + delta);
+          widget.expandedScrollLeft = scroller.scrollLeft;
+        }
+      }
+    });
+
+    dialog.addEventListener("close", () => {
+      widget.isExpanded = false;
+      if (widget.openMenuHost === dialog) {
+        closeMenus();
+      }
+      const cardExpandBtn = document
+        .getElementById(widget.cardId)
+        ?.querySelector(".mw-earn-expand-btn");
+      if (cardExpandBtn) {
+        cardExpandBtn.setAttribute("aria-expanded", "false");
+      }
+    });
+
+    (document.body || document.documentElement).appendChild(dialog);
+    return dialog;
+  }
+
+  function openExpandedChartDialog() {
+    ensureStylesheet();
+    const dialog = ensureExpandedChartDialog();
+    positionExpandedDialogToDashboard(dialog);
+    widget.isExpanded = true;
+    const cardExpandBtn = document
+      .getElementById(widget.cardId)
+      ?.querySelector(".mw-earn-expand-btn");
+    if (cardExpandBtn) {
+      cardExpandBtn.setAttribute("aria-expanded", "true");
+    }
+
+    if (!dialog.open) {
+      try {
+        dialog.showModal();
+      } catch (_) {
+        dialog.setAttribute("open", "");
+      }
+    }
+
+    if (!widget.expandedResizeObserver && typeof ResizeObserver === "function") {
+      const stage = dialog.querySelector(".mw-earn-chart-stage");
+      if (stage) {
+        widget.expandedResizeObserver = new ResizeObserver(() => {
+          if (widget.isExpanded && dialog.open) {
+            renderChartSurface(dialog, { isExpanded: true });
+          }
+        });
+        widget.expandedResizeObserver.observe(stage);
+      }
+    }
+
+    renderChartSurface(dialog, { isExpanded: true });
+  }
+
+  function setExpandedZoom(nextZoom, anchorViewportX = null) {
+    const clamped = clampZoomFactor(nextZoom);
+    const dialog = document.getElementById(EXPANDED_DIALOG_ID);
+    const scroller = dialog?.querySelector(".mw-chart-scroll-viewport");
+    const viewportW = Math.max(200, scroller?.clientWidth || 640);
+    const padRight = 18;
+    const basePlotW = Math.max(180, viewportW - padRight * 2);
+    const prevPlotW = Math.round(basePlotW * widget.zoomFactor);
+    const nextPlotW = Math.round(basePlotW * clamped);
+    const prevScroll = scroller ? scroller.scrollLeft : widget.expandedScrollLeft;
+    const anchor = anchorViewportX !== null ? anchorViewportX : viewportW / 2;
+
+    if (clamped === widget.zoomFactor) return;
+    widget.zoomFactor = clamped;
+    widget.expandedScrollLeft =
+      clamped <= ZOOM_MIN
+        ? 0
+        : computeAnchoredScrollLeft({
+            prevScrollLeft: prevScroll,
+            prevPlotWidth: prevPlotW,
+            nextPlotWidth: nextPlotW,
+            anchorViewportX: anchor,
+            viewportWidth: viewportW,
+          });
+
+    if (dialog && dialog.open) {
+      renderChartSurface(dialog, { isExpanded: true });
+    }
+  }
+
+  function applySurfaceChromeStyles(hostEl, refCard, { isExpanded = false } = {}) {
     const palette = resolveThemePalette(refCard);
     const titleText = modeTitle(widget.selectedMode);
-    card.setAttribute("aria-label", `${titleText} comparison`);
-    card.style.backgroundColor = palette.cardBg;
-    card.style.border = palette.cardBorder;
-    card.style.borderRadius = palette.cardRadius;
-    card.style.boxShadow = palette.cardShadow;
-    card.style.fontFamily = palette.fontFamily;
-    card.style.color = palette.textPrimary;
+    const isEmbeddedInNative =
+      !isExpanded && hostEl.parentElement?.getAttribute("data-milkweed-enhanced-spending") === "1";
 
-    const header = card.querySelector(".mw-earn-header");
+    hostEl.setAttribute(
+      "aria-label",
+      isExpanded ? `${titleText} expanded chart` : `${titleText} comparison`
+    );
+    hostEl.style.backgroundColor = isEmbeddedInNative ? "transparent" : palette.cardBg;
+    hostEl.style.border = isEmbeddedInNative ? "0" : palette.cardBorder;
+    hostEl.style.borderRadius = palette.cardRadius;
+    hostEl.style.boxShadow = isExpanded
+      ? "0 24px 64px rgba(0, 0, 0, 0.44)"
+      : isEmbeddedInNative
+      ? "none"
+      : palette.cardShadow;
+    hostEl.style.fontFamily = palette.fontFamily;
+    hostEl.style.color = palette.textPrimary;
+
+    const header = hostEl.querySelector(".mw-earn-header");
     if (header) {
       header.style.borderBottom = `1px solid ${palette.divider}`;
     }
 
-    const modeBtn = card.querySelector(".mw-mode-pulldown-btn");
-    const modeLabel = card.querySelector(".mw-mode-pulldown-label");
+    const modeBtn = hostEl.querySelector(".mw-mode-pulldown-btn");
+    const modeLabel = hostEl.querySelector(".mw-mode-pulldown-label");
     if (modeBtn) modeBtn.style.color = palette.textPrimary;
     if (modeLabel) modeLabel.textContent = titleText;
 
-    const subtitleEl = card.querySelector(".mw-earn-subtitle");
+    const hintEl = hostEl.querySelector(".mw-expanded-hint");
+    if (hintEl) hintEl.style.color = palette.textSecondary;
+
+    const subtitleEl = hostEl.querySelector(".mw-earn-subtitle");
     if (subtitleEl) {
       const meta = COMPARE_META[widget.selectedRange];
       const data = activeSeriesForMode();
@@ -2071,13 +3180,38 @@
       }
     }
 
-    const menuBtn = card.querySelector(".mw-earn-menu-btn");
-    if (menuBtn) {
-      menuBtn.style.border = `1px solid ${palette.buttonBorder}`;
-      menuBtn.style.color = palette.textSecondary;
+    hostEl.querySelectorAll(".mw-earn-icon-btn").forEach((btn) => {
+      btn.style.color = palette.textSecondary;
+    });
+
+    if (isExpanded) {
+      const toolbar = hostEl.querySelector(".mw-zoom-toolbar");
+      if (toolbar) {
+        toolbar.style.border = `1px solid ${palette.buttonBorder}`;
+        toolbar.style.backgroundColor = palette.dark
+          ? "rgba(255, 255, 255, 0.03)"
+          : "rgba(25, 25, 24, 0.03)";
+      }
+      const outBtn = hostEl.querySelector(".mw-zoom-out-btn");
+      const resetBtn = hostEl.querySelector(".mw-zoom-reset-btn");
+      const inBtn = hostEl.querySelector(".mw-zoom-in-btn");
+      if (outBtn) {
+        outBtn.style.color = palette.textPrimary;
+        outBtn.setAttribute("aria-disabled", widget.zoomFactor <= ZOOM_MIN ? "true" : "false");
+      }
+      if (resetBtn) {
+        resetBtn.style.color =
+          widget.zoomFactor > ZOOM_MIN ? palette.spendingOrangeColor : palette.textSecondary;
+        resetBtn.textContent = formatZoomLabel(widget.zoomFactor);
+        resetBtn.setAttribute("aria-disabled", widget.zoomFactor <= ZOOM_MIN ? "true" : "false");
+      }
+      if (inBtn) {
+        inBtn.style.color = palette.textPrimary;
+        inBtn.setAttribute("aria-disabled", widget.zoomFactor >= ZOOM_MAX ? "true" : "false");
+      }
     }
 
-    renderAllMenuStates(card);
+    renderAllMenuStates(hostEl);
   }
 
   function syncDashboardCardsMounted() {
@@ -2095,20 +3229,32 @@
       return;
     }
 
+    sampleNativeSpendingOrange(spendingCard);
     observeSpendingCardDom(spendingCard);
     ensureStylesheet();
 
-    spendingCard.setAttribute("data-milkweed-hidden-native-spending", "1");
+    // Remove any legacy standalone sibling pulldown card outside spendingCard so there is strictly ONE graph
+    document.querySelectorAll(`#${widget.cardId}`).forEach((existing) => {
+      if (existing.parentElement !== spendingCard) {
+        existing.remove();
+      }
+    });
 
-    let card = document.getElementById(widget.cardId);
+    spendingCard.removeAttribute("data-milkweed-hidden-native-spending");
+    spendingCard.setAttribute("data-milkweed-enhanced-spending", "1");
+
+    for (const child of Array.from(spendingCard.children)) {
+      if (child.id !== widget.cardId) {
+        child.setAttribute("data-mw-hidden-native-child", "1");
+        child.style.setProperty("display", "none", "important");
+      }
+    }
+
+    let card = spendingCard.querySelector(`#${widget.cardId}`);
     const isNew = !card;
     if (!card) {
       card = buildPulldownCardDom();
-    }
-
-    const hostParent = spendingCard.parentElement;
-    if (card.parentElement !== hostParent || card.previousElementSibling !== spendingCard) {
-      spendingCard.insertAdjacentElement("afterend", card);
+      spendingCard.appendChild(card);
     }
     card.style.marginTop = "0px";
 
@@ -2116,19 +3262,22 @@
       const stage = card.querySelector(".mw-earn-chart-stage");
       if (stage) {
         widget.resizeObserver = new ResizeObserver(() => {
-          renderWidgetChartBody();
+          const currentCard = document.getElementById(widget.cardId);
+          if (currentCard) {
+            renderChartSurface(currentCard, { isExpanded: false });
+          }
         });
         widget.resizeObserver.observe(stage);
       }
     }
 
-    applyCardChromeStyles(card, findAnyReferenceWidgetCard());
+    applySurfaceChromeStyles(card, spendingCard, { isExpanded: false });
     if (isNew) {
       refreshWidgetData();
     }
   }
 
-  // --- SVG Chart Rendering (Spending, Earning, and Mirror-Image Earning versus Spending) ---
+  // --- SVG Chart Rendering (Spending, Earning, Mirror-Image Earning vs. Spending, and Zoomable Expanded View) ---
 
   function appendLegendEntry(legendEl, labelText, color, styleKind = "solid") {
     const item = document.createElement("span");
@@ -2156,24 +3305,31 @@
     return points.filter((_, idx) => idx % stride === 0 || idx === points.length - 1);
   }
 
-  function renderWidgetChartBody() {
-    const card = document.getElementById(widget.cardId);
-    if (!card) return;
-    const refCard = findAnyReferenceWidgetCard();
-    applyCardChromeStyles(card, refCard);
+  function renderChartSurface(hostEl, { isExpanded = false } = {}) {
+    if (!hostEl) return;
+    const refCard = findSpendingCard() || findAnyReferenceWidgetCard();
+    applySurfaceChromeStyles(hostEl, refCard, { isExpanded });
     const palette = resolveThemePalette(refCard);
 
-    const stage = card.querySelector(".mw-earn-chart-stage");
-    const tooltip = card.querySelector(".mw-earn-tooltip");
-    const legend = card.querySelector(".mw-earn-legend");
+    const stage = hostEl.querySelector(".mw-earn-chart-stage");
+    const tooltip = hostEl.querySelector(".mw-earn-tooltip");
+    const legend = hostEl.querySelector(".mw-earn-legend");
     if (!stage || !tooltip || !legend) return;
+
+    const existingScroller = isExpanded
+      ? stage.querySelector(".mw-chart-scroll-viewport")
+      : null;
+    if (existingScroller) {
+      widget.expandedScrollLeft = existingScroller.scrollLeft;
+    }
 
     const isEvs = widget.selectedMode === CHART_MODES.EARNING_VS_SPENDING;
     const isSpending = widget.selectedMode === CHART_MODES.SPENDING;
     const primarySingleColor = isSpending ? palette.spendingOrangeColor : palette.earningColor;
     const singleMetricLabel = isSpending ? "Spending" : "Earning";
+    const zoom = isExpanded ? clampZoomFactor(widget.zoomFactor) : 1;
 
-    stage.classList.toggle("is-mirror-stage", isEvs);
+    stage.classList.toggle("is-mirror-stage", !isExpanded && isEvs);
     while (stage.firstChild) stage.removeChild(stage.firstChild);
     while (legend.firstChild) legend.removeChild(legend.firstChild);
     tooltip.hidden = true;
@@ -2184,7 +3340,8 @@
     if (widget.isLoading && data.length === 0) {
       const status = document.createElement("div");
       status.className = "mw-earn-status";
-      if (isEvs) status.style.height = "244px";
+      if (!isExpanded && isEvs) status.style.height = "244px";
+      if (isExpanded) status.style.height = "100%";
       status.style.color = palette.textSecondary;
       status.textContent = `Loading ${modeTitle(widget.selectedMode).toLowerCase()} data…`;
       stage.appendChild(status);
@@ -2194,7 +3351,8 @@
     if (widget.errorText && data.length === 0) {
       const status = document.createElement("div");
       status.className = "mw-earn-status";
-      if (isEvs) status.style.height = "244px";
+      if (!isExpanded && isEvs) status.style.height = "244px";
+      if (isExpanded) status.style.height = "100%";
       status.style.color = palette.textSecondary;
       status.textContent = widget.errorText;
       stage.appendChild(status);
@@ -2211,8 +3369,12 @@
       appendLegendEntry(legend, `Net (${meta.previousPeriodLegend})`, palette.previousColor, "dashed");
     }
 
-    const width = Math.max(260, Math.floor(stage.clientWidth || 480));
-    const height = isEvs ? 244 : 202;
+    const stageWidth = Math.max(260, Math.floor(stage.clientWidth || (isExpanded ? 780 : 480)));
+    const stageHeight = isExpanded
+      ? Math.max(240, Math.floor(stage.clientHeight || 420))
+      : isEvs
+      ? 244
+      : 202;
 
     let maxVal = 0;
     for (const pt of data) {
@@ -2248,27 +3410,39 @@
       (m, v) => Math.max(m, formatCurrencyAxis(v).length + (isEvs && v > 0 ? 1 : 0)),
       3
     );
-    const padLeft = Math.max(50, maxLabelLen * 7 + 16);
-    const padRight = 14;
-    const padTop = 10;
-    const padBottom = 28;
-    const plotW = Math.max(80, width - padLeft - padRight);
-    const plotH = Math.max(80, height - padTop - padBottom);
+    const padLeft = Math.max(52, maxLabelLen * 7 + 16);
+    const padRight = isExpanded ? 18 : 14;
+    const padTop = 12;
+    const padBottom = isExpanded ? 34 : 28;
+    const plotH = Math.max(80, stageHeight - padTop - padBottom);
+
+    const viewportW = isExpanded ? Math.max(180, stageWidth - padLeft) : stageWidth;
+    const basePlotW = isExpanded
+      ? Math.max(160, viewportW - padRight * 2)
+      : Math.max(80, stageWidth - padLeft - padRight);
+    const plotW = isExpanded ? Math.round(basePlotW * zoom) : basePlotW;
+    const plotOriginX = isExpanded ? padRight : padLeft;
+    const plotSvgWidth = isExpanded ? plotW + padRight * 2 : stageWidth;
 
     const totalDays = Math.max(1, data.length);
     const xForDay = (day) =>
-      totalDays <= 1 ? padLeft + plotW / 2 : padLeft + ((day - 1) / (totalDays - 1)) * plotW;
+      totalDays <= 1
+        ? plotOriginX + plotW / 2
+        : plotOriginX + ((day - 1) / (totalDays - 1)) * plotW;
     const yForVal = (val) => padTop + plotH - ((val - yMin) / ySpan) * plotH;
 
+    const maxVertices = isExpanded ? Math.max(730, Math.round(600 * zoom)) : 365;
+    const gradSuffix = isExpanded ? "exp" : "card";
+
     const svg = createSvgEl("svg", {
-      width: String(width),
-      height: String(height),
-      viewBox: `0 0 ${width} ${height}`,
+      width: String(plotSvgWidth),
+      height: String(stageHeight),
+      viewBox: `0 0 ${plotSvgWidth} ${stageHeight}`,
       style: "display: block; overflow: visible;",
     });
 
     const defs = createSvgEl("defs");
-    const primaryGradId = `mw-primary-grad-${widget.selectedMode}`;
+    const primaryGradId = `mw-primary-grad-${widget.selectedMode}-${gradSuffix}`;
     const primaryGrad = createSvgEl("linearGradient", {
       id: primaryGradId,
       x1: "0",
@@ -2292,7 +3466,7 @@
     );
     defs.appendChild(primaryGrad);
 
-    const spendGradId = "mw-spend-mirror-grad";
+    const spendGradId = `mw-spend-mirror-grad-${gradSuffix}`;
     if (isEvs) {
       const spendGrad = createSvgEl("linearGradient", {
         id: spendGradId,
@@ -2305,28 +3479,37 @@
         createSvgEl("stop", {
           offset: "0%",
           "stop-color": palette.spendingColor,
-          "stop-opacity": "0.05",
+          "stop-opacity": "0.06",
         })
       );
       spendGrad.appendChild(
         createSvgEl("stop", {
           offset: "100%",
           "stop-color": palette.spendingColor,
-          "stop-opacity": palette.dark ? "0.26" : "0.18",
+          "stop-opacity": palette.dark ? "0.34" : "0.22",
         })
       );
       defs.appendChild(spendGrad);
     }
     svg.appendChild(defs);
 
+    const yAxisSvg = isExpanded
+      ? createSvgEl("svg", {
+          width: String(padLeft),
+          height: String(stageHeight),
+          viewBox: `0 0 ${padLeft} ${stageHeight}`,
+          style: "display: block;",
+        })
+      : null;
+
     for (const tickVal of yTicks) {
       const y = Math.round(yForVal(tickVal)) + 0.5;
       const isZeroCenter = isEvs && tickVal === 0;
       svg.appendChild(
         createSvgEl("line", {
-          x1: padLeft,
+          x1: isExpanded ? 0 : plotOriginX,
           y1: y,
-          x2: padLeft + plotW,
+          x2: isExpanded ? plotSvgWidth : plotOriginX + plotW,
           y2: y,
           stroke: isZeroCenter ? palette.zeroLine : palette.gridLine,
           "stroke-width": isZeroCenter ? "1.25" : "1",
@@ -2342,10 +3525,12 @@
       });
       label.textContent =
         isEvs && tickVal > 0 ? `+${formatCurrencyAxis(tickVal)}` : formatCurrencyAxis(tickVal);
-      svg.appendChild(label);
+      (yAxisSvg || svg).appendChild(label);
     }
 
-    const xTicks = computeXAxisTicks(data, widget.selectedRange);
+    const xTicks = isExpanded
+      ? computeZoomAdaptiveXAxisTicks(data, widget.selectedRange, zoom)
+      : computeXAxisTicks(data, widget.selectedRange);
     for (const xt of xTicks) {
       const x = xForDay(xt.day);
       const textEl = createSvgEl("text", {
@@ -2371,18 +3556,24 @@
       return pts;
     }
 
-    function drawAreaToZero(points, gradientId) {
-      const sampled = downsamplePathPoints(points);
+    function drawAreaToZero(points, fillSpec, fillOpacity = null) {
+      const sampled = downsamplePathPoints(points, maxVertices);
       if (sampled.length < 2) return;
       const zeroY = yForVal(0);
       const parts = [`M ${sampled[0].x.toFixed(2)} ${zeroY.toFixed(2)}`];
       for (const p of sampled) parts.push(`L ${p.x.toFixed(2)} ${p.y.toFixed(2)}`);
       parts.push(`L ${sampled[sampled.length - 1].x.toFixed(2)} ${zeroY.toFixed(2)} Z`);
-      svg.appendChild(createSvgEl("path", { d: parts.join(" "), fill: `url(#${gradientId})` }));
+      svg.appendChild(
+        createSvgEl("path", {
+          d: parts.join(" "),
+          fill: fillSpec,
+          "fill-opacity": fillOpacity !== null ? String(fillOpacity) : undefined,
+        })
+      );
     }
 
     function drawPolyline(points, color, strokeWidth, opts = {}) {
-      const sampled = downsamplePathPoints(points);
+      const sampled = downsamplePathPoints(points, maxVertices);
       if (sampled.length >= 2) {
         const d = sampled
           .map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(2)} ${p.y.toFixed(2)}`)
@@ -2412,14 +3603,15 @@
       }
       if (opts.endDot && points.length >= 1) {
         const last = points[points.length - 1];
+        const useWhiteCenter = Boolean(opts.whiteCenterDot);
         svg.appendChild(
           createSvgEl("circle", {
             cx: last.x,
             cy: last.y,
-            r: "3.5",
-            fill: color,
-            stroke: palette.cardBg,
-            "stroke-width": "1.5",
+            r: useWhiteCenter ? "3.75" : "3.5",
+            fill: useWhiteCenter ? "#ffffff" : color,
+            stroke: useWhiteCenter ? color : palette.cardBg,
+            "stroke-width": useWhiteCenter ? "2.25" : "1.5",
           })
         );
       }
@@ -2428,7 +3620,7 @@
     function drawMiddleNetBars(netPoints) {
       if (!netPoints.length) return;
       const zeroY = yForVal(0);
-      const maxBars = 34;
+      const maxBars = isExpanded ? Math.min(netPoints.length, Math.round(48 * zoom)) : 34;
       const stride = netPoints.length > maxBars ? Math.ceil(netPoints.length / maxBars) : 1;
       const sampled = netPoints.filter(
         (_, idx) => idx % stride === 0 || idx === netPoints.length - 1
@@ -2458,9 +3650,16 @@
     if (!isEvs) {
       const prevPts = extractCoords("previousBalance", 1);
       const currPts = extractCoords("balance", 1);
-      drawAreaToZero(currPts, primaryGradId);
-      drawPolyline(prevPts, palette.previousColor, 2.25);
-      drawPolyline(currPts, primarySingleColor, 2.5, { endDot: true });
+      if (isSpending) {
+        // Match Monarch's native uniform translucent warm orange area fill and crisp thick stroke
+        drawAreaToZero(currPts, primarySingleColor, palette.dark ? 0.45 : 0.22);
+        drawPolyline(prevPts, palette.previousColor, 3.0);
+        drawPolyline(currPts, primarySingleColor, 3.25, { endDot: true, whiteCenterDot: true });
+      } else {
+        drawAreaToZero(currPts, `url(#${primaryGradId})`);
+        drawPolyline(prevPts, palette.previousColor, 2.5);
+        drawPolyline(currPts, primarySingleColor, 2.75, { endDot: true, whiteCenterDot: true });
+      }
     } else {
       const prevEarnPts = extractCoords("previousEarningBalance", 1);
       const prevSpendMirrorPts = extractCoords("previousSpendingBalance", -1);
@@ -2470,24 +3669,24 @@
       const currSpendMirrorPts = extractCoords("spendingBalance", -1);
       const currNetPts = extractCoords("netBalance", 1);
 
-      drawAreaToZero(currEarnPts, primaryGradId);
-      drawAreaToZero(currSpendMirrorPts, spendGradId);
+      drawAreaToZero(currEarnPts, `url(#${primaryGradId})`);
+      drawAreaToZero(currSpendMirrorPts, `url(#${spendGradId})`);
       drawMiddleNetBars(currNetPts);
 
       drawPolyline(prevEarnPts, palette.earningColor, 1.4, { dashed: true, opacity: 0.45 });
       drawPolyline(prevSpendMirrorPts, palette.spendingColor, 1.4, { dashed: true, opacity: 0.45 });
       drawPolyline(prevNetPts, palette.previousColor, 1.75, { dashed: true, opacity: 0.78 });
 
-      drawPolyline(currSpendMirrorPts, palette.spendingColor, 2.25, { endDot: true });
-      drawPolyline(currEarnPts, palette.earningColor, 2.25, { endDot: true });
+      drawPolyline(currSpendMirrorPts, palette.spendingColor, 2.5, { endDot: true });
+      drawPolyline(currEarnPts, palette.earningColor, 2.5, { endDot: true });
       drawPolyline(currNetPts, palette.netLineColor, 2.0, { endDot: true });
     }
 
     const hoverGroup = createSvgEl("g", { style: "display: none; pointer-events: none;" });
     const hoverLine = createSvgEl("line", {
-      x1: padLeft,
+      x1: plotOriginX,
       y1: padTop,
-      x2: padLeft,
+      x2: plotOriginX,
       y2: padTop + plotH,
       stroke: palette.textSecondary,
       "stroke-width": "1",
@@ -2524,15 +3723,17 @@
     svg.appendChild(hoverGroup);
 
     const hitRect = createSvgEl("rect", {
-      x: padLeft,
+      x: plotOriginX,
       y: padTop,
       width: plotW,
       height: plotH,
       fill: "transparent",
-      style: "cursor: crosshair;",
+      style: isExpanded && zoom > 1 ? "cursor: inherit;" : "cursor: crosshair;",
     });
 
     let hoveredPoint = null;
+    let scrollerEl = null;
+    let suppressNextClick = false;
 
     function appendTooltipRow(container, labelText, valText, color, opts = {}) {
       const rowEl = document.createElement("div");
@@ -2565,7 +3766,7 @@
       container.appendChild(rowEl);
     }
 
-    function updateTooltipDom(point, pxX) {
+    function updateTooltipDom(point, stagePxX) {
       while (tooltip.firstChild) tooltip.removeChild(tooltip.firstChild);
       tooltip.style.backgroundColor = palette.tooltipBg;
       tooltip.style.border = `1px solid ${palette.tooltipBorder}`;
@@ -2650,9 +3851,10 @@
 
       tooltip.hidden = false;
       const tipW = tooltip.offsetWidth || 216;
-      let tipLeft = pxX + 20 + 12;
-      if (tipLeft + tipW > width - 4) {
-        tipLeft = Math.max(8, pxX + 20 - tipW - 12);
+      const bodyPaddingX = isExpanded ? 22 : 20;
+      let tipLeft = stagePxX + bodyPaddingX + 12;
+      if (tipLeft + tipW > stageWidth + bodyPaddingX - 4) {
+        tipLeft = Math.max(8, stagePxX + bodyPaddingX - tipW - 12);
       }
       tooltip.style.left = `${Math.round(tipLeft)}px`;
       tooltip.style.top = "14px";
@@ -2661,7 +3863,7 @@
     hitRect.addEventListener("mousemove", (e) => {
       if (!data.length) return;
       const svgRect = svg.getBoundingClientRect();
-      const relX = Math.max(0, Math.min(plotW, e.clientX - svgRect.left - padLeft));
+      const relX = Math.max(0, Math.min(plotW, e.clientX - svgRect.left - plotOriginX));
       const idx =
         totalDays <= 1
           ? 0
@@ -2686,7 +3888,8 @@
         }
       }
 
-      updateTooltipDom(pt, cx);
+      const stagePxX = isExpanded && scrollerEl ? padLeft + (cx - scrollerEl.scrollLeft) : cx;
+      updateTooltipDom(pt, stagePxX);
     });
 
     hitRect.addEventListener("mouseleave", () => {
@@ -2696,9 +3899,14 @@
     });
 
     hitRect.addEventListener("click", () => {
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        return;
+      }
       if (!hoveredPoint) return;
       const targetDate = hoveredPoint.date || hoveredPoint.previousDate;
       if (targetDate) {
+        if (isExpanded) closeExpandedChartDialog();
         navigateSpa(
           `/transactions?startDate=${encodeURIComponent(targetDate)}&endDate=${encodeURIComponent(targetDate)}`
         );
@@ -2706,15 +3914,141 @@
     });
 
     svg.appendChild(hitRect);
-    stage.appendChild(svg);
+
+    if (!isExpanded) {
+      stage.appendChild(svg);
+      return;
+    }
+
+    const rowWrap = document.createElement("div");
+    rowWrap.className = "mw-expanded-stage-row";
+
+    const yAxisPane = document.createElement("div");
+    yAxisPane.className = "mw-expanded-yaxis-pane";
+    yAxisPane.style.width = `${padLeft}px`;
+    if (yAxisSvg) yAxisPane.appendChild(yAxisSvg);
+
+    const scroller = document.createElement("div");
+    scroller.className = "mw-chart-scroll-viewport" + (zoom > 1 ? " is-zoomed" : "");
+    scroller.tabIndex = 0;
+    scroller.setAttribute(
+      "aria-label",
+      `${modeTitle(widget.selectedMode)} scrollable chart area (${formatZoomLabel(zoom)} zoom)`
+    );
+    scroller.appendChild(svg);
+    scrollerEl = scroller;
+
+    scroller.addEventListener(
+      "scroll",
+      () => {
+        widget.expandedScrollLeft = scroller.scrollLeft;
+      },
+      { passive: true }
+    );
+
+    // Wheel / trackpad pinch zoom + horizontal pan
+    scroller.addEventListener(
+      "wheel",
+      (e) => {
+        const rect = scroller.getBoundingClientRect();
+        const anchorX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          const factor = Math.exp(-e.deltaY * 0.01);
+          setExpandedZoom(widget.zoomFactor * factor, anchorX);
+          return;
+        }
+        if (e.shiftKey && Math.abs(e.deltaX) === 0 && Math.abs(e.deltaY) > 0) {
+          e.preventDefault();
+          scroller.scrollLeft = Math.max(0, scroller.scrollLeft + e.deltaY);
+          widget.expandedScrollLeft = scroller.scrollLeft;
+          return;
+        }
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX) * 1.35 && Math.abs(e.deltaX) < 4) {
+          e.preventDefault();
+          const factor = Math.exp(-e.deltaY * 0.0025);
+          setExpandedZoom(widget.zoomFactor * factor, anchorX);
+        }
+      },
+      { passive: false }
+    );
+
+    // Click-and-drag horizontal grab panning when zoomed in
+    let dragActive = false;
+    let dragPointerId = null;
+    let dragStartX = 0;
+    let dragStartScroll = 0;
+    let dragMoved = false;
+
+    scroller.addEventListener("pointerdown", (e) => {
+      if (zoom <= 1 || e.button !== 0) return;
+      dragActive = true;
+      dragPointerId = e.pointerId;
+      dragStartX = e.clientX;
+      dragStartScroll = scroller.scrollLeft;
+      dragMoved = false;
+    });
+
+    scroller.addEventListener("pointermove", (e) => {
+      if (!dragActive || e.pointerId !== dragPointerId) return;
+      const dx = e.clientX - dragStartX;
+      if (!dragMoved && Math.abs(dx) > 4) {
+        dragMoved = true;
+        scroller.classList.add("is-dragging");
+        hoverGroup.style.display = "none";
+        tooltip.hidden = true;
+        try {
+          scroller.setPointerCapture(e.pointerId);
+        } catch (_) {}
+      }
+      if (dragMoved) {
+        scroller.scrollLeft = Math.max(0, dragStartScroll - dx);
+        widget.expandedScrollLeft = scroller.scrollLeft;
+      }
+    });
+
+    const endDrag = (e) => {
+      if (!dragActive || (e && e.pointerId !== undefined && e.pointerId !== dragPointerId)) return;
+      if (dragMoved) {
+        suppressNextClick = true;
+        scroller.classList.remove("is-dragging");
+        try {
+          scroller.releasePointerCapture(dragPointerId);
+        } catch (_) {}
+      }
+      dragActive = false;
+      dragPointerId = null;
+      dragMoved = false;
+    };
+    scroller.addEventListener("pointerup", endDrag);
+    scroller.addEventListener("pointercancel", endDrag);
+
+    rowWrap.append(yAxisPane, scroller);
+    stage.appendChild(rowWrap);
+
+    if (zoom > 1 && widget.expandedScrollLeft > 0) {
+      scroller.scrollLeft = widget.expandedScrollLeft;
+    }
+  }
+
+  function renderWidgetChartBody() {
+    const card = document.getElementById(widget.cardId);
+    if (card) {
+      renderChartSurface(card, { isExpanded: false });
+    }
+    const dialog = document.getElementById(EXPANDED_DIALOG_ID);
+    if (widget.isExpanded && dialog && dialog.open) {
+      renderChartSurface(dialog, { isExpanded: true });
+    }
   }
 
   // --- Data Refresh ---
 
-  async function refreshWidgetData() {
+  async function refreshWidgetData({ immediate = false } = {}) {
     if (!prefs.enableEvsChart) return;
     const card = document.getElementById(widget.cardId);
-    if (!card) return;
+    const dialog = document.getElementById(EXPANDED_DIALOG_ID);
+    if (!card && !(dialog && dialog.open)) return;
 
     const gen = ++widget.fetchGen;
     widget.isLoading = true;
@@ -2725,15 +4059,38 @@
       const todayIso = localTodayIso();
       const windows = computeCompareQueryWindows(todayIso, widget.selectedRange);
 
-      const [currentByDay, previousYearByDay, averageMonthByDay] = await Promise.all([
-        fetchDailyCashFlowWindow(windows.current.startDate, windows.current.endDate),
-        windows.previousYear
-          ? fetchDailyCashFlowWindow(windows.previousYear.startDate, windows.previousYear.endDate)
-          : Promise.resolve([]),
-        windows.averageMonth
-          ? fetchDailyCashFlowWindow(windows.averageMonth.startDate, windows.averageMonth.endDate)
-          : Promise.resolve([]),
-      ]);
+      const allCached =
+        isCashFlowWindowFullyCached(windows.current.startDate, windows.current.endDate) &&
+        (!windows.previousYear ||
+          isCashFlowWindowFullyCached(windows.previousYear.startDate, windows.previousYear.endDate)) &&
+        (!windows.averageMonth ||
+          isCashFlowWindowFullyCached(windows.averageMonth.startDate, windows.averageMonth.endDate));
+
+      // On auto-mount when network queries are needed, let Monarch's own native dashboard startup
+      // GraphQL batch finish first so Milkweed doesn't collide and trigger HTTP 429 ErrorPage.
+      if (!immediate && !allCached && DASHBOARD_SETTLE_MS > 0) {
+        await new Promise((r) => setTimeout(r, DASHBOARD_SETTLE_MS));
+        if (gen !== widget.fetchGen) return;
+      }
+
+      const currentByDay = await fetchDailyCashFlowWindow(
+        windows.current.startDate,
+        windows.current.endDate
+      );
+      if (gen !== widget.fetchGen) return;
+      const previousYearByDay = windows.previousYear
+        ? await fetchDailyCashFlowWindow(
+            windows.previousYear.startDate,
+            windows.previousYear.endDate
+          )
+        : [];
+      if (gen !== widget.fetchGen) return;
+      const averageMonthByDay = windows.averageMonth
+        ? await fetchDailyCashFlowWindow(
+            windows.averageMonth.startDate,
+            windows.averageMonth.endDate
+          )
+        : [];
 
       if (gen !== widget.fetchGen) return;
 
@@ -2776,7 +4133,7 @@
       widget.selectedRange = nextRange;
       saveLocalPrefs({ selectedRange: nextRange });
       if (prefs.enableEvsChart && document.getElementById(widget.cardId)) {
-        refreshWidgetData();
+        refreshWidgetData({ immediate: true });
       }
     }
   }
@@ -2971,6 +4328,17 @@
 
   // --- Observers & Event Listeners ---
 
+  function isInsideMilkweedUi(node) {
+    if (!node) return false;
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    if (!el || typeof el.closest !== "function") return false;
+    return Boolean(
+      el.closest(`#${PULLDOWN_CARD_ID}`) ||
+        el.closest(`#${EXPANDED_DIALOG_ID}`) ||
+        el.closest(`#${CUSTOMIZE_GROUP_ID}`)
+    );
+  }
+
   function observeSpendingCardDom(spendingEl) {
     if (observedSpendingEl === spendingEl && spendingCardObserver) return;
     if (spendingCardObserver) {
@@ -2980,7 +4348,15 @@
     observedSpendingEl = spendingEl;
     if (!spendingEl || typeof MutationObserver !== "function") return;
 
-    const checkSpendingSync = () => {
+    const checkSpendingSync = (mutations) => {
+      if (
+        Array.isArray(mutations) &&
+        mutations.length > 0 &&
+        mutations.every((m) => isInsideMilkweedUi(m.target))
+      ) {
+        return;
+      }
+      sampleNativeSpendingOrange(spendingEl);
       const inferred = inferRangeFromSpendingDom(spendingEl);
       if (inferred && inferred !== lastObservedSpendingRange && !prefs.selectedRange) {
         syncWidgetToSpendingRange(inferred);
@@ -3014,6 +4390,11 @@
     });
   }
 
+  window.addEventListener("milkweed:rate-limit", (e) => {
+    const ms = Number(e?.detail?.retryAfterMs || 0);
+    if (ms > 0) recordSharedCooldownMs(ms);
+  });
+
   window.addEventListener("milkweed:spending-range", (e) => {
     const nextRange = typeof e?.detail === "string" ? e.detail : null;
     if (nextRange && COMPARE_OPTIONS.includes(nextRange)) {
@@ -3031,9 +4412,9 @@
 
   document.addEventListener("click", (e) => {
     if (!widget.modeMenuOpen && !widget.compareMenuOpen) return;
-    const card = document.getElementById(widget.cardId);
-    const titleGroup = card?.querySelector(".mw-earn-title-group");
-    const actions = card?.querySelector(".mw-earn-actions");
+    const host = widget.openMenuHost || document.getElementById(widget.cardId);
+    const titleGroup = host?.querySelector(".mw-earn-title-group");
+    const actions = host?.querySelector(".mw-earn-actions");
     const insideMode = widget.modeMenuOpen && titleGroup?.contains(e.target);
     const insideCompare = widget.compareMenuOpen && actions?.contains(e.target);
     if (!insideMode && !insideCompare) {
@@ -3043,10 +4424,18 @@
 
   document.addEventListener("focusin", (e) => {
     if (!widget.modeMenuOpen && !widget.compareMenuOpen) return;
-    const card = document.getElementById(widget.cardId);
-    if (!card) return;
-    const titleGroup = card.querySelector(".mw-earn-title-group");
-    const actions = card.querySelector(".mw-earn-actions");
+    const host = widget.openMenuHost || document.getElementById(widget.cardId);
+    if (!host) return;
+    if (
+      !e.target ||
+      e.target === host ||
+      e.target === document.body ||
+      e.target === document.documentElement
+    ) {
+      return;
+    }
+    const titleGroup = host.querySelector(".mw-earn-title-group");
+    const actions = host.querySelector(".mw-earn-actions");
     if (widget.modeMenuOpen && !titleGroup?.contains(e.target)) {
       closeMenus();
     }
@@ -3055,23 +4444,39 @@
     }
   });
 
+  document.addEventListener("scroll", syncOpenMenusOnScroll, { capture: true, passive: true });
+
   window.addEventListener("resize", () => {
-    const card = document.getElementById(widget.cardId);
-    if (!card) return;
+    const dialog = document.getElementById(EXPANDED_DIALOG_ID);
+    if (widget.isExpanded && dialog && dialog.open) {
+      positionExpandedDialogToDashboard(dialog);
+      renderChartSurface(dialog, { isExpanded: true });
+    }
+    const host = widget.openMenuHost || document.getElementById(widget.cardId);
+    if (!host) return;
     if (widget.modeMenuOpen) {
-      const btn = card.querySelector(".mw-mode-pulldown-btn");
-      const menu = card.querySelector(".mw-mode-menu-popover");
-      if (btn && menu && !menu.hidden) positionMenuViewportAware(btn, menu, "start");
+      const btn = host.querySelector(".mw-mode-pulldown-btn");
+      const menu = host.querySelector(".mw-mode-menu-popover");
+      if (btn && menu && isMenuPopoverOpen(menu)) positionMenuViewportAware(btn, menu, "start");
     }
     if (widget.compareMenuOpen) {
-      const btn = card.querySelector(".mw-earn-menu-btn");
-      const menu = card.querySelector(".mw-compare-menu-popover");
-      if (btn && menu && !menu.hidden) positionMenuViewportAware(btn, menu, "end");
+      const btn = host.querySelector(".mw-earn-menu-btn");
+      const menu = host.querySelector(".mw-compare-menu-popover");
+      if (btn && menu && isMenuPopoverOpen(menu)) positionMenuViewportAware(btn, menu, "end");
     }
   });
 
   if (typeof MutationObserver === "function") {
-    const docObserver = new MutationObserver(() => {
+    const docObserver = new MutationObserver((mutations) => {
+      if (
+        mutations.length > 0 &&
+        mutations.every((m) => {
+          if (isInsideMilkweedUi(m.target)) return true;
+          return false;
+        })
+      ) {
+        return;
+      }
       scheduleSync();
     });
     if (document.body) {
