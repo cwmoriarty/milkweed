@@ -29,6 +29,7 @@ import {
   computeMinimalSearchRoots,
   mergeReceiptNoteWithExisting,
 } from "./monarchUtils.js";
+import { sendMonarchTabMessage, buildMonarchHttpError } from "../utils/monarchRecovery.js";
 
 
 const GRAPHQL_URL = "https://api.monarch.com/graphql";
@@ -110,7 +111,7 @@ export class MonarchClient {
         for (const tab of tabs || []) {
           if (!tab?.id) continue;
           try {
-            const res = await browserAPI.tabs.sendMessage(tab.id, { type: "READ_MONARCH_TOKEN" });
+            const res = await sendMonarchTabMessage(browserAPI, tab.id, { type: "READ_MONARCH_TOKEN" });
             diag.tabMessageResults.push({ tabId: tab.id, ok: true, hasToken: Boolean(res?.token) });
             if (typeof res?.token === "string" && res.token.trim().length > 15) {
               this.token = res.token.trim();
@@ -189,7 +190,7 @@ export class MonarchClient {
         for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
           throwIfAborted(this._signal);
           try {
-            const res = await browserAPI.tabs.sendMessage(tab.id, {
+            const res = await sendMonarchTabMessage(browserAPI, tab.id, {
               type: "MONARCH_GQL_PROXY",
               operationName: resolvedOp,
               query,
@@ -281,16 +282,12 @@ export class MonarchClient {
             proxyLog,
           },
         }).catch?.(() => {});
-        if (tabRes.status === 401 || tabRes.status === 403) {
-          throw new Error(
-            "Could not authenticate with Monarch. Refresh your open app.monarch.com tab (and in Safari, allow Milkweed on app.monarch.com under Safari → Settings → Extensions)."
-          );
-        }
-        const detail = pinpointedLines.length > 0 ? ` — ${pinpointedLines.join(" | ")}` : "";
-        const err = new Error(`Monarch API error: ${tabRes.status} ${tabRes.statusText || ""}${detail}`.trim());
-        err.status = tabRes.status;
-        err.pinpointedLines = pinpointedLines;
-        throw err;
+        throw buildMonarchHttpError(
+          tabRes.status,
+          tabRes.statusText,
+          pinpointedLines,
+          tabRes.retryAfter
+        );
       }
     }
 
@@ -351,6 +348,9 @@ export class MonarchClient {
         }
         return parsed.data;
       }
+      if (tabRes?.status === 429) {
+        throw buildMonarchHttpError(429, tabRes.statusText, [], tabRes.retryAfter);
+      }
       schemeTried = "Cookie+CSRF-Fallback";
       resp = await doFetch(null);
     }
@@ -368,9 +368,7 @@ export class MonarchClient {
           proxyLog: lastProxyLog,
         },
       }).catch?.(() => {});
-      throw new Error(
-        "Could not authenticate with Monarch. Refresh your open app.monarch.com tab (and in Safari, allow Milkweed on app.monarch.com under Safari → Settings → Extensions)."
-      );
+      throw buildMonarchHttpError(resp.status, resp.statusText);
     }
 
     if (!resp.ok) {
@@ -392,11 +390,12 @@ export class MonarchClient {
           proxyLog: lastProxyLog,
         },
       }).catch?.(() => {});
-      const detail = pinpointedLines.length > 0 ? ` — ${pinpointedLines.join(" | ")}` : "";
-      const err = new Error(`Monarch API error: ${resp.status} ${resp.statusText || ""}${detail}`.trim());
-      err.status = resp.status;
-      err.pinpointedLines = pinpointedLines;
-      throw err;
+      throw buildMonarchHttpError(
+        resp.status,
+        resp.statusText,
+        pinpointedLines,
+        resp.headers?.get?.("retry-after") || null
+      );
     }
 
     const data = await resp.json();
@@ -585,7 +584,12 @@ export class MonarchClient {
           pinpointedLines: err?.pinpointedLines || [],
         });
         // Do not retry schema variants on auth failure or rate limit (prevents 429 retry storms)
-        if (err?.status === 401 || err?.status === 403 || err?.status === 429 || /Could not authenticate/i.test(err?.message || "")) {
+        if (
+          err?.status === 401 ||
+          err?.status === 403 ||
+          err?.status === 429 ||
+          /Could not authenticate|Monarch sign-in needed/i.test(err?.message || "")
+        ) {
           throw err;
         }
       }
@@ -720,7 +724,8 @@ export class MonarchClient {
         }
       }
       return tags;
-    } catch (_) {
+    } catch (e) {
+      logDiag("monarchClient.loadHouseholdTags", e);
       return [];
     }
   }

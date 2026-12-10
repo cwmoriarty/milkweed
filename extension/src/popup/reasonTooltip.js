@@ -24,17 +24,17 @@ export function explainSyncFailureReason(err, orderId = "") {
   const raw = String(err?.message || err || "Unknown update error").trim();
   const orderPrefix = orderId ? `Order #${orderId}: ` : "";
 
-  if (/\b429\b|rate.?limit|too many requests/i.test(raw)) {
-    return `${orderPrefix}Monarch rate-limited update requests (HTTP 429).\nWait a few seconds and click Apply matches again.`;
+  if (/\b429\b|rate.?limit|too many requests|monarch busy/i.test(raw)) {
+    return `${orderPrefix}Monarch rate-limited requests (429). Click Retry above.`;
   }
-  if (/\b(401|403)\b|unauthorized|forbidden|csrf|token|auth/i.test(raw)) {
-    return `${orderPrefix}Monarch rejected authentication (${raw}).\nOpen or refresh app.monarch.com in a tab, or recheck your Monarch status in the header, then retry.`;
+  if (/\b(401|403)\b|unauthorized|forbidden|csrf|token|auth|sign-in/i.test(raw)) {
+    return `${orderPrefix}Monarch rejected authentication. Click Reconnect & retry above.`;
   }
   if (/timeout|network|failed to fetch|load failed/i.test(raw)) {
-    return `${orderPrefix}Network request to Monarch failed or timed out (${raw}).\nCheck your connection and click Apply matches to retry.`;
+    return `${orderPrefix}Network error reaching Monarch. Click Apply matches to retry.`;
   }
   if (/split/i.test(raw)) {
-    return `${orderPrefix}Monarch rejected the itemized transaction split (${raw}).\nTry switching Split mode to Single category or inspect the charge in Monarch.`;
+    return `${orderPrefix}Monarch rejected the itemized transaction split. Try Single category.`;
   }
   return `${orderPrefix}${raw}`;
 }

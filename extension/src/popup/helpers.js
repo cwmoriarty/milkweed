@@ -1,3 +1,6 @@
+import { MatchResult, Transaction, TransactionUpdate, MatchTier } from "../engine/models.js";
+import { formatReceiptNote, inferItemCategory } from "../engine/matcher.js";
+
 /**
  * Shared, DOM-light helpers for the Milkweed popup.
  */
@@ -136,4 +139,118 @@ export function buildCategorySelect(availableCategories, templateRef, selectedId
   sel.className = className;
   sel.setAttribute("aria-label", ariaLabel);
   return sel;
+}
+
+/**
+ * Build redacted Monarch, retailer, and combined debug diagnostic payloads.
+ */
+export function buildRedactedDebugReports(data = {}, lastRetailerChecks = [], userAgent = "") {
+  const version = getExtensionVersion();
+  const recentErrors = Array.isArray(data.error_log) ? data.error_log.slice(-25) : [];
+  const errorsFor = (re) => recentErrors.filter(e => re.test(e.scope || ""));
+  const monarchReport = {
+    version,
+    hasStoredToken: Boolean(data.monarch_token),
+    storedTokenLen: data.monarch_token ? String(data.monarch_token).length : 0,
+    contentScriptDiag: data.monarch_sync_diag || "NOT_INJECTED_YET",
+    clientDetectDiag: data.monarch_client_diag || null,
+    lastGqlErrorDiag: data.monarch_gql_diag || null,
+    recentErrors: errorsFor(/monarch/i),
+  };
+  const retailerReport = {
+    version,
+    enabledConnectors: Array.isArray(data.enabled_connectors) ? data.enabled_connectors : ["amazon"],
+    connectorChecks: lastRetailerChecks,
+    amazonDiag: data.amazon_diag || null,
+    shopAppDiag: data.shop_app_diag || null,
+    recentErrors: errorsFor(/registry|amazon|target|shop|walmart|costco|connector/i),
+  };
+  const fullReport = {
+    version,
+    ua: userAgent,
+    monarch: monarchReport,
+    retailers: retailerReport,
+    recentErrors,
+  };
+  return { monarchReport, retailerReport, fullReport };
+}
+
+/**
+ * Render per-retailer authentication status rows into containerEl.
+ */
+export function renderRetailerStatusRows(containerEl, checks = [], signinUrls = {}) {
+  if (!containerEl) return;
+  if (!Array.isArray(checks) || checks.length === 0) {
+    containerEl.replaceChildren();
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const item of checks) {
+    const dotClass = item.authenticated ? "dot-ready" : "dot-warning";
+    const statusText = item.authenticated ? "Connected" : (item.reason || "Sign in required");
+    const openUrl = safeHttpUrl(signinUrls[item.id]);
+
+    const row = document.createElement("div");
+    row.className = "retailer-status-row";
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "retailer-status-name";
+    setStatusPill(nameSpan, item.displayName, dotClass);
+
+    const metaSpan = document.createElement("span");
+    metaSpan.className = "retailer-status-meta";
+    metaSpan.appendChild(document.createTextNode(statusText));
+    if (openUrl) {
+      metaSpan.appendChild(document.createTextNode(" "));
+      metaSpan.appendChild(createExtLink(openUrl, "Open ↗"));
+    }
+
+    row.append(nameSpan, metaSpan);
+    frag.appendChild(row);
+  }
+  containerEl.replaceChildren(frag);
+}
+
+/**
+ * Construct a manual MatchResult pairing an unmatched charge with a loaded receipt.
+ */
+export function buildManualLinkedMatch(ch, receipt, learnedCategoryRules = {}) {
+  const tx = new Transaction({
+    id: ch.id,
+    date: ch.date,
+    amount: ch.amount,
+    merchant: ch.merchant || "Retail",
+    description: ch.description || "",
+    accountName: ch.accountName || "",
+    categoryId: ch.categoryId || "",
+    notes: ch.notes || "",
+    tags: Array.isArray(ch.tags) ? ch.tags : [],
+    hasSplitTransactions: Boolean(ch.hasSplitTransactions),
+  });
+  const category =
+    receipt.items?.length > 0
+      ? inferItemCategory(receipt.items[0], learnedCategoryRules)
+      : "Shopping";
+  const note = tx.isCredit
+    ? `Refund / Return: ${receipt.merchantName || "Retail"} Order #${receipt.orderId} - $${tx.absAmount.toFixed(2)}${receipt.orderUrl ? `\n\n${receipt.orderUrl}` : ""}`
+    : formatReceiptNote(receipt);
+  const absDelta = Math.abs(tx.absAmount - Number(receipt.netChargedAmount ?? receipt.totalAmount ?? tx.absAmount));
+  const match = new MatchResult({
+    order: receipt,
+    transactions: [tx],
+    tier: MatchTier.MANUAL_MATCH,
+    delta: absDelta,
+    notes: note,
+    categoryId: category,
+    reason: "Manually linked",
+    updates: [
+      new TransactionUpdate({
+        transactionId: tx.id,
+        categoryId: category,
+        notes: note,
+        tagIds: ["Retail Sync", "Manual Match"],
+      }),
+    ],
+  });
+  return { tx, match };
 }

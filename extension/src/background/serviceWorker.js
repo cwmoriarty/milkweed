@@ -196,7 +196,13 @@ browserAPI?.runtime?.onMessage?.addListener((message, _sender, sendResponse) => 
         tolerance: message.tolerance,
       })
         .then(state => ({ ok: true, state }))
-        .catch(err => ({ ok: false, error: err?.message || "Scan failed" }));
+        .catch(err => ({
+          ok: false,
+          error: err?.message || "Scan failed",
+          status: err?.status ?? null,
+          code: err?.code ?? null,
+          retryAfterSeconds: err?.retryAfterSeconds ?? null,
+        }));
     if (typeof globalThis.browser !== "undefined") {
       return run();
     }

@@ -452,23 +452,57 @@ body {
   flex-shrink: 0;
 }
 
+.status-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background-color: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+}
+
+.status-row:has(> .status-action-btn:not([hidden])) {
+  padding-inline-end: 16px;
+}
+
+.status-row.has-alert {
+  background-color: rgba(217, 119, 6, 0.09);
+}
+
+.status-row.has-alert .status-box {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
 .status-box {
-  width: 100%;
-  padding: 12px 20px;
+  flex: 1;
+  min-inline-size: 0;
+  padding: 11px 20px;
   font-size: 13px;
   font-family: inherit;
   text-align: left;
   color: var(--text-secondary);
-  background-color: var(--bg-subtle);
+  background-color: transparent;
   border: none;
-  border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
 
-.results-section:not(:has(> :not(.status-box):not([hidden]))) .status-box {
+.status-action-btn {
+  flex-shrink: 0;
+  min-block-size: 28px;
+  height: auto;
+  padding: 5px 12px;
+  font-weight: 600;
+}
+
+.status-action-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.results-section:not(:has(> :not(.status-row):not([hidden]))) .status-row {
   border-bottom: none;
 }
 
@@ -1271,8 +1305,9 @@ button.has-reason-tooltip:focus-visible {
 }
 
 .btn-xs {
-  height: 28px;
-  padding: 0 10px;
+  min-block-size: 28px;
+  height: auto;
+  padding: 4px 10px;
   font-size: 11.5px;
 }
 

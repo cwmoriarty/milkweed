@@ -5,6 +5,8 @@
  */
 
 (function initMonarchTokenSync() {
+  if (globalThis.__milkweedMonarchTokenSyncLoaded) return;
+  globalThis.__milkweedMonarchTokenSyncLoaded = true;
   const browserAPI = globalThis.browser || globalThis.chrome;
   if (!browserAPI?.storage?.local) return;
 

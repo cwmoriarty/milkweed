@@ -16,16 +16,27 @@
   const MONEY_RE = /\$([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})/;
   const DATE_RE = /\b((?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Za-z]+\s+\d{4}|\d{4}-\d{2}-\d{2})\b/i;
 
+  function isSigninUrl(url) {
+    const raw = String(url || "");
+    return (
+      raw.includes("/ap/signin") ||
+      /ap%2Fsignin/i.test(raw) ||
+      raw.includes("/ax/claim") ||
+      /ax%2Fclaim/i.test(raw) ||
+      raw.includes("/nojavascript")
+    );
+  }
+
   function isSigninDoc(url, doc, rawHtml) {
-    if (String(url || "").includes("/ap/signin")) return true;
+    if (isSigninUrl(url)) return true;
     if (doc) {
-      if (doc.querySelector("form[name='signIn'], #ap_signin_form, input#ap_email, input#ap_password")) {
+      if (doc.querySelector("form[name='signIn'], #ap_signin_form, input#ap_email, input#ap_email_login, input#ap_password")) {
         return true;
       }
       return false;
     }
     const sample = String(rawHtml || "").slice(0, 12000);
-    return sample.includes('name="signIn"') || sample.includes("ap_signin_form");
+    return sample.includes('name="signIn"') || sample.includes("ap_signin_form") || sample.includes('id="ap_email_login"');
   }
 
   function parseLabeledMoney(text, labelPattern) {

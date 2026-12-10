@@ -67,8 +67,19 @@ export class AmazonClient {
     this._autoProxyTabPromise = null;
   }
 
+  _isSigninUrl(url) {
+    const raw = String(url || "");
+    return (
+      raw.includes("/ap/signin") ||
+      /ap%2Fsignin/i.test(raw) ||
+      raw.includes("/ax/claim") ||
+      /ax%2Fclaim/i.test(raw) ||
+      raw.includes("/nojavascript")
+    );
+  }
+
   _isSigninHtml(url, html) {
-    if (String(url || "").includes("/ap/signin")) return true;
+    if (this._isSigninUrl(url)) return true;
     const text = String(html || "");
     // Check full HTML (Amazon's <head> assets often exceed 60KB before <body>/<form name="signIn"> appears)
     return (
@@ -76,6 +87,7 @@ export class AmazonClient {
       text.includes("name='signIn'") ||
       text.includes("ap_signin_form") ||
       text.includes('id="ap_email"') ||
+      text.includes('id="ap_email_login"') ||
       text.includes('id="ap_password"') ||
       /<title>[^<]*Amazon\s+Sign-In[^<]*<\/title>/i.test(text)
     );
@@ -251,7 +263,7 @@ export class AmazonClient {
     let directHtmlFallback = null;
     try {
       const resp = await fetchWithTimeout(url, { credentials: "include" }, 20_000);
-      if (resp.ok && !String(resp.url || "").includes("/ap/signin")) {
+      if (resp.ok && !this._isSigninUrl(resp.url)) {
         const html = await resp.text();
         if (!this._isSigninHtml(resp.url, html)) {
           // On order history pages, verify direct fetch actually contains order IDs before trusting it over tab proxy
@@ -259,11 +271,14 @@ export class AmazonClient {
           if (!isOrdersPage || hasOrderId) {
             return { ok: true, html, parsedOrders: null, via: "direct", redirectedToSignin: false };
           }
-          directHtmlFallback = html;
+          // Only trust 0-order HTML when it actually has Amazon's signed-in order history container
+          if (/your-orders|order-history|yohtmlc|timeFilter|a-box-group/i.test(html)) {
+            directHtmlFallback = html;
+          }
         } else {
           directRedirected = true;
         }
-      } else if (String(resp.url || "").includes("/ap/signin")) {
+      } else if (this._isSigninUrl(resp.url)) {
         directRedirected = true;
       }
     } catch (e) { logDiag("amazonClient:134", e); }

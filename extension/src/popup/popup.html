@@ -221,10 +221,13 @@
         </div>
       </div>
 
-      <button id="status-message" type="button" class="status-box status-box-btn" aria-expanded="false" aria-controls="scan-verbose-wrap" title="Click to toggle scan history">
-        <span id="status-message-text" class="status-message-text" aria-live="polite">Ready to scan receipts and match them with Monarch Money.</span>
-        <span id="status-history-chevron" class="status-chevron" aria-hidden="true" hidden>▾</span>
-      </button>
+      <div id="status-row" class="status-row">
+        <button id="status-message" type="button" class="status-box status-box-btn" aria-expanded="false" aria-controls="scan-verbose-wrap" title="Click to toggle scan history">
+          <span id="status-message-text" class="status-message-text" aria-live="polite">Ready to scan receipts and match them with Monarch Money.</span>
+          <span id="status-history-chevron" class="status-chevron" aria-hidden="true" hidden>▾</span>
+        </button>
+        <button id="status-action-btn" type="button" class="btn btn-accent btn-xs status-action-btn" hidden></button>
+      </div>
 
       <div id="quick-action-bar" class="quick-action-bar" hidden></div>
 

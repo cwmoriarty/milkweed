@@ -356,3 +356,36 @@ test("Safari Amazon auth & scan: detects at-main/sess-at-main cookies with 0 ope
   assert.equal(createdTabs[0].active, false);
   assert.deepEqual(removedTabIds, [901]);
 });
+
+test("Firefox for Android: detects mobile /nojavascript and /ax/claim sign-in redirects and ships gecko_android + options_ui", async () => {
+  // Mobile Amazon redirects unauthenticated /your-orders/orders -> /ap/signin -> 307 /nojavascript?__rx_crp=https%3A%2F%2Fwww.amazon.com%2Fap%2Fsignin...
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    url: "https://www.amazon.com/nojavascript?__rx_crp=https%3A%2F%2Fwww.amazon.com%2Fap%2Fsignin%3Fopenid.mode%3Dcheckid_setup",
+    text: async () => "<html><head><title>Amazon.com. Spend less. Smile more.</title></head><body></body></html>",
+  });
+  globalThis.browser = {
+    cookies: { getAll: async () => [] },
+    tabs: { query: async () => [], sendMessage: async () => null },
+  };
+
+  const mobileConn = new AmazonConnector();
+  assert.equal((await mobileConn.checkAuthStatus()).authenticated, false);
+
+  // Also detects Amazon mobile /ax/claim passkey/email sign-in URLs
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    url: "https://www.amazon.com/ax/claim?openid.assoc_handle=amzn_retail_yourorders_us",
+    text: async () => '<html><body><input id="ap_email_login"></body></html>',
+  });
+  assert.equal((await mobileConn.checkAuthStatus()).authenticated, false);
+
+  const manifest = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, "../../extension/manifest.json"), "utf8")
+  );
+  assert.equal(manifest.options_ui?.page, "src/popup/popup.html");
+  assert.equal(manifest.options_ui?.open_in_tab, true);
+  assert.ok(manifest.browser_specific_settings?.gecko_android?.strict_min_version);
+});

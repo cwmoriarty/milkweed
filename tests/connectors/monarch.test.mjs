@@ -332,3 +332,209 @@ test("MonarchClient: retries transient 503s, falls back across query variants an
   assert.ok(proxyCalls.some(c => c.operationName === "IntrospectMonarchSchema"));
   assert.ok(proxyCalls.some(c => c.operationName === "GetTransactionsDynamic"));
 });
+
+test("MonarchClient & monarchRecovery: auto-injects monarchTokenSync.js, formats concise auth/429 banners, and reconnects in one click", async () => {
+  const {
+    classifyMonarchError,
+    formatMonarchRecoveryBanner,
+    reconnectMonarchSession,
+  } = await import("../../extension/src/utils/monarchRecovery.js");
+
+  // 1. Error classification & short user-facing words
+  const authErr = new Error("Monarch sign-in needed.");
+  authErr.status = 401;
+  authErr.code = "MONARCH_AUTH_FAILED";
+  assert.deepEqual(classifyMonarchError(authErr), { kind: "auth", retryAfterSeconds: 0 });
+  assert.deepEqual(formatMonarchRecoveryBanner({ kind: "auth", context: "apply", completedCount: 0 }), {
+    message: "Monarch sign-in needed.",
+    actionLabel: "Reconnect & retry",
+  });
+  assert.deepEqual(formatMonarchRecoveryBanner({ kind: "auth", context: "apply", completedCount: 2 }), {
+    message: "Applied 2. Monarch sign-in needed.",
+    actionLabel: "Reconnect & retry",
+  });
+  assert.deepEqual(formatMonarchRecoveryBanner({ kind: "auth", context: "scan" }), {
+    message: "Monarch sign-in needed.",
+    actionLabel: "Reconnect & scan",
+  });
+  assert.deepEqual(formatMonarchRecoveryBanner({ kind: "auth", context: "idle" }), {
+    message: "Monarch sign-in needed.",
+    actionLabel: "Connect Monarch",
+  });
+
+  const rlErr = new Error("Monarch busy (429).");
+  rlErr.status = 429;
+  rlErr.code = "MONARCH_RATE_LIMIT";
+  rlErr.retryAfterSeconds = 7;
+  assert.deepEqual(classifyMonarchError(rlErr), { kind: "rate_limit", retryAfterSeconds: 7 });
+  assert.deepEqual(formatMonarchRecoveryBanner({ kind: "rate_limit", context: "apply", completedCount: 1 }), {
+    message: "Applied 1. Monarch busy (429).",
+    actionLabel: "Retry",
+  });
+  assert.deepEqual(classifyMonarchError(new Error("updateTransaction failed: invalid category")), {
+    kind: null,
+    retryAfterSeconds: 0,
+  });
+
+  // 2. MonarchClient dynamically injects monarchTokenSync.js when existing tab lost receiver on extension reload
+  const injectedScripts = [];
+  let scriptInjected = false;
+  globalThis.chrome = {
+    storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+    cookies: { getAll: async () => [] },
+    scripting: {
+      executeScript: async ({ target, files }) => {
+        injectedScripts.push({ tabId: target.tabId, files });
+        scriptInjected = true;
+      },
+    },
+    tabs: {
+      query: async () => [{ id: 77, url: "https://app.monarch.com/dashboard" }],
+      sendMessage: async (tabId, msg) => {
+        assert.equal(tabId, 77);
+        if (!scriptInjected) {
+          throw new Error("Could not establish connection. Receiving end does not exist.");
+        }
+        if (msg.type === "READ_MONARCH_TOKEN") return { token: null };
+        if (msg.type === "MONARCH_GQL_PROXY") {
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: JSON.stringify({ data: { categories: [{ id: "c1", name: "Shopping" }] } }),
+          };
+        }
+        return null;
+      },
+    },
+  };
+
+  const client = new MonarchClient();
+  const cats = await client.loadCategoriesList();
+  assert.equal(cats.length, 1);
+  assert.equal(injectedScripts.length, 1);
+  assert.deepEqual(injectedScripts[0], { tabId: 77, files: ["src/content/monarchTokenSync.js"] });
+
+  // 3. reconnectMonarchSession: 0 open tabs + signed-in session opens background tab silently & returns tempTabId
+  const createdTabs = [];
+  const updatedTabs = [];
+  const mockApiSignedIn = {
+    storage: { local: { remove: async () => {} } },
+    scripting: { executeScript: async () => {} },
+    tabs: {
+      query: async () => [],
+      create: async (opts) => {
+        createdTabs.push(opts);
+        return { id: 91, windowId: 3, url: opts.url, status: "complete" };
+      },
+      get: async (id) => ({ id, windowId: 3, url: "https://app.monarch.com/dashboard", status: "complete" }),
+      update: async (id, opts) => updatedTabs.push({ id, opts }),
+    },
+  };
+  const mockClientOk = {
+    setToken: async () => {},
+    autoDetectToken: async () => "fresh-token",
+    loadCategoriesList: async () => [{ id: "c1", name: "Shopping" }],
+  };
+  const bgReconnect = await reconnectMonarchSession({ browserAPI: mockApiSignedIn, monarchClient: mockClientOk });
+  assert.deepEqual(bgReconnect, { reconnected: true, focusedLoginTab: false, tempTabId: 91 });
+  assert.equal(createdTabs[0].active, false, "Background reconnect must not steal focus when session is valid");
+  assert.equal(updatedTabs.length, 0);
+
+  // 4. reconnectMonarchSession: redirected to /login focuses the Monarch tab so user can sign in
+  const focusedTabs = [];
+  const mockApiLoggedOut = {
+    storage: { local: { remove: async () => {} } },
+    scripting: { executeScript: async () => {} },
+    tabs: {
+      query: async () => [],
+      create: async (opts) => ({ id: 92, windowId: 4, url: opts.url }),
+      get: async (id) => ({ id, windowId: 4, url: "https://app.monarch.com/login", status: "complete" }),
+      update: async (id, opts) => focusedTabs.push({ id, opts }),
+    },
+    windows: { update: async () => {} },
+  };
+  const mockClientFail = {
+    setToken: async () => {},
+    autoDetectToken: async () => null,
+    loadCategoriesList: async () => {
+      throw authErr;
+    },
+  };
+  const loginRes = await reconnectMonarchSession({ browserAPI: mockApiLoggedOut, monarchClient: mockClientFail });
+  assert.equal(loginRes.reconnected, false);
+  assert.equal(loginRes.focusedLoginTab, true);
+  assert.deepEqual(focusedTabs, [{ id: 92, opts: { active: true } }]);
+
+  // 5. popup.html keeps #status-message and #status-action-btn as sibling buttons inside #status-row (no nested buttons)
+  const popupHtml = fs.readFileSync(path.resolve(__dirname, "../../extension/src/popup/popup.html"), "utf8");
+  const recoverySrc = fs.readFileSync(path.resolve(__dirname, "../../extension/src/utils/monarchRecovery.js"), "utf8");
+  assert.match(popupHtml, /<div id="status-row" class="status-row">[\s\S]*?<button id="status-message"[\s\S]*?<\/button>\s*<button id="status-action-btn"[^>]*><\/button>\s*<\/div>/);
+  assert.doesNotMatch(recoverySrc, /\.innerHTML\b/);
+
+  // 6. createStatusBannerController: one-click Reconnect & retry flips status pill and runs retryFn
+  const { createStatusBannerController } = await import("../../extension/src/utils/monarchRecovery.js");
+  const classes = new Set();
+  const statusRowEl = {
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      contains: (c) => classes.has(c),
+    },
+  };
+  const statusMessageEl = { textContent: "" };
+  const statusActionBtn = { hidden: true, disabled: false, textContent: "", onclick: null };
+  const monarchStatusEl = { title: "" };
+  const pillStates = [];
+  let retriedArgs = null;
+
+  const ctrl = createStatusBannerController({
+    browserAPI: mockApiSignedIn,
+    monarchClient: mockClientOk,
+    statusRowEl,
+    statusMessageEl,
+    statusActionBtn,
+    monarchStatusEl,
+    setStatusPill: (_el, label, dot) => pillStates.push({ label, dot }),
+    onEnsureMetadata: async () => {},
+    onRecheckSessions: async () => {},
+  });
+
+  const shown = ctrl.showRecovery({
+    err: authErr,
+    context: "apply",
+    completedCount: 0,
+    retryFn: async (opts) => {
+      retriedArgs = opts;
+    },
+  });
+  assert.equal(shown, true);
+  assert.equal(statusMessageEl.textContent, "Monarch sign-in needed.");
+  assert.equal(statusActionBtn.hidden, false);
+  assert.equal(statusActionBtn.textContent, "Reconnect & retry");
+  assert.equal(pillStates.at(-1).dot, "dot-alert");
+
+  await statusActionBtn.onclick();
+  assert.equal(pillStates.at(-1).dot, "dot-ready");
+  assert.equal(statusActionBtn.hidden, true);
+  assert.equal(classes.has("has-alert"), false);
+  assert.deepEqual(retriedArgs, { paced: false });
+
+  // 429 rate-limit one-click Retry waits cooldown and invokes retryFn({ paced: true })
+  const fast429 = new Error("Monarch busy (429).");
+  fast429.status = 429;
+  fast429.retryAfterSeconds = 1;
+  retriedArgs = null;
+  ctrl.showRecovery({
+    err: fast429,
+    context: "apply",
+    completedCount: 1,
+    retryFn: async (opts) => {
+      retriedArgs = opts;
+    },
+  });
+  assert.equal(statusMessageEl.textContent, "Applied 1. Monarch busy (429).");
+  assert.equal(statusActionBtn.textContent, "Retry");
+  await statusActionBtn.onclick();
+  assert.deepEqual(retriedArgs, { paced: true });
+});
