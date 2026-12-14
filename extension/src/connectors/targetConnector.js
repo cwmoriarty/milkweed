@@ -481,13 +481,33 @@ export class TargetConnector extends BaseConnector {
     return { ok: false, status: directStatus, url, data: null };
   }
 
+  async _fetchTargetProfileEmail({ allowAutoTab = false } = {}) {
+    try {
+      const apiKey = await this._resolveApiKey();
+      const res = await this._fetchTargetApiJson(
+        `${TARGET_API_BASE}/guest_profile/v1/profile?key=${encodeURIComponent(apiKey)}`,
+        { allowAutoTab }
+      );
+      const d = res?.data;
+      return normalizeAccountEmail(
+        d?.email || d?.email_address || d?.profile?.email || d?.guest_profile?.email || d?.contact?.email
+      );
+    } catch (e) {
+      logDiag("targetConnector.fetchProfileEmail", e);
+      return null;
+    }
+  }
+
   async checkAuthStatus() {
     try {
       const { hasMemberCookie, hasRefreshableSession, email: cookieEmail } =
         await this._inspectTargetAuthCookies();
       if (hasMemberCookie || hasRefreshableSession) {
-        const email = cookieEmail || (await getCachedConnectorEmail(this.id));
-        if (cookieEmail) await cacheConnectorEmail(this.id, cookieEmail);
+        let email = cookieEmail || (await getCachedConnectorEmail(this.id));
+        if (!email) {
+          email = await this._fetchTargetProfileEmail({ allowAutoTab: false });
+        }
+        if (email) await cacheConnectorEmail(this.id, email);
         return {
           authenticated: true,
           email: email || undefined,

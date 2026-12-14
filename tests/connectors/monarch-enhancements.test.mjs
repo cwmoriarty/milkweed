@@ -31,6 +31,8 @@ import {
   injectExtendedAccountPresets,
   inferCompareRangeFromSpendingText,
   normalizeDashboardWidgetPrefs,
+  parseAccountsChangeLine,
+  formatAccountsChangeAverages,
 } from "../../extension/src/utils/monarchEnhancementsLogic.js";
 import { Transaction, NormalizedReceipt, MatchResult } from "../../extension/src/engine/models.js";
 import { findClosestCandidates } from "../../extension/src/engine/matcher.js";
@@ -1423,5 +1425,332 @@ test("Compare pulldown uses Top-Layer popover pinned to dashboard panel on scrol
     expSubtitle.textContent,
     /this week/,
     "Expanded View header subtitle and chart must update to the newly selected Compare mode"
+  );
+});
+
+test("Accounts performance '5 year change' parses yearly/monthly averages cleanly across positive, negative, compact, and All time lines", () => {
+  // 1. Positive 5 year change with cents
+  const pos5y = parseAccountsChangeLine("↗ $325,412.50 (+42.1%) 5 year change");
+  assert.ok(pos5y);
+  assert.equal(pos5y.amount, 325412.5);
+  assert.equal(pos5y.years, 5);
+  assert.equal(pos5y.months, 60);
+  assert.equal(pos5y.avgPerYear, 65082.5);
+  assert.equal(Math.round(pos5y.avgPerMonth * 100) / 100, 5423.54);
+  assert.equal(formatAccountsChangeAverages(pos5y).text, "Avg +$65,082.50/yr · +$5,423.54/mo");
+
+  // 2. Positive 5 year change without cents (matches Monarch's "Hide cents" preference)
+  const noCents5y = parseAccountsChangeLine("+$325,412 (+42.1%) 5 year change");
+  assert.ok(noCents5y);
+  assert.equal(noCents5y.hasCents, false);
+  assert.equal(formatAccountsChangeAverages(noCents5y).text, "Avg +$65,082/yr · +$5,424/mo");
+
+  // 3. Negative change via downward arrow + negative percent (no minus on dollar figure)
+  const negArrow = parseAccountsChangeLine("↘ $60,000 (-6.6%) 5 year change");
+  assert.ok(negArrow);
+  assert.equal(negArrow.amount, -60000);
+  assert.equal(formatAccountsChangeAverages(negArrow).text, "Avg -$12,000/yr · -$1,000/mo");
+
+  // 4. Negative change via Unicode minus (U+2212) on 10 year change
+  const negUnicode = parseAccountsChangeLine("−$120,000.00 (−10.0%) 10 year change");
+  assert.ok(negUnicode);
+  assert.equal(negUnicode.amount, -120000);
+  assert.equal(formatAccountsChangeAverages(negUnicode).text, "Avg -$12,000.00/yr · -$1,000.00/mo");
+
+  // 5. Negative sign inferred from DOM hint (red color / downward icon / negative balanceDelta)
+  const negHint = parseAccountsChangeLine("$120,000 (15%) 5 year change", { isNegativeHint: true });
+  assert.ok(negHint);
+  assert.equal(negHint.amount, -120000);
+  assert.equal(formatAccountsChangeAverages(negHint).text, "Avg -$24,000/yr · -$2,000/mo");
+
+  // 6. Compact currency suffix ($250K)
+  const compact = parseAccountsChangeLine("+$250K (+35%) 5 year change");
+  assert.ok(compact);
+  assert.equal(compact.amount, 250000);
+  assert.equal(compact.avgPerYear, 50000);
+
+  // 7. Defensive: if a line contains an unrelated leading dollar amount, picks the change figure right before "5 year change"
+  const twoAmts = parseAccountsChangeLine("$2,450,000.00 +$325,412.50 (+15.3%) 5 year change");
+  assert.ok(twoAmts);
+  assert.equal(twoAmts.amount, 325412.5);
+
+  // 8. All time change with spanDays >= 365
+  const allTime = parseAccountsChangeLine("+$240,000 (+45%) All time change", { spanDays: 1461 });
+  assert.ok(allTime);
+  assert.equal(Math.round(allTime.avgPerYear), 60000);
+  assert.equal(Math.round(allTime.avgPerMonth), 5000);
+
+  // 9. Short month-only change returns null
+  assert.equal(parseAccountsChangeLine("+$4,200 (+1.2%) 1 month change"), null);
+});
+
+test("Accounts page DOM integration appends same-line average/yr and average/mo on '5 year change' and cleans up on timeframe switch or hover", async () => {
+  const enhSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchEnhancements.js"), "utf8");
+  const mainHookSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchMainHook.js"), "utf8");
+
+  // 1. Verify monarchMainHook broadcasts Accounts chart span & delta on /accounts
+  const hookDocAttrs = new Map();
+  let spanEventDetail = null;
+  let registeredTickFn = null;
+  const hookCtx = vm.createContext({
+    console,
+    Date,
+    Set,
+    Map,
+    Array,
+    Object,
+    Number,
+    String,
+    JSON,
+    Math,
+    Response,
+    CustomEvent: class CustomEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    },
+    location: { pathname: "/accounts", search: "?chartType=performance&timeframe=month", hostname: "app.monarch.com" },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    history: { pushState() {}, replaceState() {} },
+    fetch: async () => new Response("{}"),
+    addEventListener() {},
+    dispatchEvent(evt) {
+      if (evt?.type === "milkweed:accounts-span") spanEventDetail = evt.detail;
+    },
+    document: {
+      documentElement: {
+        setAttribute(k, v) { hookDocAttrs.set(k, String(v)); },
+        getAttribute(k) { return hookDocAttrs.get(k) ?? null; },
+      },
+    },
+    webpackChunkweb: [],
+  });
+  hookCtx.window = hookCtx;
+  hookCtx.globalThis = hookCtx;
+  vm.runInContext(mainHookSrc, hookCtx);
+
+  const mockExports = {};
+  const mockWpReq = {
+    d(target, def) {
+      for (const k of Object.keys(def)) {
+        Object.defineProperty(target, k, { get: def[k], enumerable: true });
+      }
+    },
+  };
+  const tickFactory = function (_m, exports, req) {
+    function calcTicks(data, key, fmt) {
+      return { interval: "preserveStart", ticks: data.map((d) => d[key]), tickFormatter: fmt };
+    }
+    req.d(exports, { default: () => calcTicks });
+  };
+  hookCtx.webpackChunkweb.push([["accounts_ticks"], { 999: tickFactory }]);
+  // Extract the patched factory from the pushed chunk and execute it
+  const pushedChunk = hookCtx.webpackChunkweb[hookCtx.webpackChunkweb.length - 1];
+  pushedChunk[1][999]({}, mockExports, mockWpReq);
+  registeredTickFn = mockExports.default;
+  registeredTickFn(
+    [
+      { date: "2021-12-14", balance: 1000000 },
+      { date: "2026-12-14", balance: 1325412.5 },
+    ],
+    "date",
+    (d) => d
+  );
+  assert.ok(spanEventDetail, "monarchMainHook must dispatch milkweed:accounts-span");
+  assert.equal(spanEventDetail.firstDate, "2021-12-14");
+  assert.equal(spanEventDetail.lastDate, "2026-12-14");
+  assert.equal(spanEventDetail.spanDays, 1826);
+  assert.equal(spanEventDetail.delta, 325412.5);
+  assert.ok(hookDocAttrs.get("data-milkweed-accounts-span"));
+
+  // 2. Verify monarchEnhancements injects same-line avg/yr and avg/mo next to "5 year change"
+  function makeMiniEl(tagName, text = "") {
+    const attrs = new Map();
+    const children = [];
+    const el = {
+      tagName: String(tagName || "DIV").toUpperCase(),
+      nodeType: 1,
+      id: "",
+      className: "",
+      parentElement: null,
+      style: {
+        cssText: "",
+        setProperty(k, v) { this[k] = v; },
+        removeProperty(k) { delete this[k]; },
+      },
+      _text: text,
+      get children() { return children; },
+      get childNodes() { return children; },
+      get textContent() {
+        return children.length ? children.map((c) => c.textContent).join("") : this._text;
+      },
+      set textContent(v) {
+        children.length = 0;
+        this._text = String(v ?? "");
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === "id") this.id = String(v);
+        if (k === "class") this.className = String(v);
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        if (child.parentElement && child.parentElement !== this) child.remove?.();
+        child.parentElement = this;
+        children.push(child);
+        return child;
+      },
+      append(...nodes) { nodes.forEach((n) => this.appendChild(n)); },
+      insertAdjacentElement(pos, child) {
+        if (pos === "afterend" && this.parentElement) {
+          const idx = this.parentElement.children.indexOf(this);
+          if (idx !== -1) {
+            if (child.parentElement) child.remove?.();
+            child.parentElement = this.parentElement;
+            this.parentElement.children.splice(idx + 1, 0, child);
+          }
+        }
+      },
+      remove() {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx !== -1) this.parentElement.children.splice(idx, 1);
+        this.parentElement = null;
+      },
+      matches(sel) {
+        return sel.split(",").map((s) => s.trim()).some((part) => {
+          if (part.startsWith("#")) return this.id === part.slice(1);
+          if (part.startsWith(".")) return this.className.split(/\s+/).includes(part.slice(1));
+          if (part.startsWith("[") && part.endsWith("]")) {
+            const inner = part.slice(1, -1);
+            const [k, v] = inner.split("=");
+            const actual = this.getAttribute(k);
+            if (v === undefined) return actual !== null;
+            return actual === v.replace(/^["']|["']$/g, "");
+          }
+          return this.tagName === part.toUpperCase();
+        });
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (c.matches(sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    };
+    return el;
+  }
+
+  const body = makeMiniEl("body");
+  const head = makeMiniEl("head");
+  const docEl = makeMiniEl("html");
+  docEl.append(head, body);
+
+  const headerCol = makeMiniEl("div");
+  headerCol.style.flexDirection = "column";
+  const netWorthHeadline = makeMiniEl("div", "$2,450,000.00");
+  const changeRow = makeMiniEl("div");
+  changeRow.style.display = "flex";
+  changeRow.style.flexDirection = "row";
+  const deltaSpan = makeMiniEl("span", "↗ $325,412.50 (+15.3%)");
+  const periodSpan = makeMiniEl("span", "5 year change");
+  changeRow.append(deltaSpan, periodSpan);
+  headerCol.append(netWorthHeadline, changeRow);
+  body.appendChild(headerCol);
+
+  const winListeners = new Map();
+  let bodyObserverCb = null;
+  const enhCtx = vm.createContext({
+    console,
+    Date,
+    Set,
+    Map,
+    Array,
+    Object,
+    Number,
+    String,
+    JSON,
+    Math,
+    Promise,
+    requestAnimationFrame: (fn) => fn(),
+    MutationObserver: class MutationObserver {
+      constructor(cb) { this._cb = cb; }
+      observe(target) {
+        if (target === body) bodyObserverCb = this._cb;
+      }
+      disconnect() {}
+    },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: {
+      pathname: "/accounts",
+      search: "?chartType=performance&timeframe=month",
+      hostname: "app.monarch.com",
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    getComputedStyle: (el) => ({
+      flexDirection: el?.style?.flexDirection || "row",
+      display: el?.style?.display || "block",
+      color: el?.style?.color || "rgb(255, 255, 255)",
+      backgroundColor: "rgb(20, 20, 22)",
+      getPropertyValue: () => "",
+    }),
+    matchMedia: () => ({ matches: true }),
+    document: {
+      cookie: "",
+      head,
+      body,
+      documentElement: docEl,
+      getElementById: (id) => docEl.querySelector(`#${id}`),
+      querySelector: (sel) => docEl.querySelector(sel),
+      querySelectorAll: (sel) => docEl.querySelectorAll(sel),
+      createElement: (tag) => makeMiniEl(tag),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  enhCtx.window = enhCtx;
+  enhCtx.globalThis = enhCtx;
+
+  vm.runInContext(enhSrc, enhCtx);
+
+  const avgEl = changeRow.querySelector('[data-milkweed-accounts-avg="1"]');
+  assert.ok(avgEl, "Same-line average badge must be appended inside the '5 year change' row");
+  assert.equal(avgEl.parentElement, changeRow, "Average badge must sit on the exact same row as '5 year change'");
+  assert.match(avgEl.textContent, /Avg \+\$65,082\.50\/yr · \+\$5,423\.54\/mo/);
+  assert.doesNotMatch(avgEl.textContent, /490,000/, "Must NOT divide the $2,450,000 net worth headline");
+
+  // Switching to "10 year change" updates the average in place
+  periodSpan.textContent = "10 year change";
+  bodyObserverCb?.([{ target: periodSpan }]);
+  const updatedAvgEl = changeRow.querySelector('[data-milkweed-accounts-avg="1"]');
+  assert.ok(updatedAvgEl);
+  assert.match(updatedAvgEl.textContent, /Avg \+\$32,541\.25\/yr · \+\$2,711\.77\/mo/);
+
+  // Switching to "1 month change" (or hovering a single date) removes the badge cleanly
+  periodSpan.textContent = "1 month change";
+  bodyObserverCb?.([{ target: periodSpan }]);
+  assert.equal(
+    changeRow.querySelector('[data-milkweed-accounts-avg="1"]'),
+    null,
+    "Badge must be removed when switching to '1 month change'"
   );
 });

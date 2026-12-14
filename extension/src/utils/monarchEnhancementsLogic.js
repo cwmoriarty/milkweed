@@ -952,3 +952,136 @@ export function injectExtendedAccountPresets(basePresets = [], mode = "performan
     ...basePresets.slice(allIdx),
   ];
 }
+
+const ACCOUNTS_CHANGE_PERIOD_RE = /\b(?:(\d+)[\s-]+years?|(all\s+time))\s+change\b/i;
+const CURRENCY_TOKEN_GLOBAL_RE = /([+\-\u2212])?\s*\$\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\s*([KMB])?(?![A-Za-z0-9])/gi;
+
+function parseCurrencyTokenMatch(m) {
+  const signRaw = m[1] || "";
+  const numStr = String(m[2] || "").replace(/,/g, "");
+  const suffix = String(m[3] || "").toUpperCase();
+  const base = Number.parseFloat(numStr);
+  if (!Number.isFinite(base)) return null;
+  const mult = suffix === "B" ? 1e9 : suffix === "M" ? 1e6 : suffix === "K" ? 1e3 : 1;
+  const absValue = base * mult;
+  const isNegative = signRaw === "-" || signRaw === "\u2212";
+  const hasExplicitSign = Boolean(signRaw);
+  const hasCents = !suffix && /\.\d{2}\b/.test(numStr);
+  return {
+    absValue,
+    isNegative,
+    hasExplicitSign,
+    hasCents,
+    index: m.index,
+    endIndex: m.index + m[0].length,
+  };
+}
+
+/**
+ * Parses an Accounts Performance change line such as:
+ *   "↗ $325,412.50 (+42.1%) 5 year change"
+ *   "↘ $60,000 (-6.6%) 5 year change"
+ *   "+$240,000 (+45%) All time change" (when spanDays >= 365 is provided)
+ * and computes average change per year and per month.
+ */
+export function parseAccountsChangeLine(rowText, { isNegativeHint = false, spanDays = null } = {}) {
+  const clean = String(rowText || "").replace(/\s+/g, " ").trim();
+  if (!clean || clean.length > 220) return null;
+
+  const periodMatch = ACCOUNTS_CHANGE_PERIOD_RE.exec(clean);
+  if (!periodMatch) return null;
+
+  let years = null;
+  let months = null;
+  let periodLabel = "";
+  if (periodMatch[1]) {
+    const parsedYears = Number.parseInt(periodMatch[1], 10);
+    if (!Number.isFinite(parsedYears) || parsedYears < 1 || parsedYears > 100) return null;
+    years = parsedYears;
+    months = parsedYears * 12;
+    periodLabel = `${parsedYears}-year`;
+  } else if (periodMatch[2]) {
+    const days = Number(spanDays);
+    if (!Number.isFinite(days) || days < 365) return null;
+    years = days / 365.25;
+    months = days / 30.4375;
+    periodLabel = `All-time (${years.toFixed(1)} yrs)`;
+  } else {
+    return null;
+  }
+
+  const tokens = [];
+  CURRENCY_TOKEN_GLOBAL_RE.lastIndex = 0;
+  let m;
+  while ((m = CURRENCY_TOKEN_GLOBAL_RE.exec(clean)) !== null) {
+    const parsed = parseCurrencyTokenMatch(m);
+    if (parsed) tokens.push(parsed);
+  }
+  if (tokens.length === 0) return null;
+
+  // Prefer the last currency token immediately preceding the "N year change" label
+  // so any leading total balance (e.g. Net Worth) is never mistaken for the period delta.
+  const beforeLabel = tokens.filter((t) => t.index < periodMatch.index);
+  const chosen = beforeLabel.length > 0 ? beforeLabel[beforeLabel.length - 1] : tokens[0];
+
+  // Determine sign from explicit token sign, adjacent percent sign, directional arrow, or DOM hint
+  const localWindow = clean.slice(
+    Math.max(0, chosen.index - 8),
+    Math.min(clean.length, Math.max(chosen.endIndex + 24, periodMatch.index))
+  );
+  let negative = false;
+  if (chosen.hasExplicitSign) {
+    negative = chosen.isNegative;
+  } else if (/\(\s*[-\u2212]\s*\d/.test(localWindow)) {
+    negative = true;
+  } else if (/\(\s*\+\s*\d/.test(localWindow)) {
+    negative = false;
+  } else if (/[↓↘▼▾]/.test(localWindow)) {
+    negative = true;
+  } else if (/[↑↗▲▴]/.test(localWindow)) {
+    negative = false;
+  } else {
+    negative = Boolean(isNegativeHint);
+  }
+
+  const amount = negative && chosen.absValue > 0 ? -chosen.absValue : chosen.absValue;
+  return {
+    amount,
+    years,
+    months,
+    avgPerYear: amount / years,
+    avgPerMonth: amount / months,
+    hasCents: chosen.hasCents,
+    periodLabel,
+  };
+}
+
+function formatSignedAverageAmount(amount, preferCents) {
+  const num = Number(amount) || 0;
+  const abs = Math.abs(num);
+  const useCents = preferCents || (abs > 0 && abs < 100);
+  const rounded = useCents ? Math.round(num * 100) / 100 : Math.round(num);
+  if (rounded === 0) {
+    return preferCents ? "$0.00" : "$0";
+  }
+  const formatted = Math.abs(rounded).toLocaleString("en-US", {
+    minimumFractionDigits: useCents ? 2 : 0,
+    maximumFractionDigits: useCents ? 2 : 0,
+  });
+  return rounded > 0 ? `+$${formatted}` : `-$${formatted}`;
+}
+
+export function formatAccountsChangeAverages(stats) {
+  if (!stats || !Number.isFinite(stats.avgPerYear) || !Number.isFinite(stats.avgPerMonth)) {
+    return { text: "", tooltip: "" };
+  }
+  const yrStr = formatSignedAverageAmount(stats.avgPerYear, stats.hasCents);
+  const moStr = formatSignedAverageAmount(stats.avgPerMonth, stats.hasCents);
+  const exactYr = formatSignedCurrencyFull(stats.avgPerYear);
+  const exactMo = formatSignedCurrencyFull(stats.avgPerMonth);
+  const roundedMonths = Math.round(stats.months);
+  return {
+    text: `Avg ${yrStr}/yr · ${moStr}/mo`,
+    tooltip: `${stats.periodLabel} average: ${exactYr}/yr, ${exactMo}/mo (${roundedMonths} months)`,
+  };
+}

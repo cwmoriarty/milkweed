@@ -40,6 +40,9 @@ export class AmazonConnector extends BaseConnector {
       return { authenticated: false };
     }
     let email = this.client.lastAccountEmail || (await getCachedConnectorEmail(this.id));
+    if (!email && typeof this.client.fetchAccountEmailDirect === "function") {
+      email = await this.client.fetchAccountEmailDirect();
+    }
     if (email) {
       await cacheConnectorEmail(this.id, email);
     }

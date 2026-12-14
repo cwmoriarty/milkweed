@@ -177,6 +177,38 @@
     return wrapped;
   }
 
+  function extractPointNumericValue(pt) {
+    if (!pt || typeof pt !== "object") return null;
+    for (const k of ["balance", "netWorth", "value", "total", "y"]) {
+      const v = Number(pt[k]);
+      if (Number.isFinite(v)) return v;
+    }
+    return null;
+  }
+
+  function emitAccountsSpan(data) {
+    if (!Array.isArray(data) || data.length < 2) return;
+    const first = data[0];
+    const last = data[data.length - 1];
+    const firstDate = String(first?.date || "");
+    const lastDate = String(last?.date || "");
+    const firstDays = parseIsoEpochDays(firstDate);
+    const lastDays = parseIsoEpochDays(lastDate);
+    if (!Number.isFinite(firstDays) || !Number.isFinite(lastDays)) return;
+    const spanDays = Math.round(lastDays - firstDays);
+    const firstVal = extractPointNumericValue(first);
+    const lastVal = extractPointNumericValue(last);
+    const delta =
+      firstVal !== null && lastVal !== null ? Math.round((lastVal - firstVal) * 100) / 100 : null;
+    const detail = { firstDate, lastDate, spanDays, delta };
+    try {
+      if (document.documentElement) {
+        document.documentElement.setAttribute("data-milkweed-accounts-span", JSON.stringify(detail));
+      }
+      window.dispatchEvent(new CustomEvent("milkweed:accounts-span", { detail }));
+    } catch (_) {}
+  }
+
   function wrapChartTicksModule(origFactory) {
     if (origFactory.__milkweedWrapped) return origFactory;
     const wrapped = function milkweedChartTicksModule(module, exports, wpRequire) {
@@ -199,6 +231,7 @@
             if (fnSrc.includes("preserveStart")) {
               const wrappedBb = function (data, key, formatter) {
                 if (isOnAccountsRoute() && key === "date" && Array.isArray(data) && data.length >= 2) {
+                  emitAccountsSpan(data);
                   const firstDays = parseIsoEpochDays(data[0]?.date);
                   const lastDays = parseIsoEpochDays(data[data.length - 1]?.date);
                   if (Number.isFinite(firstDays) && Number.isFinite(lastDays) && lastDays - firstDays > 370) {

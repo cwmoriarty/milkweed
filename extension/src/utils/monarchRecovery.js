@@ -105,9 +105,34 @@ export function classifyMonarchError(err) {
 }
 
 /**
+ * Compute an exponential backoff recommendation (in seconds) for consecutive 429 rate-limit hits:
+ * 15s -> 30s -> 60s -> 120s -> 300s (capped at 5m), respecting any larger server Retry-After value.
+ */
+export function computeRateLimitBackoffSeconds(consecutiveHits = 1, retryAfterSeconds = 0) {
+  const hits = Math.max(1, Math.floor(Number(consecutiveHits) || 1));
+  const expSeconds = Math.min(300, 15 * Math.pow(2, hits - 1));
+  const serverSeconds = Number.isFinite(Number(retryAfterSeconds)) ? Math.ceil(Number(retryAfterSeconds)) : 0;
+  return Math.min(300, Math.max(expSeconds, serverSeconds));
+}
+
+export function formatBackoffDuration(seconds) {
+  const s = Math.max(1, Math.ceil(Number(seconds) || 15));
+  if (s < 60) return `${s}s`;
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return rem === 0 ? `${mins}m` : `${mins}m ${rem}s`;
+}
+
+/**
  * Build short, plain user-facing status text and one-click button label.
  */
-export function formatMonarchRecoveryBanner({ kind, context = "idle", completedCount = 0 } = {}) {
+export function formatMonarchRecoveryBanner({
+  kind,
+  context = "idle",
+  completedCount = 0,
+  consecutiveHits = 1,
+  retryAfterSeconds = 0,
+} = {}) {
   const n = Math.max(0, Number(completedCount) || 0);
   let prefix = "";
   if (n > 0) {
@@ -116,9 +141,11 @@ export function formatMonarchRecoveryBanner({ kind, context = "idle", completedC
   }
 
   if (kind === "rate_limit") {
+    const waitSec = computeRateLimitBackoffSeconds(consecutiveHits, retryAfterSeconds);
     return {
-      message: `${prefix}Monarch busy (429).`,
+      message: `${prefix}Monarch busy (429). Wait ~${formatBackoffDuration(waitSec)} before refreshing.`,
       actionLabel: "Retry",
+      waitSeconds: waitSec,
     };
   }
 
@@ -317,6 +344,7 @@ export function createStatusBannerController({
 }) {
   let activeRecoveryGen = 0;
   let activeRecoveryContext = null;
+  let consecutiveRateLimits = 0;
 
   function clearAction() {
     activeRecoveryGen += 1;
@@ -331,6 +359,7 @@ export function createStatusBannerController({
   }
 
   function setBanner(text) {
+    consecutiveRateLimits = 0;
     clearAction();
     if (statusMessageEl) {
       statusMessageEl.textContent = text;
@@ -338,6 +367,7 @@ export function createStatusBannerController({
   }
 
   function markMonarchAuthed() {
+    consecutiveRateLimits = 0;
     if (
       statusRowEl?.classList.contains("has-alert") &&
       /Monarch sign-in|Sign in on Monarch/i.test(statusMessageEl?.textContent || "")
@@ -362,10 +392,17 @@ export function createStatusBannerController({
 
     const myGen = ++activeRecoveryGen;
     activeRecoveryContext = context;
-    const { message, actionLabel } = formatMonarchRecoveryBanner({
+    if (classified.kind === "rate_limit") {
+      consecutiveRateLimits += 1;
+    } else {
+      consecutiveRateLimits = 0;
+    }
+    const { message, actionLabel, waitSeconds } = formatMonarchRecoveryBanner({
       kind: classified.kind,
       context,
       completedCount,
+      consecutiveHits: consecutiveRateLimits,
+      retryAfterSeconds: classified.retryAfterSeconds,
     });
 
     if (statusMessageEl) {
@@ -384,14 +421,14 @@ export function createStatusBannerController({
     statusActionBtn.hidden = false;
 
     if (classified.kind === "rate_limit") {
-      const cooldownUntil = Date.now() + (classified.retryAfterSeconds || 5) * 1000;
+      const cooldownUntil = Date.now() + (waitSeconds || classified.retryAfterSeconds || 15) * 1000;
       statusActionBtn.onclick = async () => {
         if (myGen !== activeRecoveryGen) return;
         statusActionBtn.disabled = true;
         while (Date.now() < cooldownUntil) {
           if (myGen !== activeRecoveryGen) return;
           const secs = Math.max(1, Math.ceil((cooldownUntil - Date.now()) / 1000));
-          statusActionBtn.textContent = `Waiting ${secs}s…`;
+          statusActionBtn.textContent = `Waiting ${formatBackoffDuration(secs)}…`;
           await sleepMs(Math.min(1000, cooldownUntil - Date.now()));
         }
         if (myGen !== activeRecoveryGen) return;

@@ -368,9 +368,26 @@ test("MonarchClient & monarchRecovery: auto-injects monarchTokenSync.js, formats
   rlErr.retryAfterSeconds = 7;
   assert.deepEqual(classifyMonarchError(rlErr), { kind: "rate_limit", retryAfterSeconds: 7 });
   assert.deepEqual(formatMonarchRecoveryBanner({ kind: "rate_limit", context: "apply", completedCount: 1 }), {
-    message: "Applied 1. Monarch busy (429).",
+    message: "Applied 1. Monarch busy (429). Wait ~15s before refreshing.",
     actionLabel: "Retry",
+    waitSeconds: 15,
   });
+  assert.deepEqual(
+    formatMonarchRecoveryBanner({ kind: "rate_limit", context: "scan", consecutiveHits: 3 }),
+    {
+      message: "Monarch busy (429). Wait ~1m before refreshing.",
+      actionLabel: "Retry",
+      waitSeconds: 60,
+    }
+  );
+  assert.deepEqual(
+    formatMonarchRecoveryBanner({ kind: "rate_limit", context: "scan", consecutiveHits: 6 }),
+    {
+      message: "Monarch busy (429). Wait ~5m before refreshing.",
+      actionLabel: "Retry",
+      waitSeconds: 300,
+    }
+  );
   assert.deepEqual(classifyMonarchError(new Error("updateTransaction failed: invalid category")), {
     kind: null,
     retryAfterSeconds: 0,
@@ -533,7 +550,7 @@ test("MonarchClient & monarchRecovery: auto-injects monarchTokenSync.js, formats
       retriedArgs = opts;
     },
   });
-  assert.equal(statusMessageEl.textContent, "Applied 1. Monarch busy (429).");
+  assert.equal(statusMessageEl.textContent, "Applied 1. Monarch busy (429). Wait ~15s before refreshing.");
   assert.equal(statusActionBtn.textContent, "Retry");
   await statusActionBtn.onclick();
   assert.deepEqual(retriedArgs, { paced: true });

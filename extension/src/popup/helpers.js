@@ -185,6 +185,28 @@ export function buildRedactedDebugReports(data = {}, lastRetailerChecks = [], us
 }
 
 /**
+ * Overlay cached per-retailer emails and last-scan counts from storage onto check rows.
+ */
+export async function hydrateRetailerChecksFromStorage(checks = [], browserAPI = null) {
+  const api = browserAPI || globalThis.browser || globalThis.chrome;
+  if (!Array.isArray(checks) || checks.length === 0 || !api?.storage?.local?.get) {
+    return checks;
+  }
+  try {
+    const data = await api.storage.local.get(["retailer_account_emails", "retailer_last_scan_counts"]);
+    const emails = data?.retailer_account_emails || {};
+    const counts = data?.retailer_last_scan_counts || {};
+    return checks.map((item) => ({
+      ...item,
+      email: item.authenticated ? (item.email || emails[item.id] || null) : null,
+      lastScanCount: typeof counts[item.id]?.count === "number" ? counts[item.id].count : item.lastScanCount ?? null,
+    }));
+  } catch (_) {
+    return checks;
+  }
+}
+
+/**
  * Render per-retailer authentication status rows into containerEl.
  */
 export function renderRetailerStatusRows(containerEl, checks = [], signinUrls = {}) {

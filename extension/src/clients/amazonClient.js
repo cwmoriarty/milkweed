@@ -360,6 +360,23 @@ export class AmazonClient {
   }
 
   /**
+   * Direct-only fetch of `/gp/cpc/homepage` (no tab-proxy sendMessage) for lightweight
+   * email discovery during `checkAuthStatus()`.
+   */
+  async fetchAccountEmailDirect() {
+    try {
+      const resp = await fetchWithTimeout(`${this.baseUrl}/gp/cpc/homepage`, { credentials: "include" }, 8000);
+      if (!resp?.ok || this._isSigninUrl(resp.url)) return null;
+      const html = await resp.text();
+      if (this._isSigninHtml(resp.url, html)) return null;
+      return findEmailInText(html);
+    } catch (e) {
+      logDiag("amazonClient.fetchAccountEmailDirect", e);
+      return null;
+    }
+  }
+
+  /**
    * Fetch the signed-in Amazon account's email address from Amazon's read-only
    * Communication Preferences Center (`/gp/cpc/homepage`), without triggering re-auth.
    */

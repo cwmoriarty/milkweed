@@ -18,7 +18,8 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-monarch-enhancements-style";
-  const STYLE_VERSION = "6";
+  const STYLE_VERSION = "7";
+  const ACCOUNTS_AVG_ATTR = "data-milkweed-accounts-avg";
   const PULLDOWN_CARD_ID = "milkweed-cashflow-pulldown-widget";
   const EXPANDED_DIALOG_ID = "milkweed-expanded-chart-dialog";
   const LEGACY_EARNING_CARD_ID = "milkweed-earning-dashboard-widget";
@@ -1629,6 +1630,21 @@
         font-weight: 400;
         line-height: 1.35;
         white-space: nowrap;
+      }
+      .mw-accounts-avg-change {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0.25em;
+        margin-inline-start: 0.4em;
+        font-size: 0.92em;
+        font-weight: 400;
+        line-height: 1.35;
+        font-variant-numeric: tabular-nums;
+      }
+      .mw-accounts-avg-sep {
+        opacity: 0.6;
+        user-select: none;
       }
       .mw-earn-actions {
         display: flex;
@@ -4326,6 +4342,288 @@
     templateRow.insertAdjacentElement("afterend", group);
   }
 
+  // --- Accounts Performance Average Change (Per Year / Per Month) ---
+
+  const ACCOUNTS_CHANGE_PERIOD_RE = /\b(?:(\d+)[\s-]+years?|(all\s+time))\s+change\b/i;
+  const CURRENCY_TOKEN_GLOBAL_RE =
+    /([+\-\u2212])?\s*\$\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\s*([KMB])?(?![A-Za-z0-9])/gi;
+  let lastAccountsSpan = null;
+
+  function isOnAccountsRoute() {
+    const path = String(window.location?.pathname || "");
+    return path === "/accounts" || path.startsWith("/accounts/");
+  }
+
+  function readAccountsSpanMeta() {
+    if (lastAccountsSpan) return lastAccountsSpan;
+    try {
+      const raw = document.documentElement?.getAttribute?.("data-milkweed-accounts-span");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          lastAccountsSpan = parsed;
+          return parsed;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function parseAccountsChangeLine(rowText, { isNegativeHint = false, spanDays = null } = {}) {
+    const clean = String(rowText || "").replace(/\s+/g, " ").trim();
+    if (!clean || clean.length > 220) return null;
+    const periodMatch = ACCOUNTS_CHANGE_PERIOD_RE.exec(clean);
+    if (!periodMatch) return null;
+
+    let years = null;
+    let months = null;
+    let periodLabel = "";
+    if (periodMatch[1]) {
+      const parsedYears = Number.parseInt(periodMatch[1], 10);
+      if (!Number.isFinite(parsedYears) || parsedYears < 1 || parsedYears > 100) return null;
+      years = parsedYears;
+      months = parsedYears * 12;
+      periodLabel = `${parsedYears}-year`;
+    } else if (periodMatch[2]) {
+      const days = Number(spanDays);
+      if (!Number.isFinite(days) || days < 365) return null;
+      years = days / 365.25;
+      months = days / 30.4375;
+      periodLabel = `All-time (${years.toFixed(1)} yrs)`;
+    } else {
+      return null;
+    }
+
+    const tokens = [];
+    CURRENCY_TOKEN_GLOBAL_RE.lastIndex = 0;
+    let m;
+    while ((m = CURRENCY_TOKEN_GLOBAL_RE.exec(clean)) !== null) {
+      const signRaw = m[1] || "";
+      const numStr = String(m[2] || "").replace(/,/g, "");
+      const suffix = String(m[3] || "").toUpperCase();
+      const base = Number.parseFloat(numStr);
+      if (!Number.isFinite(base)) continue;
+      const mult = suffix === "B" ? 1e9 : suffix === "M" ? 1e6 : suffix === "K" ? 1e3 : 1;
+      tokens.push({
+        absValue: base * mult,
+        isNegative: signRaw === "-" || signRaw === "\u2212",
+        hasExplicitSign: Boolean(signRaw),
+        hasCents: !suffix && /\.\d{2}\b/.test(numStr),
+        index: m.index,
+        endIndex: m.index + m[0].length,
+      });
+    }
+    if (tokens.length === 0) return null;
+
+    const beforeLabel = tokens.filter((t) => t.index < periodMatch.index);
+    const chosen = beforeLabel.length > 0 ? beforeLabel[beforeLabel.length - 1] : tokens[0];
+    const localWindow = clean.slice(
+      Math.max(0, chosen.index - 8),
+      Math.min(clean.length, Math.max(chosen.endIndex + 24, periodMatch.index))
+    );
+
+    let negative = false;
+    if (chosen.hasExplicitSign) {
+      negative = chosen.isNegative;
+    } else if (/\(\s*[-\u2212]\s*\d/.test(localWindow)) {
+      negative = true;
+    } else if (/\(\s*\+\s*\d/.test(localWindow)) {
+      negative = false;
+    } else if (/[↓↘▼▾]/.test(localWindow)) {
+      negative = true;
+    } else if (/[↑↗▲▴]/.test(localWindow)) {
+      negative = false;
+    } else {
+      negative = Boolean(isNegativeHint);
+    }
+
+    const amount = negative && chosen.absValue > 0 ? -chosen.absValue : chosen.absValue;
+    return {
+      amount,
+      years,
+      months,
+      avgPerYear: amount / years,
+      avgPerMonth: amount / months,
+      hasCents: chosen.hasCents,
+      periodLabel,
+    };
+  }
+
+  function formatSignedAverageAmount(amount, preferCents) {
+    const num = Number(amount) || 0;
+    const abs = Math.abs(num);
+    const useCents = preferCents || (abs > 0 && abs < 100);
+    const rounded = useCents ? Math.round(num * 100) / 100 : Math.round(num);
+    if (rounded === 0) return preferCents ? "$0.00" : "$0";
+    const formatted = Math.abs(rounded).toLocaleString("en-US", {
+      minimumFractionDigits: useCents ? 2 : 0,
+      maximumFractionDigits: useCents ? 2 : 0,
+    });
+    return rounded > 0 ? `+$${formatted}` : `-$${formatted}`;
+  }
+
+  function formatAccountsChangeAverages(stats) {
+    if (!stats || !Number.isFinite(stats.avgPerYear) || !Number.isFinite(stats.avgPerMonth)) {
+      return { text: "", tooltip: "" };
+    }
+    const yrStr = formatSignedAverageAmount(stats.avgPerYear, stats.hasCents);
+    const moStr = formatSignedAverageAmount(stats.avgPerMonth, stats.hasCents);
+    const exactYr = formatSignedCurrencyFull(stats.avgPerYear);
+    const exactMo = formatSignedCurrencyFull(stats.avgPerMonth);
+    return {
+      text: `Avg ${yrStr}/yr · ${moStr}/mo`,
+      tooltip: `${stats.periodLabel} average: ${exactYr}/yr, ${exactMo}/mo (${Math.round(stats.months)} months)`,
+    };
+  }
+
+  function getTextExcludingMilkweedAvg(el) {
+    if (!el) return "";
+    if (el.getAttribute?.(ACCOUNTS_AVG_ATTR) === "1") return "";
+    const children = el.childNodes || el.children || [];
+    if (!children.length) return String(el.textContent || "");
+    let out = "";
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (!child) continue;
+      if (child.nodeType === 3) {
+        out += String(child.nodeValue ?? child.textContent ?? "");
+      } else if (child.nodeType === 1) {
+        if (child.getAttribute?.(ACCOUNTS_AVG_ATTR) === "1") continue;
+        const part = getTextExcludingMilkweedAvg(child);
+        if (part) out += (out && !/\s$/.test(out) && !/^\s/.test(part) ? " " : "") + part;
+      }
+    }
+    return out;
+  }
+
+  function detectNegativeDeltaHint(rowEl, spanMeta) {
+    try {
+      const candidates = [rowEl, ...(rowEl.querySelectorAll?.("span, div, svg") || [])];
+      for (const node of candidates) {
+        if (!node || node.getAttribute?.(ACCOUNTS_AVG_ATTR) === "1") continue;
+        const txt = String(node.textContent || "");
+        const attrHint = `${node.getAttribute?.("aria-label") || ""} ${node.getAttribute?.("data-testid") || ""} ${node.className || ""}`;
+        if (/\b(?:down|decrease|negative|loss)\b/i.test(attrHint)) return true;
+        if (txt.includes("$") && typeof window.getComputedStyle === "function") {
+          const rgb = String(window.getComputedStyle(node)?.color || "");
+          const m = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(rgb);
+          if (m) {
+            const r = Number(m[1]);
+            const g = Number(m[2]);
+            const b = Number(m[3]);
+            if (r >= 175 && g <= 125 && b <= 125) return true;
+            if (g >= 145 && r <= 125) return false;
+          }
+        }
+      }
+    } catch (_) {}
+    return typeof spanMeta?.delta === "number" && spanMeta.delta < 0;
+  }
+
+  function syncAccountsChangeAverages() {
+    if (!document.body) return;
+    if (!isOnAccountsRoute()) {
+      document.querySelectorAll?.(`[${ACCOUNTS_AVG_ATTR}="1"]`)?.forEach((el) => el.remove?.());
+      return;
+    }
+
+    ensureStylesheet();
+    const palette = resolveThemePalette();
+    const spanMeta = readAccountsSpanMeta();
+    const activeBadges = new Set();
+
+    const candidates = document.body.querySelectorAll?.("span, div, p") || [];
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (!el || isInsideMilkweedUi(el)) continue;
+      if (el.closest?.('button, select, option, [role="option"], [role="menuitem"], [role="listbox"], svg')) {
+        continue;
+      }
+      const ownClean = getTextExcludingMilkweedAvg(el).replace(/\s+/g, " ").trim();
+      if (!ownClean || ownClean.length > 180 || !ACCOUNTS_CHANGE_PERIOD_RE.test(ownClean)) {
+        continue;
+      }
+
+      // Only anchor on the deepest element matching the period label
+      let hasMatchingChild = false;
+      const kids = el.children || [];
+      for (let k = 0; k < kids.length; k++) {
+        const kid = kids[k];
+        if (!kid || kid.getAttribute?.(ACCOUNTS_AVG_ATTR) === "1") continue;
+        if (ACCOUNTS_CHANGE_PERIOD_RE.test(getTextExcludingMilkweedAvg(kid))) {
+          hasMatchingChild = true;
+          break;
+        }
+      }
+      if (hasMatchingChild) continue;
+
+      // Walk up at most 3 ancestors to find the inline row containing BOTH the $ change and the label
+      let rowEl = el;
+      let rowText = ownClean;
+      for (let depth = 0; depth < 3 && !rowText.includes("$"); depth++) {
+        const parent = rowEl.parentElement;
+        if (!parent || parent === document.body || parent === document.documentElement) break;
+        if (parent.querySelector?.("svg.recharts-surface")) break;
+        const pText = getTextExcludingMilkweedAvg(parent).replace(/\s+/g, " ").trim();
+        if (pText.length > 220) break;
+        rowEl = parent;
+        rowText = pText;
+      }
+
+      if (!rowText.includes("$")) continue;
+
+      const isNegativeHint = detectNegativeDeltaHint(rowEl, spanMeta);
+      const stats = parseAccountsChangeLine(rowText, {
+        isNegativeHint,
+        spanDays: spanMeta?.spanDays ?? null,
+      });
+      if (!stats) continue;
+
+      const formatted = formatAccountsChangeAverages(stats);
+      if (!formatted.text) continue;
+
+      let badge = rowEl.querySelector?.(`[${ACCOUNTS_AVG_ATTR}="1"]`) || null;
+      if (!badge) {
+        badge = document.createElement("span");
+        badge.className = "mw-accounts-avg-change";
+        badge.setAttribute(ACCOUNTS_AVG_ATTR, "1");
+        let rowIsColumn = false;
+        try {
+          rowIsColumn = String(window.getComputedStyle?.(rowEl)?.flexDirection || "").startsWith("column");
+        } catch (_) {}
+        if (rowIsColumn && el !== rowEl) {
+          el.appendChild(badge);
+        } else if (el !== rowEl && el.parentElement === rowEl && typeof el.insertAdjacentElement === "function") {
+          el.insertAdjacentElement("afterend", badge);
+        } else {
+          rowEl.appendChild(badge);
+        }
+      }
+
+      const fullDisplay = `· ${formatted.text}`;
+      if (badge.getAttribute("data-mw-rendered") !== fullDisplay) {
+        badge.textContent = "";
+        const sep = document.createElement("span");
+        sep.className = "mw-accounts-avg-sep";
+        sep.setAttribute("aria-hidden", "true");
+        sep.textContent = "· ";
+        const valSpan = document.createElement("span");
+        valSpan.textContent = formatted.text;
+        badge.append(sep, valSpan);
+        badge.setAttribute("data-mw-rendered", fullDisplay);
+      }
+      badge.title = formatted.tooltip;
+      badge.style.color = palette.textSecondary;
+      activeBadges.add(badge);
+    }
+
+    document.querySelectorAll?.(`[${ACCOUNTS_AVG_ATTR}="1"]`)?.forEach((el) => {
+      if (!activeBadges.has(el)) {
+        el.remove?.();
+      }
+    });
+  }
+
   // --- Observers & Event Listeners ---
 
   function isInsideMilkweedUi(node) {
@@ -4335,7 +4633,8 @@
     return Boolean(
       el.closest(`#${PULLDOWN_CARD_ID}`) ||
         el.closest(`#${EXPANDED_DIALOG_ID}`) ||
-        el.closest(`#${CUSTOMIZE_GROUP_ID}`)
+        el.closest(`#${CUSTOMIZE_GROUP_ID}`) ||
+        el.closest(`[${ACCOUNTS_AVG_ATTR}="1"]`)
     );
   }
 
@@ -4387,8 +4686,16 @@
       }
       syncDashboardCardsMounted();
       syncCustomizeDashboardModal();
+      syncAccountsChangeAverages();
     });
   }
+
+  window.addEventListener("milkweed:accounts-span", (e) => {
+    if (e?.detail && typeof e.detail === "object") {
+      lastAccountsSpan = e.detail;
+      scheduleSync();
+    }
+  });
 
   window.addEventListener("milkweed:rate-limit", (e) => {
     const ms = Number(e?.detail?.retryAfterMs || 0);
@@ -4480,11 +4787,11 @@
       scheduleSync();
     });
     if (document.body) {
-      docObserver.observe(document.body, { childList: true, subtree: true });
+      docObserver.observe(document.body, { childList: true, characterData: true, subtree: true });
     } else {
       document.addEventListener("DOMContentLoaded", () => {
         if (document.body) {
-          docObserver.observe(document.body, { childList: true, subtree: true });
+          docObserver.observe(document.body, { childList: true, characterData: true, subtree: true });
         }
       });
     }
