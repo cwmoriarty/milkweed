@@ -29,6 +29,7 @@ import { computeQuickActionStores } from "../../extension/src/utils/quickActions
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(__dirname, "../fixtures");
+const daysAgoIso = (days) => new Date(Date.now() - days * 86_400_000).toISOString();
 
 // Restore globals that tests stub (chrome/browser/fetch) so tests cannot leak into each other.
 const ORIGINAL_GLOBALS = { chrome: globalThis.chrome, browser: globalThis.browser, fetch: globalThis.fetch };
@@ -79,6 +80,9 @@ test("TargetConnector: fetchRecentReceipts handles mocked API responses", async 
   const targetFixture = JSON.parse(
     fs.readFileSync(path.join(fixturesDir, "target_orders.json"), "utf8")
   );
+  targetFixture.orders.forEach((o, i) => {
+    o.placed_date = daysAgoIso(5 + i);
+  });
   const connector = new TargetConnector();
 
   const originalFetch = globalThis.fetch;
@@ -106,6 +110,9 @@ test("ShopAppConnector: parses DTC orders across multiple Shopify storefronts", 
   const shopFixture = JSON.parse(
     fs.readFileSync(path.join(fixturesDir, "shop_app_orders.json"), "utf8")
   );
+  shopFixture.orders.forEach((o, i) => {
+    o.created_at = daysAgoIso(5 + i * 3);
+  });
   const connector = new ShopAppConnector();
 
   assert.equal(connector.id, "shop_app");
@@ -155,6 +162,9 @@ test("WalmartConnector: parses orchestra grocery and retail orders", async () =>
   const walmartFixture = JSON.parse(
     fs.readFileSync(path.join(fixturesDir, "walmart_orders.json"), "utf8")
   );
+  walmartFixture.orders.forEach((o, i) => {
+    o.orderDate = daysAgoIso(6 + i * 2);
+  });
   const connector = new WalmartConnector();
 
   assert.equal(connector.id, "walmart");
@@ -197,7 +207,8 @@ test("CostcoConnector: declares correct wholesale metadata and keywords", () => 
   assert.equal(connector.displayName, "Costco Wholesale");
   assert.ok(connector.supportedMerchants.includes("costco"));
   assert.ok(connector.supportedMerchants.includes("costco whse"));
-  assert.ok(connector.requiredOrigins.includes("*://*.costco.com/*"));
+  assert.ok(connector.requiredOrigins.includes("https://www.costco.com/*"));
+  assert.ok(connector.requiredOrigins.includes("https://ecom-api.costco.com/*"));
 });
 
 test("ConnectorRegistry: manages registration, active state, and merchant aggregation", async () => {
@@ -340,8 +351,8 @@ test("ShopAppConnector & popup options: supports Safari Promise permissions, SHO
   assert.match(popupHtml, /<option value="0.25">±\$0\.25<\/option>/);
 
   const shop = new ShopAppConnector();
-  assert.ok(shop.requiredOrigins.includes("*://shop.app/*"));
-  assert.ok(shop.requiredOrigins.includes("*://*.shop.app/*"));
+  assert.ok(shop.requiredOrigins.includes("https://shop.app/*"));
+  assert.ok(shop.requiredOrigins.includes("https://shop.com/*"));
 
   const prevBrowser = globalThis.browser;
   const originalFetch = globalThis.fetch;
@@ -350,7 +361,7 @@ test("ShopAppConnector & popup options: supports Safari Promise permissions, SHO
     globalThis.browser = {
       permissions: {
         request: ({ origins }) => {
-          assert.ok(origins.includes("*://shop.app/*"));
+          assert.ok(origins.includes("https://shop.app/*"));
           return Promise.resolve(true);
         },
         contains: () => Promise.resolve(true),
@@ -366,7 +377,7 @@ test("ShopAppConnector & popup options: supports Safari Promise permissions, SHO
                 orders: [
                   {
                     id: "SHP-2026-1",
-                    created_at: "2026-11-26T10:00:00Z",
+                    created_at: daysAgoIso(4),
                     total_price: "48.00",
                     shop: { name: "Vuori" },
                     line_items: [{ title: "Kore Short", quantity: 1, price: "48.00" }],

@@ -420,24 +420,23 @@ function buildAverageMonthDailyMetricRows(averageByDay, todayIso, extractor, fie
 
   const todayParts = parseIsoParts(todayIso) || { year: 2026, month: 1, day: 1 };
   const currentMonthMax = daysInMonth(todayParts.year, todayParts.month);
+  const loopMax = Math.min(maxDay, currentMonthMax);
   const result = [];
 
-  for (let d = 1; d <= maxDay; d++) {
+  for (let d = 1; d <= loopMax; d++) {
     let sum = 0;
-    let count = 0;
     for (const rows of nonZeroMonths) {
       const match = rows.find((r) => parseIsoParts(r?.groupBy?.day)?.day === d);
       if (match) {
         sum += extractor(match);
-        count += 1;
       }
     }
     const syntheticDay = formatIsoParts({
       year: todayParts.year,
       month: todayParts.month,
-      day: Math.min(d, currentMonthMax),
+      day: d,
     });
-    const avgVal = count > 0 ? sum / count : 0;
+    const avgVal = sum / nonZeroMonths.length;
     result.push({
       summary: {
         [fieldName]: fieldName === "sumExpense" ? -avgVal : avgVal,

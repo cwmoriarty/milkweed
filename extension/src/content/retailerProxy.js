@@ -20,14 +20,43 @@
     return ALLOWED_ROOTS.find(root => host === root || host.endsWith(`.${root}`)) || null;
   }
 
+  function isHttpsPage() {
+    const loc = globalThis.location;
+    if (!loc) return false;
+    if (loc.protocol) return loc.protocol === "https:";
+    if (loc.href) return String(loc.href).startsWith("https://");
+    return false;
+  }
+
+  function isAllowedRetailerPath(root, pathname) {
+    const p = String(pathname || "");
+    if (root === "target.com") {
+      return (
+        p.startsWith("/post_orders") ||
+        p.startsWith("/guest_order_aggregations") ||
+        p.startsWith("/guest_profile") ||
+        p === "/orders" ||
+        p.startsWith("/orders/")
+      );
+    }
+    if (root === "walmart.com") {
+      return p.startsWith("/orchestra/") || p === "/orders" || p.startsWith("/orders/");
+    }
+    if (root === "costco.com") {
+      return p.startsWith("/ebusiness/order/v1/orders/graphql");
+    }
+    return false;
+  }
+
   function isJwtFresh(token) {
-    if (!JWT_RE.test(String(token || ""))) return false;
+    const clean = String(token || "").trim().replace(/^"|"$/g, "");
+    if (!JWT_RE.test(clean)) return false;
     try {
-      const payloadB64 = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+      const payloadB64 = clean.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
       const padded = payloadB64 + "=".repeat((4 - (payloadB64.length % 4)) % 4);
       const payload = JSON.parse(atob(padded));
       if (typeof payload?.exp === "number") {
-        return payload.exp * 1000 > Date.now() - 30_000;
+        return payload.exp * 1000 > Date.now() + 30_000;
       }
       return true;
     } catch (_) {
@@ -65,9 +94,10 @@
     for (const store of stores) {
       for (const key of directTokenKeys) {
         try {
-          const val = store.getItem(key);
-          if (val && val.length > 20 && (!JWT_RE.test(val) || isJwtFresh(val))) {
-            idToken = idToken || val.replace(/^"|"$/g, "");
+          const rawVal = store.getItem(key);
+          const cleanVal = rawVal ? rawVal.trim().replace(/^"|"$/g, "") : "";
+          if (cleanVal.length > 20 && JWT_RE.test(cleanVal) && isJwtFresh(cleanVal)) {
+            idToken = idToken || cleanVal;
           }
         } catch (_) {}
       }
@@ -168,7 +198,8 @@
                   !idToken &&
                   typeof candidate === "string" &&
                   candidate.length > 20 &&
-                  (!JWT_RE.test(candidate) || isJwtFresh(candidate))
+                  JWT_RE.test(candidate) &&
+                  isJwtFresh(candidate)
                 ) {
                   if (/idtoken|id_token/i.test(String(obj?.credentialType || key))) {
                     idToken = candidate;
@@ -229,9 +260,6 @@
       const data = text ? JSON.parse(text) : null;
       const freshToken = data?.id_token || data?.access_token || null;
       if (typeof freshToken === "string" && freshToken.length > 20) {
-        try {
-          globalThis.localStorage?.setItem?.("idToken", freshToken);
-        } catch (_) {}
         return freshToken;
       }
     } catch (_) {}
@@ -239,9 +267,16 @@
   }
 
   async function extractCostcoSession() {
+    const attemptedRefreshTokens = new Set();
+    const tryRefreshOnce = async (rt, clientId) => {
+      if (!rt || attemptedRefreshTokens.has(rt)) return null;
+      attemptedRefreshTokens.add(rt);
+      return await refreshCostcoIdTokenViaMsal(rt, clientId);
+    };
+
     let snap = extractCostcoSessionOnce();
     if (!snap.idToken && snap.refreshToken) {
-      const refreshed = await refreshCostcoIdTokenViaMsal(snap.refreshToken, snap.msalClientId);
+      const refreshed = await tryRefreshOnce(snap.refreshToken, snap.msalClientId);
       if (refreshed) {
         snap.idToken = refreshed;
       }
@@ -254,7 +289,7 @@
         snap = extractCostcoSessionOnce();
         if (snap.idToken) break;
         if (snap.refreshToken) {
-          const refreshed = await refreshCostcoIdTokenViaMsal(snap.refreshToken, snap.msalClientId);
+          const refreshed = await tryRefreshOnce(snap.refreshToken, snap.msalClientId);
           if (refreshed) {
             snap.idToken = refreshed;
             break;
@@ -292,7 +327,7 @@
       );
       if (!totalMatch || !dateMatch) continue;
       const idMatch =
-        text.match(/(?:Order|Confirmation|Transaction|Receipt)\s*#?\s*:?\s*([A-Z0-9-]{5,28})/i) ||
+        text.match(/(?:Order|Confirmation|Transaction|Receipt)\s*#?\s*:?\s*((?=[A-Z0-9-]*\d)[A-Z0-9-]{5,28})\b/i) ||
         text.match(/\b(\d{16,26})\b/) ||
         text.match(/\b(\d{8,22})\b/);
       const orderNumber = idMatch
@@ -415,9 +450,23 @@
     return { ok: true, orders, url: String(globalThis.location?.href || "") };
   }
 
+  function isTrustedExtensionSender(sender) {
+    if (!sender || typeof sender !== "object") return false;
+    if (sender.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
+    const rawUrl = String(sender.url || sender.origin || sender.tab?.url || "");
+    if (rawUrl) {
+      if (/^(?:https?|file|about|data|blob|ftp):/i.test(rawUrl)) return false;
+      const extBase = String(browserAPI.runtime?.getURL?.("") || "");
+      if (extBase && !rawUrl.toLowerCase().startsWith(extBase.toLowerCase())) return false;
+      return true;
+    }
+    if (sender.tab) return false;
+    return true;
+  }
+
   browserAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (sender?.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
-    if (sender?.tab) return false;
+    if (!isTrustedExtensionSender(sender)) return false;
+    if (!isHttpsPage()) return false;
     const type = message?.type;
     if (
       type !== "RETAILER_FETCH_PROXY" &&
@@ -472,10 +521,17 @@
     }
 
     const runFetch = async () => {
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 20_000) : null;
       try {
         const parsed = new URL(String(message.url || ""));
         const targetRoot = getMatchedRoot(parsed.hostname);
-        if (!pageRoot || parsed.protocol !== "https:" || targetRoot !== pageRoot) {
+        if (
+          !pageRoot ||
+          parsed.protocol !== "https:" ||
+          targetRoot !== pageRoot ||
+          !isAllowedRetailerPath(pageRoot, parsed.pathname)
+        ) {
           return { ok: false, status: 400, error: "Disallowed cross-domain retailer proxy target" };
         }
 
@@ -489,6 +545,7 @@
             method,
             credentials: credentialsMode,
             headers: message.headers || { Accept: "application/json, text/html" },
+            ...(controller ? { signal: controller.signal } : {}),
           };
           if (message.body) {
             opts.body = typeof message.body === "string" ? message.body : JSON.stringify(message.body);
@@ -526,6 +583,8 @@
           status: 0,
           error: err?.message || String(err),
         };
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
       }
     };
 

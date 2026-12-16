@@ -21,9 +21,42 @@
   const STORAGE_KEY_ACCOUNTS_RANGE = "milkweed_accounts_date_range";
   const STORAGE_KEY_PROFILE_ID = "milkweed_monarch_profile_id";
   const STORAGE_KEY_COOLDOWN_UNTIL = "milkweed_monarch_cooldown_until";
+  const STORAGE_KEY_KILL_GOLDI = "milkweed_kill_goldi";
+  const STORAGE_KEY_RECONCILED_ORDERS = "milkweed_reconciled_orders";
+  const observedRetailOrdersById = new Map();
   const CUSTOM_RANGE_SET = new Set(["2Y", "3Y", "5Y", "10Y"]);
   const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const AI_SPLIT_FLAG_RE =
+    /^(?:feat-monarch-agent|feat-agentic|ai-assistant)|(?:goldi|ai[-_]?assistant|monarch[-_]?agent|ai[-_]?features)/i;
+  const AI_GQL_BOOLEAN_KEYS = new Set([
+    "aiAssistantOptedIn",
+    "isAiFeaturesEnabled",
+    "aiFeaturesEnabled",
+    "hasAiAssistantAccess",
+    "isMonarchAgentEnabled",
+  ]);
   let timeframeModulePatched = false;
+
+  function isAiSplitFlagName(name) {
+    return typeof name === "string" && AI_SPLIT_FLAG_RE.test(name);
+  }
+
+  function isKillGoldiActive() {
+    try {
+      if (document.documentElement?.getAttribute?.("data-milkweed-kill-goldi") === "1") {
+        return true;
+      }
+      const direct = window.localStorage?.getItem?.(STORAGE_KEY_KILL_GOLDI);
+      if (direct === "1") return true;
+      if (direct === "0") return false;
+      const rawPrefs = window.localStorage?.getItem?.("milkweed_monarch_prefs");
+      if (rawPrefs) {
+        const parsed = JSON.parse(rawPrefs);
+        if (parsed && typeof parsed.killGoldi === "boolean") return parsed.killGoldi;
+      }
+    } catch (_) {}
+    return false;
+  }
 
   const EXTENDED_PRESETS = [
     { display: "2Y", longDisplay: "2 years", longDisplaySingular: "2 year", breakdownDisplay: "Past 2 Years", years: 2 },
@@ -93,7 +126,6 @@
   }
 
   function wrapTimeframePresetsModule(origFactory) {
-    timeframeModulePatched = true;
     if (origFactory.__milkweedWrapped) return origFactory;
     const wrapped = function milkweedTimeframeModule(module, exports, wpRequire) {
       timeframeModulePatched = true;
@@ -200,7 +232,13 @@
     const lastVal = extractPointNumericValue(last);
     const delta =
       firstVal !== null && lastVal !== null ? Math.round((lastVal - firstVal) * 100) / 100 : null;
-    const detail = { firstDate, lastDate, spanDays, delta };
+    const detail = {
+      firstDate,
+      lastDate,
+      spanDays,
+      delta,
+      pathname: String(window.location?.pathname || ""),
+    };
     try {
       if (document.documentElement) {
         document.documentElement.setAttribute("data-milkweed-accounts-span", JSON.stringify(detail));
@@ -242,6 +280,7 @@
                     }
                     return Object.assign({}, res, { tickFormatter: formatMonthYearShort });
                   }
+                  multiYearTickDates.clear();
                 }
                 return val.apply(this, arguments);
               };
@@ -301,6 +340,209 @@
     return wrapped;
   }
 
+  function wrapSplitFlagsModule(origFactory) {
+    if (origFactory.__milkweedWrapped) return origFactory;
+    const wrapped = function milkweedSplitFlagsModule(module, exports, wpRequire) {
+      const proxyRequire = function (id) {
+        return wpRequire(id);
+      };
+      Object.keys(wpRequire).forEach((k) => {
+        proxyRequire[k] = wpRequire[k];
+      });
+
+      proxyRequire.d = function (targetExports, definition) {
+        const patchedDef = {};
+        Object.keys(definition).forEach((exportKey) => {
+          const getter = definition[exportKey];
+          patchedDef[exportKey] = function () {
+            const val = getter();
+            if (typeof val !== "function") return val;
+            if (val.__milkweedExportWrapped) return val.__milkweedExportWrapped;
+            const wrappedFn = function () {
+              const res = val.apply(this, arguments);
+              if (!isKillGoldiActive()) return res;
+              const firstArg = arguments[0];
+              if (typeof firstArg === "string" && isAiSplitFlagName(firstArg)) {
+                if (typeof res === "boolean") return false;
+                if (typeof res === "string") return "off";
+                if (res && typeof res === "object" && !Array.isArray(res)) {
+                  return Object.assign({}, res, { isOn: false, isEnabled: false, treatment: "off" });
+                }
+              } else if (Array.isArray(firstArg) && res && typeof res === "object" && !Array.isArray(res)) {
+                const hasAi = firstArg.some(isAiSplitFlagName);
+                if (!hasAi) return res;
+                const next = Object.assign({}, res);
+                if (res.flags && typeof res.flags === "object") {
+                  next.flags = Object.assign({}, res.flags);
+                  firstArg.forEach((k) => {
+                    if (isAiSplitFlagName(k)) next.flags[k] = false;
+                  });
+                }
+                if (res.rawFlags && typeof res.rawFlags === "object") {
+                  next.rawFlags = Object.assign({}, res.rawFlags);
+                  firstArg.forEach((k) => {
+                    if (isAiSplitFlagName(k)) next.rawFlags[k] = false;
+                  });
+                }
+                if (res.treatments && typeof res.treatments === "object") {
+                  next.treatments = Object.assign({}, res.treatments);
+                  firstArg.forEach((k) => {
+                    if (isAiSplitFlagName(k)) next.treatments[k] = "off";
+                  });
+                }
+                return next;
+              }
+              return res;
+            };
+            val.__milkweedExportWrapped = wrappedFn;
+            return wrappedFn;
+          };
+        });
+        return wpRequire.d(targetExports, patchedDef);
+      };
+
+      return origFactory.call(this, module, exports, proxyRequire);
+    };
+    wrapped.__milkweedWrapped = true;
+    return wrapped;
+  }
+
+  function wrapAiHooksModule(origFactory) {
+    if (origFactory.__milkweedWrapped) return origFactory;
+    const wrapped = function milkweedAiHooksModule(module, exports, wpRequire) {
+      const proxyRequire = function (id) {
+        return wpRequire(id);
+      };
+      Object.keys(wpRequire).forEach((k) => {
+        proxyRequire[k] = wpRequire[k];
+      });
+
+      proxyRequire.d = function (targetExports, definition) {
+        const patchedDef = {};
+        Object.keys(definition).forEach((exportKey) => {
+          const getter = definition[exportKey];
+          patchedDef[exportKey] = function () {
+            const val = getter();
+            if (typeof val !== "function") return val;
+            if (val.__milkweedExportWrapped) return val.__milkweedExportWrapped;
+            let fnSrc = "";
+            try {
+              fnSrc = Function.prototype.toString.call(val);
+            } catch (_) {}
+            if (
+              !fnSrc ||
+              fnSrc.includes("createElement") ||
+              !/(?:isAiFeaturesEnabled|shouldShowOptInModal|aiAssistantOptedIn|isMonarchAgentEnabled|feat-monarch-agent-|feat-agentic-shell|ai-assistant-)/.test(
+                fnSrc
+              )
+            ) {
+              return val;
+            }
+            const isAgentFlagWrapper = /(?:feat-monarch-agent-|feat-agentic-shell|ai-assistant-)/.test(fnSrc);
+            const wrappedHook = function () {
+              const res = val.apply(this, arguments);
+              if (!isKillGoldiActive()) return res;
+              if (typeof res === "boolean" && isAgentFlagWrapper) {
+                return false;
+              }
+              if (res && typeof res === "object" && !Array.isArray(res) && !res.$$typeof) {
+                const next = Object.assign({}, res);
+                let changed = false;
+                if ("isAiFeaturesEnabled" in next) {
+                  next.isAiFeaturesEnabled = false;
+                  changed = true;
+                }
+                if ("shouldShowOptInModal" in next) {
+                  next.shouldShowOptInModal = false;
+                  changed = true;
+                }
+                if ("aiAssistantOptedIn" in next) {
+                  next.aiAssistantOptedIn = false;
+                  changed = true;
+                }
+                if ("isMonarchAgentEnabled" in next) {
+                  next.isMonarchAgentEnabled = false;
+                  changed = true;
+                }
+                if (isAgentFlagWrapper) {
+                  if ("isOn" in next) {
+                    next.isOn = false;
+                    changed = true;
+                  }
+                  if ("isSplitOn" in next) {
+                    next.isSplitOn = false;
+                    changed = true;
+                  }
+                  if ("isEnabled" in next) {
+                    next.isEnabled = false;
+                    changed = true;
+                  }
+                }
+                return changed ? next : res;
+              }
+              return res;
+            };
+            val.__milkweedExportWrapped = wrappedHook;
+            return wrappedHook;
+          };
+        });
+        return wpRequire.d(targetExports, patchedDef);
+      };
+
+      return origFactory.call(this, module, exports, proxyRequire);
+    };
+    wrapped.__milkweedWrapped = true;
+    return wrapped;
+  }
+
+  function wrapRetailSyncPreviewModule(origFactory) {
+    if (origFactory.__milkweedWrapped) return origFactory;
+    const wrapped = function milkweedRetailSyncPreviewModule(module, exports, wpRequire) {
+      const proxyRequire = function (id) {
+        return wpRequire(id);
+      };
+      Object.keys(wpRequire).forEach((k) => {
+        proxyRequire[k] = wpRequire[k];
+      });
+
+      proxyRequire.d = function (targetExports, definition) {
+        const patchedDef = {};
+        Object.keys(definition).forEach((exportKey) => {
+          const getter = definition[exportKey];
+          patchedDef[exportKey] = function () {
+            const val = getter();
+            if (typeof val !== "function") return val;
+            if (val.__milkweedExportWrapped) return val.__milkweedExportWrapped;
+            let fnSrc = "";
+            try {
+              fnSrc = Function.prototype.toString.call(val);
+            } catch (_) {}
+            if (!fnSrc || fnSrc.includes("createElement") || !fnSrc.includes("shouldShowInlinePreview")) {
+              return val;
+            }
+            const wrappedPreviewHook = function () {
+              const res = val.apply(this, arguments);
+              if (res && typeof res === "object" && !Array.isArray(res) && !res.$$typeof && "shouldShowInlinePreview" in res) {
+                return Object.assign({}, res, {
+                  isResolved: true,
+                  shouldShowInlinePreview: false,
+                });
+              }
+              return res;
+            };
+            val.__milkweedExportWrapped = wrappedPreviewHook;
+            return wrappedPreviewHook;
+          };
+        });
+        return wpRequire.d(targetExports, patchedDef);
+      };
+
+      return origFactory.call(this, module, exports, proxyRequire);
+    };
+    wrapped.__milkweedWrapped = true;
+    return wrapped;
+  }
+
   function patchModuleTable(modulesObj) {
     if (!modulesObj || typeof modulesObj !== "object") return;
     const ids = Object.keys(modulesObj);
@@ -325,12 +567,24 @@
         modulesObj[id] = wrapChartTicksModule(factory);
       } else if (/['"]MMM d['"]/.test(src) && /['"]MMMM d, yyyy['"]/.test(src)) {
         modulesObj[id] = wrapDateFormatModule(factory);
+      } else if (src.includes("isReadyFromCache") && src.includes("hasTimedout")) {
+        modulesObj[id] = wrapSplitFlagsModule(factory);
+      } else if (
+        /(?:isAiFeaturesEnabled|shouldShowOptInModal|isMonarchAgentEnabled|feat-monarch-agent-|feat-agentic-shell|ai-assistant-)/.test(
+          src
+        )
+      ) {
+        modulesObj[id] = wrapAiHooksModule(factory);
+      } else if (src.includes("shouldShowInlinePreview")) {
+        modulesObj[id] = wrapRetailSyncPreviewModule(factory);
       }
     }
   }
 
   function installWebpackHook() {
     const existing = window.webpackChunkweb;
+    const runtimeAlreadyBooted =
+      Array.isArray(existing) && existing.push !== Array.prototype.push;
     if (Array.isArray(existing)) {
       for (let i = 0; i < existing.length; i++) {
         const entry = existing[i];
@@ -376,7 +630,7 @@
     }
 
     // If webpack runtime already initialized before this script ran, probe `wpRequire.m` too.
-    if (Array.isArray(existing) && existing.push !== Array.prototype.push) {
+    if (runtimeAlreadyBooted) {
       try {
         chunkArr.push([
           ["milkweed_init_probe"],
@@ -409,10 +663,11 @@
     } catch (_) {}
   }
 
-  function emitSpendingRange(range) {
+  function emitSpendingRange(range, source = "query") {
     if (typeof range !== "string" || !range) return;
     try {
       if (document.documentElement) {
+        document.documentElement.setAttribute("data-milkweed-spending-range-source", source);
         document.documentElement.setAttribute("data-milkweed-spending-range", range);
       }
       window.dispatchEvent(
@@ -423,19 +678,22 @@
     } catch (_) {}
   }
 
-  function inspectDashboardConfigObject(cfg) {
+  function inspectDashboardConfigObject(cfg, source = "query") {
     if (!cfg || typeof cfg !== "object") return;
     const filter = cfg?.web?.widgets?.cash_flow?.filter;
     if (typeof filter === "string" && filter) {
-      emitSpendingRange(filter);
+      emitSpendingRange(filter, source);
     }
   }
 
   function isSingleReadOnlyQueryOperation(op) {
     if (!op || typeof op !== "object" || typeof op.query !== "string") return false;
-    const stripped = op.query.replace(/^(?:\s*#[^\n]*\n|\s)+/, "");
+    const stripped = op.query
+      .replace(/#[^\n]*/g, "")
+      .replace(/"""[\s\S]*?"""|"(?:\\.|[^"\\])*"/g, '""')
+      .trim();
     if (!stripped) return false;
-    if (/^(?:mutation|subscription)\b/i.test(stripped)) return false;
+    if (/\b(?:mutation|subscription)\b/i.test(stripped)) return false;
     return /^(?:query\b|\{)/i.test(stripped);
   }
 
@@ -456,13 +714,18 @@
       typeof window.__milkweedRetryBaseMs === "number" && window.__milkweedRetryBaseMs >= 0
         ? window.__milkweedRetryBaseMs
         : 1600;
-    const fallbackMs = attemptIndex === 0 ? baseMs : Math.round(baseMs * 1.9);
+    const jitter = baseMs > 0 ? Math.round(Math.random() * Math.min(400, baseMs * 0.25)) : 0;
+    const fallbackMs = (attemptIndex === 0 ? baseMs : Math.round(baseMs * 1.9)) + jitter;
     try {
       const headerVal = resp?.headers?.get?.("retry-after");
       if (headerVal != null && headerVal !== "") {
         const numericSec = Number(headerVal);
         if (Number.isFinite(numericSec) && numericSec > 0) {
-          return Math.min(Math.max(Math.round(numericSec * 1000), baseMs), 6000);
+          return Math.min(Math.max(Math.round(numericSec * 1000), baseMs), 10_000) + jitter;
+        }
+        const parsedDate = Date.parse(String(headerVal));
+        if (!Number.isNaN(parsedDate) && parsedDate > Date.now()) {
+          return Math.min(Math.max(parsedDate - Date.now(), baseMs), 10_000) + jitter;
         }
       }
     } catch (_) {}
@@ -471,7 +734,9 @@
 
   function broadcastRateLimitCooldown(pauseMs) {
     if (!(pauseMs > 0)) return;
-    const until = Date.now() + pauseMs;
+    const candidate = Date.now() + pauseMs;
+    const existing = Number(safeGetStorage(STORAGE_KEY_COOLDOWN_UNTIL) || 0);
+    const until = Math.max(candidate, Number.isFinite(existing) ? existing : 0);
     safeSetStorage(STORAGE_KEY_COOLDOWN_UNTIL, until);
     try {
       window.dispatchEvent(
@@ -480,6 +745,33 @@
         })
       );
     } catch (_) {}
+  }
+
+  const ALLOWED_MONARCH_GQL_HOSTS = new Set([
+    "api.monarch.com",
+    "api.monarchmoney.com",
+    "app.monarch.com",
+    "app.monarchmoney.com",
+  ]);
+
+  function isMonarchGraphqlUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    const trimmed = rawUrl.trim();
+    if (typeof URL === "function") {
+      try {
+        const origin =
+          window.location?.origin && window.location.origin !== "null"
+            ? window.location.origin
+            : `https://${window.location?.hostname || "app.monarch.com"}`;
+        const parsed = new URL(trimmed, origin);
+        if (parsed.protocol !== "https:") return false;
+        if (!ALLOWED_MONARCH_GQL_HOSTS.has(parsed.hostname)) return false;
+        return parsed.pathname === "/graphql" || parsed.pathname.startsWith("/graphql/");
+      } catch (_) {
+        return false;
+      }
+    }
+    return /^(?:https:\/\/(?:api|app)\.monarch(?:money)?\.com)?\/graphql(?:\/|[?#]|$)/i.test(trimmed);
   }
 
   function installFetchHook() {
@@ -492,9 +784,7 @@
         url = typeof input === "string" ? input : input?.url || "";
       } catch (_) {}
 
-      const isMonarchGraphql =
-        url.includes("/graphql") &&
-        (url.includes("monarch.com") || url.includes("monarchmoney.com") || url.startsWith("/"));
+      const isMonarchGraphql = isMonarchGraphqlUrl(url);
 
       let parsedBody = null;
       if (
@@ -521,7 +811,7 @@
         try {
           const rawInput = parsedBody?.variables?.input;
           const cfg = typeof rawInput === "string" ? JSON.parse(rawInput) : rawInput;
-          inspectDashboardConfigObject(cfg);
+          inspectDashboardConfigObject(cfg, "mutation");
         } catch (_) {}
       }
 
@@ -571,9 +861,16 @@
         // so Monarch's Apollo Client never drops the page into "Oops! Something went wrong."
         if (isReadOnlyGraphqlPayload(parsedBody, input, init)) {
           for (let retryIdx = 0; retryIdx < 2 && response?.status === 429; retryIdx++) {
+            if (init?.signal?.aborted) break;
             const waitMs = compute429RetryDelayMs(response, retryIdx);
             broadcastRateLimitCooldown(waitMs);
-            await new Promise((r) => setTimeout(r, waitMs));
+            const sharedUntil = Number(safeGetStorage(STORAGE_KEY_COOLDOWN_UNTIL) || 0);
+            const effectiveWait = Math.min(
+              Math.max(waitMs, Number.isFinite(sharedUntil) ? sharedUntil - Date.now() : 0),
+              10_000
+            );
+            await new Promise((r) => setTimeout(r, Math.max(0, effectiveWait)));
+            if (init?.signal?.aborted) break;
             response = await origFetch.apply(this, arguments);
           }
         }
@@ -592,7 +889,7 @@
             .then((json) => {
               const rawCfg = json?.data?.myHousehold?.preferences?.dashboardConfig;
               const cfg = typeof rawCfg === "string" ? JSON.parse(rawCfg) : rawCfg;
-              inspectDashboardConfigObject(cfg);
+              inspectDashboardConfigObject(cfg, "query");
             })
             .catch(() => {});
         } catch (_) {}
@@ -618,24 +915,232 @@
             json?.data?.me?.profile
           ) {
             json.data.me.profile.netWorthChartDateRange = savedCustom;
-            return new Response(JSON.stringify(json), {
-              status: response.status,
-              statusText: response.statusText,
-              headers: response.headers,
-            });
+            if (isKillGoldiActive()) {
+              sanitizeAiFieldsInPlace(json);
+            }
+            return buildCleanJsonResponse(json, response);
           }
         } catch (_) {
           return response;
         }
       }
 
+      // 5. Reconcile Retail Sync (`retailOrdersConnection` / `retailOrder`) status with Milkweed's reconciled ledger
+      if (
+        isReadOnlyGraphqlPayload(parsedBody, input, init) &&
+        /\b(?:retailOrdersConnection|retailOrders|retailOrder)\b/.test(String(parsedBody.query || ""))
+      ) {
+        try {
+          const cloned = response.clone();
+          const json = await cloned.json();
+          const retailChanged = reconcileRetailOrdersResponseInPlace(json);
+          const aiChanged = isKillGoldiActive() ? sanitizeAiFieldsInPlace(json) : false;
+          if (retailChanged || aiChanged) {
+            return buildCleanJsonResponse(json, response);
+          }
+        } catch (_) {}
+      }
+
+      // 6. Sanitize AI opt-in / enabled booleans in read-only GraphQL profile/bootstrap responses when Kill Goldi is active
+      if (
+        isKillGoldiActive() &&
+        isReadOnlyGraphqlPayload(parsedBody, input, init) &&
+        /\b(?:aiAssistantOptedIn|isAiFeaturesEnabled|aiFeaturesEnabled|hasAiAssistantAccess|isMonarchAgentEnabled|me|profile|myHousehold)\b/.test(
+          String(parsedBody.query || "")
+        )
+      ) {
+        try {
+          const cloned = response.clone();
+          const json = await cloned.json();
+          if (sanitizeAiFieldsInPlace(json)) {
+            return buildCleanJsonResponse(json, response);
+          }
+        } catch (_) {}
+      }
+
       return response;
     };
   }
 
+  function mapVendorKey(vendor) {
+    const key = String(vendor || "").trim().toLowerCase().replace(/[\s&/-]+/g, "_");
+    if (key.includes("amazon") || key.includes("amzn") || key.includes("whole_foods")) return "amazon";
+    if (key.includes("target")) return "target";
+    if (key.includes("walmart") || key.includes("wal_mart")) return "walmart";
+    if (key.includes("costco")) return "costco";
+    if (key.includes("shop")) return "shop_app";
+    return key || "retail";
+  }
+
+  function readReconciledOrdersLedger() {
+    try {
+      const raw = safeGetStorage(STORAGE_KEY_RECONCILED_ORDERS);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function lookupReconciledNode(ledger, vendor, orderId) {
+    if (!ledger || typeof ledger !== "object") return null;
+    const oid = String(orderId || "").trim().toLowerCase().replace(/^#/, "");
+    if (!oid) return null;
+    const plat = mapVendorKey(vendor);
+    if (plat && ledger[`${plat}::${oid}`]) return ledger[`${plat}::${oid}`];
+    const entries = Object.values(ledger);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry || typeof entry !== "object") continue;
+      const entryOid = String(entry.orderId || "").trim().toLowerCase().replace(/^#/, "");
+      if (entryOid !== oid) continue;
+      const entryPlat = String(entry.sourcePlatform || "").trim().toLowerCase();
+      if (!plat || plat === "retail" || !entryPlat || entryPlat === "retail" || entryPlat === plat) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  function isRetailNodeNativeUnmatched(node) {
+    if (!node || typeof node !== "object") return false;
+    const status = String(node.displayStatus || "").trim().toLowerCase();
+    if (status.includes("unmatched")) return true;
+    const txs = Array.isArray(node.retailTransactions) ? node.retailTransactions : [];
+    if (txs.length === 0) return true;
+    const nonGift = txs.filter((rt) => !/^(?:gift_card|giftcard)$/i.test(String(rt?.transactionType || "")));
+    if (nonGift.length === 0) return false;
+    return !nonGift.every((rt) => rt?.transaction?.id && !rt.transactionUpdateSkipped);
+  }
+
+  function emitObservedRetailOrders() {
+    try {
+      const list = Array.from(observedRetailOrdersById.values()).slice(-250);
+      if (document.documentElement) {
+        document.documentElement.setAttribute("data-milkweed-retail-orders", JSON.stringify(list));
+      }
+      window.dispatchEvent(new CustomEvent("milkweed:retail-orders", { detail: list }));
+    } catch (_) {}
+  }
+
+  function reconcileRetailOrdersResponseInPlace(json) {
+    if (!json || typeof json !== "object" || !json.data) return false;
+    const data = json.data;
+    const nodes = [];
+    if (Array.isArray(data.retailOrdersConnection?.edges)) {
+      data.retailOrdersConnection.edges.forEach((edge) => {
+        if (edge?.node && typeof edge.node === "object") nodes.push(edge.node);
+      });
+    }
+    if (Array.isArray(data.retailOrders)) {
+      data.retailOrders.forEach((n) => {
+        if (n && typeof n === "object") nodes.push(n);
+      });
+    }
+    if (data.retailOrder && typeof data.retailOrder === "object") {
+      nodes.push(data.retailOrder);
+    }
+    if (nodes.length === 0) return false;
+
+    const ledger = readReconciledOrdersLedger();
+    let mutated = false;
+
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const orderId = String(node.vendorOrderId || node.id || "").trim().replace(/^#/, "");
+      const nativeUnmatched = isRetailNodeNativeUnmatched(node);
+      const reconciled = orderId ? lookupReconciledNode(ledger, node.vendor, orderId) : null;
+      const cacheKey = String(node.id || `${mapVendorKey(node.vendor)}::${orderId}`);
+      if (cacheKey) {
+        if (observedRetailOrdersById.size >= 400 && !observedRetailOrdersById.has(cacheKey)) {
+          const oldestKey = observedRetailOrdersById.keys().next().value;
+          if (oldestKey !== undefined) observedRetailOrdersById.delete(oldestKey);
+        }
+        observedRetailOrdersById.set(cacheKey, {
+          id: String(node.id || ""),
+          vendor: String(node.vendor || ""),
+          platform: mapVendorKey(node.vendor),
+          vendorOrderId: orderId,
+          date: String(node.date || "").slice(0, 10),
+          grandTotal: Number(node.grandTotal ?? node.totalForProducts ?? 0) || 0,
+          nativeDisplayStatus: String(node.displayStatus || ""),
+          nativeUnmatched,
+          milkweedReconciled: Boolean(reconciled),
+          primaryTransactionId: String(reconciled?.primaryTransactionId || ""),
+          syncState: String(reconciled?.syncState || ""),
+        });
+      }
+      if (reconciled && typeof node.displayStatus === "string" && /unmatched/i.test(node.displayStatus)) {
+        node.displayStatus = "Matched";
+        mutated = true;
+      }
+    }
+
+    emitObservedRetailOrders();
+    return mutated;
+  }
+
+  function sanitizeAiFieldsInPlace(node, depth = 0) {
+    if (!node || typeof node !== "object" || depth > 12) return false;
+    let mutated = false;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        if (sanitizeAiFieldsInPlace(node[i], depth + 1)) mutated = true;
+      }
+      return mutated;
+    }
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = node[k];
+      if (AI_GQL_BOOLEAN_KEYS.has(k) && v === true) {
+        node[k] = false;
+        mutated = true;
+      } else if (v && typeof v === "object") {
+        if (sanitizeAiFieldsInPlace(v, depth + 1)) mutated = true;
+      }
+    }
+    return mutated;
+  }
+
+  function buildCleanJsonResponse(jsonObj, sourceResponse) {
+    let headers = { "Content-Type": "application/json" };
+    if (typeof Headers === "function") {
+      try {
+        const copied = new Headers(sourceResponse?.headers || undefined);
+        copied.delete("content-encoding");
+        copied.delete("content-length");
+        if (!copied.has("content-type")) copied.set("content-type", "application/json");
+        headers = copied;
+      } catch (_) {}
+    }
+    return new Response(JSON.stringify(jsonObj), {
+      status: sourceResponse?.status || 200,
+      statusText: sourceResponse?.statusText || "",
+      headers,
+    });
+  }
+
+  function installKillGoldiSyncHook() {
+    window.addEventListener("milkweed:kill-goldi-change", (e) => {
+      const active = Boolean(e?.detail?.killGoldi);
+      safeSetStorage(STORAGE_KEY_KILL_GOLDI, active ? "1" : "0");
+      try {
+        if (active) {
+          document.documentElement?.setAttribute?.("data-milkweed-kill-goldi", "1");
+        } else {
+          document.documentElement?.removeAttribute?.("data-milkweed-kill-goldi");
+        }
+      } catch (_) {}
+    });
+  }
+
   function installHistoryLocationHook() {
     const notifyLocation = () => {
+      multiYearTickDates.clear();
       try {
+        document.documentElement?.removeAttribute?.("data-milkweed-accounts-span");
         window.dispatchEvent(
           new CustomEvent("milkweed:location-change", {
             detail: String(window.location.pathname || ""),
@@ -663,6 +1168,7 @@
     window.addEventListener("popstate", notifyLocation);
   }
 
+  installKillGoldiSyncHook();
   installWebpackHook();
   installFetchHook();
   installHistoryLocationHook();

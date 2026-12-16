@@ -231,6 +231,7 @@ export function initReasonTooltipController() {
   const findTrigger = (target) => target?.closest?.("[data-tooltip-body]") || null;
 
   document.addEventListener("mouseover", (e) => {
+    if (pinnedByClick) return;
     const trigger = findTrigger(e.target);
     if (!trigger) return;
     clearCloseTimer();
@@ -244,7 +245,7 @@ export function initReasonTooltipController() {
       showReasonTooltipForTrigger(trigger, { pin: false });
     } else {
       openTimer = setTimeout(() => {
-        pinnedByClick = false;
+        if (pinnedByClick) return;
         showReasonTooltipForTrigger(trigger, { pin: false });
       }, delay);
     }
@@ -318,6 +319,25 @@ export function initReasonTooltipController() {
       if (!activeTrigger.isConnected) {
         hideReasonTooltip();
         return;
+      }
+      const rect = activeTrigger.getBoundingClientRect();
+      if (
+        (rect.width === 0 && rect.height === 0) ||
+        rect.bottom < 0 ||
+        rect.top > window.innerHeight ||
+        rect.right < 0 ||
+        rect.left > window.innerWidth
+      ) {
+        hideReasonTooltip();
+        return;
+      }
+      const clipAncestor = activeTrigger.closest?.(".table-wrapper, .unmatched-list");
+      if (clipAncestor) {
+        const clipRect = clipAncestor.getBoundingClientRect();
+        if (rect.bottom < clipRect.top || rect.top > clipRect.bottom) {
+          hideReasonTooltip();
+          return;
+        }
       }
       positionTooltipViewportAware(activeTrigger, tooltipEl);
     },

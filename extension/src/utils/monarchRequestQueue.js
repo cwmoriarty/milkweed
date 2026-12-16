@@ -35,16 +35,16 @@ function sleepWithSignal(ms, signal = null) {
   });
 }
 
-export function parseRetryAfterMs(retryAfterHeader, fallbackMs = 2400) {
+export function parseRetryAfterMs(retryAfterHeader, fallbackMs = 2400, maxMs = 60_000) {
   if (retryAfterHeader != null && retryAfterHeader !== "") {
     const numeric = Number(retryAfterHeader);
     if (Number.isFinite(numeric) && numeric > 0) {
-      return Math.min(Math.max(Math.round(numeric * 1000), 250), 15_000);
+      return Math.min(Math.max(Math.round(numeric * 1000), 250), maxMs);
     }
     const parsedDate = Date.parse(String(retryAfterHeader));
     if (!Number.isNaN(parsedDate)) {
       const delta = parsedDate - Date.now();
-      if (delta > 0) return Math.min(Math.max(delta, 250), 15_000);
+      if (delta > 0) return Math.min(Math.max(delta, 250), maxMs);
     }
   }
   return fallbackMs;
@@ -87,20 +87,33 @@ export function createMonarchRequestPacer({
   }
 
   function noteRateLimitMs(pauseMs) {
-    const safePause = Math.min(Math.max(Number(pauseMs) || 0, 0), 30_000);
+    const safePause = Math.min(Math.max(Number(pauseMs) || 0, 0), 300_000);
     if (!(safePause > 0)) return cooldownUntilMs;
-    const until = Date.now() + safePause;
-    if (until > cooldownUntilMs) cooldownUntilMs = until;
+    const candidate = Date.now() + safePause;
+    if (candidate > cooldownUntilMs) cooldownUntilMs = candidate;
     if (!IS_NODE_TEST_ENV || typeof globalThis.window !== "undefined") {
       try {
-        globalThis.window?.localStorage?.setItem?.(SHARED_COOLDOWN_LS_KEY, String(cooldownUntilMs));
+        const existingLs = Number(globalThis.window?.localStorage?.getItem?.(SHARED_COOLDOWN_LS_KEY) || 0);
+        const monotonic = Math.max(cooldownUntilMs, Number.isFinite(existingLs) ? existingLs : 0);
+        cooldownUntilMs = monotonic;
+        globalThis.window?.localStorage?.setItem?.(SHARED_COOLDOWN_LS_KEY, String(monotonic));
       } catch (e) {
         logDiag("monarchRequestQueue.writeLsCooldown", e);
       }
     }
     try {
       const browserAPI = globalThis.browser || globalThis.chrome;
-      browserAPI?.storage?.local?.set?.({ [SHARED_COOLDOWN_STORAGE_KEY]: cooldownUntilMs })?.catch?.(() => {});
+      if (browserAPI?.storage?.local?.set) {
+        const targetVal = cooldownUntilMs;
+        Promise.resolve(browserAPI.storage.local.get?.(SHARED_COOLDOWN_STORAGE_KEY))
+          .then((res) => {
+            const existing = Number(res?.[SHARED_COOLDOWN_STORAGE_KEY] || 0);
+            const monotonic = Math.max(targetVal, Number.isFinite(existing) ? existing : 0);
+            if (monotonic > cooldownUntilMs) cooldownUntilMs = monotonic;
+            return browserAPI.storage.local.set({ [SHARED_COOLDOWN_STORAGE_KEY]: monotonic });
+          })
+          .catch(() => {});
+      }
     } catch (e) {
       logDiag("monarchRequestQueue.writeStorageCooldown", e);
     }
@@ -143,6 +156,7 @@ export function createMonarchRequestPacer({
 
     const item = queue.shift();
     if (!item) return;
+    item.cleanupAbort?.();
     activeCount += 1;
     lastStartAt = Date.now();
 
@@ -173,7 +187,21 @@ export function createMonarchRequestPacer({
         reject(err);
         return;
       }
-      queue.push({ taskFn, signal, resolve, reject });
+      const entry = { taskFn, signal, resolve, reject, cleanupAbort: null };
+      if (signal?.addEventListener) {
+        const onAbort = () => {
+          const idx = queue.indexOf(entry);
+          if (idx !== -1) {
+            queue.splice(idx, 1);
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          }
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        entry.cleanupAbort = () => signal.removeEventListener?.("abort", onAbort);
+      }
+      queue.push(entry);
       void pump();
     });
   }

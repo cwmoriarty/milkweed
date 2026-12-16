@@ -103,6 +103,10 @@ class ReconciliationEngine:
         # Save all orders into SQLite state store
         self.state_store.save_orders(all_orders)
 
+        # Exclude orders that were already fully matched in previous runs
+        matched_order_ids = self.state_store.get_matched_order_ids()
+        eligible_orders = [o for o in all_orders if o.order_id not in matched_order_ids]
+
         # 3. Gather Bank Transactions from Monarch
         all_transactions: List[BankTransaction] = []
         if transactions is not None:
@@ -115,34 +119,61 @@ class ReconciliationEngine:
         # Save all transactions into SQLite state store
         self.state_store.save_transactions(all_transactions)
 
-        # Exclude transactions that were already fully matched in previous runs
+        # Exclude transactions that were already matched, tagged with Retail Sync, or split
         matched_tx_ids = self.state_store.get_matched_transaction_ids()
-        unmatched_txs = [t for t in all_transactions if t.id not in matched_tx_ids]
+        unmatched_txs = [
+            t for t in all_transactions
+            if t.id not in matched_tx_ids
+            and retail_sync_tag_id not in t.tag_ids
+            and not t.has_split_transactions
+        ]
 
         # 4. Execute Reconciliation
-        matches, remaining_orders, remaining_txs = matcher.reconcile(all_orders, unmatched_txs)
+        matches, remaining_orders, remaining_txs = matcher.reconcile(eligible_orders, unmatched_txs)
 
         # 5. Commit Updates (if not dry run)
         if not self.dry_run and self.monarch_client.token:
             logger.info(f"Applying {len(matches)} matches to Monarch Money...")
+            tx_by_id = {t.id: t for t in all_transactions}
+            succeeded_matches: List[MatchResult] = []
             for match in matches:
+                match_ok = True
                 for update in match.updates:
                     try:
+                        orig_tx = tx_by_id.get(update.transaction_id)
+                        merged_notes = self._merge_notes(orig_tx.notes if orig_tx else None, update.notes)
+                        did_split = False
                         if self.auto_split and update.splits:
                             self.monarch_client.split_transaction(
                                 transaction_id=update.transaction_id,
                                 splits=update.splits,
                             )
+                            did_split = True
                         self.monarch_client.update_transaction(
                             transaction_id=update.transaction_id,
-                            notes=update.notes,
-                            category_id=update.category_id,
+                            notes=merged_notes,
+                            category_id=None if did_split else update.category_id,
                             tag_ids=update.tag_ids,
                         )
                     except Exception as e:
+                        match_ok = False
                         logger.error(f"Failed to update transaction {update.transaction_id}: {e}")
+                if match_ok:
+                    succeeded_matches.append(match)
 
-            # Record matches in state store
-            self.state_store.record_matches(matches)
+            # Record only fully succeeded matches in state store
+            if succeeded_matches:
+                self.state_store.record_matches(succeeded_matches)
 
         return matches, remaining_orders, remaining_txs
+
+    @staticmethod
+    def _merge_notes(existing_notes: Optional[str], receipt_notes: str) -> str:
+        existing = (existing_notes or "").strip()
+        if not existing:
+            return receipt_notes
+        if "---" in existing:
+            existing = existing.split("---", 1)[0].strip()
+        if not existing or existing.startswith(("1 x ", "Shipment ", "Refund / Return:", "Delivery Tip for ")):
+            return receipt_notes
+        return f"{existing}\n---\n{receipt_notes}"

@@ -2,6 +2,7 @@ import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 import { TargetConnector } from "../../extension/src/connectors/targetConnector.js";
@@ -351,7 +352,7 @@ test("Deep audit fixes: security guards, no PII bodySnippet, no hardcoded 7416, 
 
   for (const proxyFile of ["monarchTokenSync.js", "amazonProxy.js", "retailerProxy.js", "shopPayProxy.js"]) {
     const src = fs.readFileSync(path.resolve(__dirname, `../../extension/src/content/${proxyFile}`), "utf8");
-    assert.match(src, /if\s*\(sender\?\.tab\)\s*return false/, `${proxyFile} must reject content-script senders`);
+    assert.match(src, /isTrustedExtensionSender/, `${proxyFile} must validate sender via isTrustedExtensionSender`);
   }
 
   // officialRetailSync: undated paste rows are skipped and non-URL rawRef does not pollute orderUrl
@@ -569,4 +570,410 @@ test("Receipt / Order column & Amazon card scraping: preserves scraped orderUrl 
   } finally {
     globalThis.document = prevDoc;
   }
+});
+
+test("Output menu includes a Copy text button wired to copyTextWithFeedback on #scan-verbose-log", () => {
+  const popupHtml = fs.readFileSync(path.resolve(__dirname, "../../extension/src/popup/popup.html"), "utf8");
+  const popupCss = fs.readFileSync(path.resolve(__dirname, "../../extension/src/popup/popup.css"), "utf8");
+  const popupJs = fs.readFileSync(path.resolve(__dirname, "../../extension/src/popup/popup.js"), "utf8");
+
+  assert.match(
+    popupHtml,
+    /<div id="scan-verbose-wrap"[\s\S]*?id="copy-scan-log-btn"[^>]*>Copy text<\/button>[\s\S]*?<pre id="scan-verbose-log"/,
+    "#scan-verbose-wrap output menu must render #copy-scan-log-btn Copy text button above #scan-verbose-log"
+  );
+  assert.match(popupCss, /\.scan-verbose-toolbar\b/);
+  assert.match(popupJs, /copyScanLogBtn\?\.addEventListener\("click"/);
+  assert.match(popupJs, /copyTextWithFeedback\(\s*copyScanLogBtn[\s\S]*?"Copy text"\s*\)/);
+});
+
+test("Safari & full-tab MessageSender validation accepts Safari omitted sender.id + case-differing safari-web-extension:// tab URLs while rejecting web-page senders", async () => {
+  const extDir = path.resolve(__dirname, "../../extension");
+
+  // 1. Test proxy content scripts (amazonProxy, retailerProxy, shopPayProxy, monarchTokenSync)
+  const runContentScriptInVm = (relPath, pageUrl, extraGlobals = {}) => {
+    const src = fs.readFileSync(path.join(extDir, relPath), "utf8");
+    let listener = null;
+    const u = new URL(pageUrl);
+    const ctx = vm.createContext({
+      console,
+      URL,
+      URLSearchParams,
+      Promise,
+      Headers,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      atob: (s) => Buffer.from(s, "base64").toString("binary"),
+      DOMParser: class {
+        parseFromString(html) {
+          return {
+            URL: pageUrl,
+            readyState: "complete",
+            body: {
+              textContent: html,
+              cloneNode: () => ({ querySelectorAll: () => [], innerHTML: html }),
+            },
+            querySelectorAll: () => [],
+            querySelector: () => null,
+          };
+        }
+      },
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        url: pageUrl,
+        headers: { get: () => "application/json" },
+        text: async () => JSON.stringify({ deliveriesOrdersList: { nodes: [] }, data: {} }),
+      }),
+      location: {
+        href: u.href,
+        origin: u.origin,
+        protocol: u.protocol,
+        hostname: u.hostname,
+        pathname: u.pathname,
+        search: u.search,
+      },
+      document: {
+        cookie: "csrftoken=abc123",
+        body: { textContent: "" },
+        querySelectorAll: () => [],
+        querySelector: () => null,
+      },
+      localStorage: {
+        length: 0,
+        getItem: () => null,
+        setItem() {},
+        removeItem() {},
+        key: () => null,
+      },
+      sessionStorage: {
+        length: 0,
+        getItem: () => null,
+        key: () => null,
+      },
+      browser: {
+        runtime: {
+          id: "com.cwmoriarty.Milkweed.Extension",
+          // Uppercase UUID from getURL vs lowercase UUID in Safari sender.url
+          getURL: (p = "") =>
+            `safari-web-extension://D4D4C005-E5FD-4C89-9991-61D0D605C306/${String(p).replace(/^\//, "")}`,
+          onMessage: {
+            addListener(fn) {
+              listener = fn;
+            },
+          },
+        },
+        storage: {
+          local: {
+            get: async () => ({ monarch_token: "existing-valid-token" }),
+            set: async () => {},
+            remove: async () => {},
+          },
+          onChanged: { addListener() {} },
+        },
+      },
+      ...extraGlobals,
+    });
+    ctx.window = ctx;
+    ctx.globalThis = ctx;
+    vm.runInContext(src, ctx);
+    return { listener, ctx };
+  };
+
+  // Safari full-tab popup.html sender: sender.id is undefined, sender.tab has no .url (no 'tabs' permission),
+  // and sender.url has lowercase Safari extension UUID
+  const safariFullTabPopupSender = {
+    tab: { id: 17, windowId: 1 },
+    url: "safari-web-extension://d4d4c005-e5fd-4c89-9991-61d0d605c306/src/popup/popup.html",
+  };
+  // Safari background worker sender: sender.id is undefined, no sender.tab
+  const safariBgWorkerSender = {
+    url: "safari-web-extension://d4d4c005-e5fd-4c89-9991-61d0d605c306/_generated_background_page.html",
+  };
+  // Untrusted web-page content-script sender
+  const webContentScriptSender = {
+    id: "com.cwmoriarty.Milkweed.Extension",
+    tab: { id: 88, url: "https://www.amazon.com/gp/css/homepage.html" },
+    url: "https://www.amazon.com/gp/css/homepage.html",
+  };
+
+  // a) amazonProxy.js
+  const amz = runContentScriptInVm("src/content/amazonProxy.js", "https://www.amazon.com/your-orders/orders");
+  assert.ok(amz.listener, "amazonProxy must register onMessage listener");
+  const amzFromPopup = await amz.listener(
+    { type: "AMAZON_FETCH_PROXY", url: "https://www.amazon.com/your-orders/orders", allowIframeHydration: false },
+    safariFullTabPopupSender,
+    () => {}
+  );
+  assert.equal(amzFromPopup?.ok, true, "amazonProxy must accept full-tab Safari popup.html sender");
+  assert.equal(
+    amz.listener(
+      { type: "AMAZON_FETCH_PROXY", url: "https://www.amazon.com/your-orders/orders" },
+      webContentScriptSender,
+      () => {}
+    ),
+    false,
+    "amazonProxy must reject web-page content-script sender"
+  );
+
+  // b) retailerProxy.js (Walmart / Target / Costco)
+  const ret = runContentScriptInVm("src/content/retailerProxy.js", "https://www.walmart.com/orders");
+  const retFromPopup = await ret.listener(
+    { type: "RETAILER_FETCH_PROXY", url: "https://www.walmart.com/orders" },
+    safariFullTabPopupSender,
+    () => {}
+  );
+  assert.equal(retFromPopup?.ok, true, "retailerProxy must accept full-tab Safari popup.html sender");
+  assert.equal(
+    ret.listener(
+      { type: "RETAILER_FETCH_PROXY", url: "https://www.walmart.com/orders" },
+      webContentScriptSender,
+      () => {}
+    ),
+    false,
+    "retailerProxy must reject web-page content-script sender"
+  );
+
+  // c) shopPayProxy.js (must accept full-tab Safari sender AND not rewrite /web/api/* onto pay.shop.app)
+  const shop = runContentScriptInVm("src/content/shopPayProxy.js", "https://shop.app/orders");
+  const shopFromPopup = await shop.listener(
+    { type: "SHOP_APP_FETCH_PROXY", path: "/web/api/orders", method: "POST", body: "{}" },
+    safariFullTabPopupSender,
+    () => {}
+  );
+  assert.equal(shopFromPopup?.ok, true, "shopPayProxy must accept full-tab Safari popup.html sender");
+  const shopBg = await shop.listener(
+    { type: "SHOP_APP_FETCH_PROXY", path: "/web/api/orders", method: "POST", body: "{}" },
+    safariBgWorkerSender,
+    () => {}
+  );
+  assert.equal(shopBg?.ok, true, "shopPayProxy must accept Safari background worker sender without sender.id");
+
+  // d) monarchTokenSync.js (must accept full-tab Safari sender AND NOT delete monarch_token on cookie-auth /dashboard tabs)
+  let removedMonarchToken = false;
+  const mon = runContentScriptInVm("src/content/monarchTokenSync.js", "https://app.monarch.com/dashboard", {
+    browser: {
+      runtime: {
+        id: "com.cwmoriarty.Milkweed.Extension",
+        getURL: (p = "") =>
+          `safari-web-extension://D4D4C005-E5FD-4C89-9991-61D0D605C306/${String(p).replace(/^\//, "")}`,
+        onMessage: {
+          addListener(fn) {
+            monListener = fn;
+          },
+        },
+      },
+      storage: {
+        local: {
+          get: async () => ({ monarch_token: "saved-token-123" }),
+          set: async () => {},
+          remove: async (k) => {
+            if (k === "monarch_token") removedMonarchToken = true;
+          },
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+  });
+  var monListener;
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(
+    removedMonarchToken,
+    false,
+    "monarchTokenSync must NOT delete monarch_token when a cookie-authenticated /dashboard tab has no localStorage bearer token"
+  );
+  const monGqlFromPopup = await monListener(
+    { type: "MONARCH_GQL_PROXY", query: "query { me { id } }" },
+    safariFullTabPopupSender,
+    () => {}
+  );
+  assert.equal(monGqlFromPopup?.ok, true, "monarchTokenSync must accept MONARCH_GQL_PROXY from full-tab Safari popup");
+});
+
+test("0-receipt & scan-hang root-cause fixes: LiteNode.previousElementSibling dates, Costco MSAL opaque RefreshToken vs idToken, Shop Pay empty-200 failover, and hung-tab/connector timeouts", async () => {
+  // 1. LiteNode.previousElementSibling & parentElement allow AmazonClient._parsePaymentsFeedHtml
+  //    to recover sibling transaction dates in MV3 service workers (no DOMParser) so payment swipes synthesize receipts!
+  const prevDomParser = globalThis.DOMParser;
+  try {
+    delete globalThis.DOMParser;
+    const amzClient = new AmazonClient();
+    const paymentsHtml = `
+      <div class="pmts-portal-component">
+        <div class="apx-transaction-date-container"><span>December 10, 2026</span></div>
+        <div class="pmts-transactions-list">
+          <div class="apx-transaction-line-item-container">
+            <span>Visa ****4242</span>
+            <span>Order #113-5555555-7777777</span>
+            <span>-$34.99</span>
+          </div>
+        </div>
+      </div>
+    `;
+    const swipes = amzClient._parsePaymentsFeedHtml(paymentsHtml);
+    assert.equal(swipes.length, 1);
+    assert.ok(
+      swipes[0].date instanceof Date && !Number.isNaN(swipes[0].date.getTime()),
+      "LiteNode must support previousElementSibling/parentElement so Amazon payment swipes retain dates in service workers"
+    );
+    assert.equal(swipes[0].date.toISOString().slice(0, 10), "2026-12-10");
+  } finally {
+    if (prevDomParser !== undefined) globalThis.DOMParser = prevDomParser;
+  }
+
+  // 2. Costco COSTCO_SESSION_SYNC must NOT mistake an opaque MSAL RefreshToken secret for fallbackJwt/idToken,
+  //    allowing refreshCostcoIdTokenViaMsal to run and mint a fresh JWT instead of returning 0 receipts!
+  const retailerProxySrc = fs.readFileSync(
+    path.resolve(__dirname, "../../extension/src/content/retailerProxy.js"),
+    "utf8"
+  );
+  let costcoListener = null;
+  const expiredPayload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 3600 })).toString("base64url");
+  const freshPayload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600, email: "member@example.com" })).toString("base64url");
+  const expiredJwt = `eyJhbGciOiJSUzI1NiJ9.${expiredPayload}.sig`;
+  const mintedFreshJwt = `eyJhbGciOiJSUzI1NiJ9.${freshPayload}.sig`;
+  const storeEntries = [
+    [
+      "msal.idtoken.1",
+      JSON.stringify({ credentialType: "IdToken", secret: expiredJwt }),
+    ],
+    [
+      "msal.custom.cache",
+      // Non-standard credType or generic secret that is an opaque non-JWT token (must NOT become fallbackJwt!)
+      JSON.stringify({ credentialType: " OpaqueSession ", secret: "0.AXEA_opaque_non_jwt_secret_value_123456789" }),
+    ],
+    [
+      "msal.refreshtoken.1",
+      JSON.stringify({
+        credentialType: "RefreshToken",
+        secret: "0.AXEA_real_msal_refresh_token_secret_987654321",
+        clientId: "a3a5186b-7c89-4b4c-93a8-dd604e930757",
+      }),
+    ],
+  ];
+  let msalRefreshCalls = 0;
+  const rpCtx = vm.createContext({
+    console,
+    URL,
+    URLSearchParams,
+    Promise,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    fetch: async (url) => {
+      if (String(url).includes("signin.costco.com")) {
+        msalRefreshCalls++;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ id_token: mintedFreshJwt }),
+        };
+      }
+      return { ok: false, status: 404, text: async () => "" };
+    },
+    location: {
+      href: "https://www.costco.com/myaccount/",
+      origin: "https://www.costco.com",
+      protocol: "https:",
+      hostname: "www.costco.com",
+      pathname: "/myaccount/",
+    },
+    document: { cookie: "" },
+    localStorage: {
+      length: storeEntries.length,
+      key: (i) => storeEntries[i]?.[0] || null,
+      getItem: (k) => storeEntries.find(([ek]) => ek === k)?.[1] ?? null,
+    },
+    sessionStorage: { length: 0, key: () => null, getItem: () => null },
+    browser: {
+      runtime: {
+        id: "mw-id",
+        getURL: (p = "") => `safari-web-extension://UUID/${p}`,
+        onMessage: { addListener: (fn) => { costcoListener = fn; } },
+      },
+    },
+  });
+  rpCtx.window = rpCtx;
+  rpCtx.globalThis = rpCtx;
+  vm.runInContext(retailerProxySrc, rpCtx);
+
+  const sessionRes = await costcoListener({ type: "COSTCO_SESSION_SYNC" }, {}, () => {});
+  assert.equal(msalRefreshCalls, 1, "Expired Costco IdToken must trigger MSAL refresh instead of using opaque token");
+  assert.equal(sessionRes?.idToken, mintedFreshJwt);
+
+  // Guest WC_PERSISTENT cookie alone must NOT mark Costco authenticated
+  globalThis.browser = {
+    cookies: {
+      getAll: async () => [{ name: "WC_PERSISTENT", value: "anonymous_guest_cookie_value_123456" }],
+    },
+    tabs: { query: async () => [] },
+    storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+  };
+  const costco = new CostcoConnector();
+  const costcoGuestAuth = await costco.checkAuthStatus();
+  assert.equal(costcoGuestAuth.authenticated, false, "Guest WC_PERSISTENT cookie must not report Costco connected");
+
+  // 3. ShopAppConnector rejects unauthenticated HTTP 200 {} / { errors } on /web/api/orders so it fails over to shop.app / tab proxy
+  const shopConn = new ShopAppConnector();
+  assert.equal(shopConn._isAuthenticatedPayload("/web/api/orders", {}), false);
+  assert.equal(shopConn._isAuthenticatedPayload("/web/api/orders", { errors: [{ message: "Unauthenticated" }] }), false);
+  assert.equal(
+    shopConn._isAuthenticatedPayload("/web/api/orders", { deliveriesOrdersList: { nodes: [] } }),
+    true
+  );
+
+  // 4. AmazonClient._sendProxyMessageWithInject & ConnectorRegistry.fetchAllReceipts time out cleanly instead of hanging Scanning... forever
+  globalThis.browser = {
+    tabs: {
+      sendMessage: () => new Promise(() => {}), // frozen Safari tab that never resolves
+    },
+  };
+  const hungAmz = new AmazonClient();
+  hungAmz.proxyMessageTimeoutMs = 40;
+  const tStart = Date.now();
+  const hungRes = await hungAmz._sendProxyMessageWithInject(55, "https://www.amazon.com/your-orders/orders");
+  assert.equal(hungRes, null);
+  assert.ok(Date.now() - tStart < 1000, "_sendProxyMessageWithInject must time out on frozen tabs");
+
+  const reg = new ConnectorRegistry();
+  reg.connectorTimeoutMs = 50;
+  reg.connectors.clear();
+  reg.register({
+    id: "target",
+    displayName: "Target & Target Circle",
+    supportedMerchants: ["target"],
+    fetchRecentReceipts: async () => [
+      new NormalizedReceipt({
+        sourcePlatform: "target",
+        merchantName: "Target",
+        orderId: "TGT-1",
+        orderDate: "2026-12-10",
+        totalAmount: 42.5,
+      }),
+    ],
+  });
+  reg.register({
+    id: "amazon",
+    displayName: "Amazon",
+    supportedMerchants: ["amazon"],
+    fetchRecentReceipts: () => new Promise(() => {}), // hung connector
+  });
+  globalThis.browser = {
+    storage: {
+      local: {
+        get: async () => ({ enabled_connectors: ["target", "amazon"] }),
+        set: async () => {},
+      },
+    },
+  };
+  const progressMsgs = [];
+  const partialReceipts = await reg.fetchAllReceipts({
+    lookbackDays: 60,
+    onProgress: (m) => progressMsgs.push(m),
+  });
+  assert.equal(partialReceipts.length, 1, "Target receipts must still be returned even if another connector times out");
+  assert.equal(partialReceipts[0].orderId, "TGT-1");
+  assert.ok(progressMsgs.some((m) => /Amazon.*timed out/i.test(m)));
 });

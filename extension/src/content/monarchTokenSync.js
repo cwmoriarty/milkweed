@@ -10,6 +10,13 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   if (!browserAPI?.storage?.local) return;
 
+  const ALLOWED_ORIGINS = new Set(["https://app.monarch.com", "https://app.monarchmoney.com"]);
+  const pageOrigin = String(window.location?.origin || "");
+  if (!ALLOWED_ORIGINS.has(pageOrigin)) return;
+
+  const COOLDOWN_LS_KEY = "milkweed_monarch_cooldown_until";
+  const COOLDOWN_STORAGE_KEY = "monarch_rate_limit_until";
+
   const TOKEN_KEYS = new Set([
     "token",
     "authtoken",
@@ -20,6 +27,84 @@
     "sessiontoken",
     "jwt",
   ]);
+  const PERSIST_AUTH_SLICES = new Set(["user", "auth", "session"]);
+  const TOP_LEVEL_TOKEN_KEYS = new Set([
+    "auth_token",
+    "access_token",
+    "id_token",
+    "token",
+    "monarch_token",
+    "monarch_auth_token",
+    "monarchtoken",
+    "monarchauthtoken",
+  ]);
+  const NON_TOKEN_KEY_RE = /(?:device|uuid|csrf|xsrf|profile|prefs|cooldown|milkweed)/i;
+
+  function getGraphqlEndpoint() {
+    if (pageOrigin === "https://app.monarchmoney.com") {
+      return "https://api.monarchmoney.com/graphql";
+    }
+    return "https://api.monarch.com/graphql";
+  }
+
+  function parseRetryAfterMs(headerVal, fallbackMs = 2500) {
+    if (headerVal != null && headerVal !== "") {
+      const sec = Number(headerVal);
+      if (Number.isFinite(sec) && sec > 0) return Math.min(Math.max(Math.round(sec * 1000), 250), 60_000);
+      const dt = Date.parse(String(headerVal));
+      if (!Number.isNaN(dt) && dt > Date.now()) return Math.min(Math.max(dt - Date.now(), 250), 60_000);
+    }
+    return fallbackMs;
+  }
+
+  function writeMonotonicCooldown(untilMs) {
+    if (!Number.isFinite(untilMs) || untilMs <= Date.now()) return;
+    let merged = untilMs;
+    try {
+      const existingLs = Number(window.localStorage?.getItem?.(COOLDOWN_LS_KEY) || 0);
+      if (Number.isFinite(existingLs) && existingLs > merged) merged = existingLs;
+      window.localStorage?.setItem?.(COOLDOWN_LS_KEY, String(merged));
+    } catch (_) {}
+    try {
+      Promise.resolve(browserAPI.storage.local.get?.(COOLDOWN_STORAGE_KEY))
+        .then((res) => {
+          const stored = Number(res?.[COOLDOWN_STORAGE_KEY] || 0);
+          const next = Math.max(merged, Number.isFinite(stored) ? stored : 0);
+          if (next > stored) {
+            return browserAPI.storage.local.set({ [COOLDOWN_STORAGE_KEY]: next });
+          }
+        })
+        .catch(() => {});
+    } catch (_) {}
+  }
+
+  async function readSharedCooldownUntil() {
+    let until = 0;
+    try {
+      const lsVal = Number(window.localStorage?.getItem?.(COOLDOWN_LS_KEY) || 0);
+      if (Number.isFinite(lsVal) && lsVal > until) until = lsVal;
+    } catch (_) {}
+    try {
+      const res = await browserAPI.storage.local.get?.(COOLDOWN_STORAGE_KEY);
+      const stVal = Number(res?.[COOLDOWN_STORAGE_KEY] || 0);
+      if (Number.isFinite(stVal) && stVal > until) until = stVal;
+    } catch (_) {}
+    return until;
+  }
+
+  // Bridge extension storage cooldowns into app.monarch.com localStorage monotonically
+  try {
+    browserAPI.storage?.onChanged?.addListener?.((changes, area) => {
+      if (area && area !== "local") return;
+      const next = Number(changes?.[COOLDOWN_STORAGE_KEY]?.newValue || 0);
+      if (Number.isFinite(next) && next > Date.now()) {
+        try {
+          const cur = Number(window.localStorage?.getItem?.(COOLDOWN_LS_KEY) || 0);
+          if (next > cur) window.localStorage?.setItem?.(COOLDOWN_LS_KEY, String(next));
+        } catch (_) {}
+      }
+    });
+  } catch (_) {}
 
   function findTokenDeep(obj, depth = 0) {
     if (!obj || depth > 5) return null;
@@ -37,6 +122,7 @@
     if (typeof obj !== "object") return null;
 
     for (const [k, v] of Object.entries(obj)) {
+      if (NON_TOKEN_KEY_RE.test(k)) continue;
       if (TOKEN_KEYS.has(k.toLowerCase()) && typeof v === "string") {
         const cand = v.trim();
         if (cand.length >= 20 && !cand.startsWith("http") && cand !== "null" && cand !== "undefined") {
@@ -44,7 +130,8 @@
         }
       }
     }
-    for (const v of Object.values(obj)) {
+    for (const [k, v] of Object.entries(obj)) {
+      if (NON_TOKEN_KEY_RE.test(k)) continue;
       if (v && (typeof v === "object" || typeof v === "string")) {
         const found = findTokenDeep(v, depth + 1);
         if (found) return found;
@@ -58,30 +145,33 @@
       if (!store) return null;
       const persistRoot = store.getItem("persist:root");
       if (persistRoot) {
-        const found = findTokenDeep(persistRoot, 0);
-        if (found) return found;
+        try {
+          const rootObj = JSON.parse(persistRoot);
+          if (rootObj && typeof rootObj === "object") {
+            for (const sliceName of PERSIST_AUTH_SLICES) {
+              if (rootObj[sliceName]) {
+                const found = findTokenDeep(rootObj[sliceName], 0);
+                if (found) return found;
+              }
+            }
+          }
+        } catch (_) {}
       }
 
       for (let i = 0; i < store.length; i++) {
         const key = store.key(i);
         if (!key) continue;
+        const lowerKey = key.toLowerCase();
+        if (NON_TOKEN_KEY_RE.test(lowerKey)) continue;
+        if (!TOP_LEVEL_TOKEN_KEYS.has(lowerKey)) continue;
         const raw = store.getItem(key);
         if (!raw) continue;
-        const lowerKey = key.toLowerCase();
-        const isMonarchKey =
-          lowerKey.startsWith("monarch") ||
-          lowerKey === "persist:root" ||
-          lowerKey === "auth_token" ||
-          lowerKey === "access_token" ||
-          lowerKey === "token";
-        if (isMonarchKey) {
-          const cleaned = raw.replace(/^"|"$/g, "").trim();
-          if (cleaned.length >= 20 && !cleaned.startsWith("{") && !cleaned.startsWith("[") && !cleaned.startsWith("http")) {
-            return cleaned;
-          }
-          const deep = findTokenDeep(raw, 0);
-          if (deep) return deep;
+        const cleaned = raw.replace(/^"|"$/g, "").trim();
+        if (cleaned.length >= 20 && !cleaned.startsWith("{") && !cleaned.startsWith("[") && !cleaned.startsWith("http")) {
+          return cleaned;
         }
+        const deep = findTokenDeep(raw, 0);
+        if (deep) return deep;
       }
     } catch (_) {
       // Ignore storage access or JSON parse errors
@@ -97,71 +187,44 @@
   }
 
   function collectRedactedDiagnostics(token) {
-    const lsKeys = [];
-    let persistRootSlices = null;
-    try {
-      for (let i = 0; i < window.localStorage.length; i++) {
-        const k = window.localStorage.key(i);
-        if (!k) continue;
-        const v = window.localStorage.getItem(k) || "";
-        lsKeys.push(`${k}(${v.length})`);
-      }
-      const pr = window.localStorage.getItem("persist:root");
-      if (pr) {
-        const rootObj = JSON.parse(pr);
-        persistRootSlices = {};
-        for (const [sk, sv] of Object.entries(rootObj)) {
-          try {
-            const parsed = typeof sv === "string" ? JSON.parse(sv) : sv;
-            persistRootSlices[sk] = parsed && typeof parsed === "object" ? Object.keys(parsed).slice(0, 15) : typeof parsed;
-          } catch (_) {
-            persistRootSlices[sk] = `str(${String(sv).length})`;
-          }
-        }
-      }
-    } catch (e) {
-      lsKeys.push(`err:${e?.message || e}`);
-    }
-
-    const ssKeys = [];
-    try {
-      for (let i = 0; i < window.sessionStorage.length; i++) {
-        const k = window.sessionStorage.key(i);
-        if (!k) continue;
-        const v = window.sessionStorage.getItem(k) || "";
-        ssKeys.push(`${k}(${v.length})`);
-      }
-    } catch (_) {}
-
+    const firstSegment = "/" + String(window.location?.pathname || "").replace(/^\/+/, "").split("/")[0];
     const cookieNames = (document.cookie || "")
       .split(";")
       .map(p => p.trim().split("=")[0])
-      .filter(Boolean);
+      .filter(n => n && /^(csrftoken|session|monarch)/i.test(n));
 
     return {
       injectedAt: new Date().toISOString(),
-      origin: window.location.origin,
-      pathname: window.location.pathname,
-      localStorageKeys: lsKeys.slice(0, 40),
-      persistRootSlices,
-      sessionStorageKeys: ssKeys.slice(0, 20),
-      documentCookieNames: cookieNames.slice(0, 30),
+      origin: pageOrigin,
+      routeRoot: firstSegment,
+      hasAuthCookies: cookieNames.length > 0,
       extractedTokenFound: Boolean(token),
       extractedTokenLength: token ? token.length : 0,
     };
   }
 
+  function isLoginOrAuthGateRoute() {
+    const p = String(window.location?.pathname || "");
+    return /^\/(?:login|signup|welcome|reset-password|logged-out)\b/i.test(p);
+  }
+
   async function syncTokenIfPresent() {
     const token = extractTokenFromLocalStorage();
     try {
-      const diag = collectRedactedDiagnostics(token);
-      await browserAPI.storage.local.set({ monarch_sync_diag: diag });
-    } catch (_) {}
-
-    if (!token) return null;
-    try {
-      const existing = await browserAPI.storage.local.get("monarch_token");
-      if (existing?.monarch_token !== token) {
+      const stored = await browserAPI.storage.local.get(["monarch_token", "debug_mode"]);
+      if (stored?.debug_mode === true) {
+        const diag = collectRedactedDiagnostics(token);
+        await browserAPI.storage.local.set({ monarch_sync_diag: diag });
+      }
+      if (!token) {
+        // Only clear a saved token when explicitly on Monarch's signed-out login/welcome gate;
+        // cookie-authenticated Monarch tabs (/dashboard, /transactions) omit localStorage tokens.
+        if (stored?.monarch_token && isLoginOrAuthGateRoute()) {
+          await browserAPI.storage.local.remove?.("monarch_token");
+        }
+        return null;
+      }
+      if (stored?.monarch_token !== token) {
         await browserAPI.storage.local.set({ monarch_token: token });
       }
     } catch (_) {}
@@ -182,22 +245,39 @@
     return null;
   }
 
+  function isTrustedExtensionSender(sender) {
+    if (!sender || typeof sender !== "object") return false;
+    if (sender.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
+    const rawUrl = String(sender.url || sender.origin || sender.tab?.url || "");
+    if (rawUrl) {
+      if (/^(?:https?|file|about|data|blob|ftp):/i.test(rawUrl)) return false;
+      const extBase = String(browserAPI.runtime?.getURL?.("") || "");
+      if (extBase && !rawUrl.toLowerCase().startsWith(extBase.toLowerCase())) return false;
+      return true;
+    }
+    if (sender.tab) return false;
+    return true;
+  }
+
   browserAPI.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
-    if (sender?.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
-    if (sender?.tab) return false;
+    if (!isTrustedExtensionSender(sender)) return false;
     if (message?.type === "READ_MONARCH_TOKEN") {
       const token = extractTokenFromLocalStorage();
       if (token) {
         browserAPI.storage.local.set({ monarch_token: token }).catch?.(() => {});
+      } else if (isLoginOrAuthGateRoute()) {
+        browserAPI.storage.local.remove?.("monarch_token")?.catch?.(() => {});
       }
       sendResponse?.({ token });
       return false;
     }
 
     if (message?.type === "MONARCH_GQL_PROXY") {
-      // Runs inside https://app.monarch.com (same-site with api.monarch.com) so Safari
-      // attaches HttpOnly SameSite=Lax `session_id` cookies automatically.
+      // Runs inside https://app.monarch.com or https://app.monarchmoney.com (same-site with API)
+      // so Safari attaches HttpOnly SameSite=Lax `session_id` cookies automatically.
       const runProxy = async () => {
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 25_000) : null;
         try {
           const headers = {
             "Accept": "application/json",
@@ -218,29 +298,25 @@
             payload.operationName = message.operationName;
           }
 
-          // Respect shared 429 cooldown before sending proxy GraphQL requests
+          // Respect shared 429 cooldown across storage.local and page localStorage
           try {
-            const cooldownUntil = Number(window.localStorage?.getItem?.("milkweed_monarch_cooldown_until") || 0);
+            const cooldownUntil = await readSharedCooldownUntil();
             const waitMs = cooldownUntil - Date.now();
             if (Number.isFinite(waitMs) && waitMs > 0) {
               await new Promise((r) => setTimeout(r, Math.min(waitMs, 8000)));
             }
           } catch (_) {}
 
-          const resp = await fetch("https://api.monarch.com/graphql", {
+          const resp = await fetch(getGraphqlEndpoint(), {
             method: "POST",
             credentials: "include",
             headers,
             body: JSON.stringify(payload),
+            signal: controller?.signal,
           });
           const retryAfter = resp.headers?.get?.("retry-after") || null;
           if (resp.status === 429) {
-            try {
-              const sec = Number(retryAfter);
-              const pauseMs = Number.isFinite(sec) && sec > 0 ? Math.min(sec * 1000, 12000) : 2500;
-              const until = Date.now() + pauseMs;
-              window.localStorage?.setItem?.("milkweed_monarch_cooldown_until", String(until));
-            } catch (_) {}
+            writeMonotonicCooldown(Date.now() + parseRetryAfterMs(retryAfter, 2500));
           }
           const text = await resp.text();
           return {
@@ -249,18 +325,20 @@
             statusText: resp.statusText,
             retryAfter,
             text,
-            origin: window.location.origin,
+            origin: pageOrigin,
             hadCsrf: Boolean(csrf),
           };
         } catch (err) {
           return {
             ok: false,
             status: 0,
-            statusText: err?.message || String(err),
+            statusText: err?.name === "AbortError" ? "Request timed out" : (err?.message || String(err)),
             text: "",
-            origin: window.location.origin,
+            origin: pageOrigin,
             hadCsrf: Boolean(readDocumentCookie("csrftoken")),
           };
+        } finally {
+          if (timer) clearTimeout(timer);
         }
       };
 

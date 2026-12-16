@@ -11,11 +11,13 @@
 <body>
   <header class="app-header">
     <div class="app-header-inner">
-      <button id="brand-home-btn" type="button" class="header-brand header-brand-btn" title="Go to main panel" aria-label="Milkweed — return to main panel">
-        <img src="../../icons/icon-32.png" alt="" class="header-logo" width="22" height="22">
+      <div class="header-brand">
+        <button id="brand-home-btn" type="button" class="header-brand-btn" title="Go to main panel" aria-label="Milkweed — return to main panel">
+          <img src="../../icons/icon-32.png" alt="" class="header-logo" width="22" height="22">
+        </button>
         <h1>Milkweed</h1>
         <span class="header-version"></span>
-      </button>
+      </div>
       <div class="header-right">
         <div class="session-indicators" role="navigation" aria-label="Connection Pages">
           <button id="monarch-status" type="button" class="status-pill status-pill-btn" aria-pressed="false" title="Open Monarch auth &amp; debug">
@@ -35,6 +37,7 @@
     </div>
   </header>
 
+  <main id="app-content" class="app-content">
   <!-- Monarch Auth & Debug Page -->
   <section id="view-monarch" class="subpage-view" aria-label="Monarch Money Auth &amp; Debug" hidden>
     <div class="subpage-header">
@@ -56,14 +59,14 @@
               <input type="password" id="monarch-token-input" placeholder="Paste token if not detected">
               <button id="save-token-btn" type="button" class="btn btn-secondary">Save</button>
             </div>
-            <div id="monarch-token-feedback" class="subpage-hint" hidden></div>
+            <div id="monarch-token-feedback" class="subpage-hint" role="status" aria-live="polite" hidden></div>
           </div>
         </details>
       </div>
 
       <div id="monarch-debug-panel" class="subpage-card">
         <div class="debug-header">
-          <label class="subpage-label" style="margin:0;">Monarch debug diagnostics (redacted):</label>
+          <h3 class="subpage-label">Monarch debug diagnostics (redacted):</h3>
           <button id="copy-monarch-debug-btn" type="button" class="btn btn-secondary btn-xs">Copy debug</button>
         </div>
         <pre id="monarch-debug-output" class="debug-box">Loading Monarch diagnostics...</pre>
@@ -80,7 +83,7 @@
     </div>
     <div class="subpage-body">
       <div class="subpage-card">
-        <label class="subpage-label">Active Retail Connectors:</label>
+        <h3 class="subpage-label">Active Retail Connectors:</h3>
         <div id="retailer-toggles" class="retailer-toggles">
           <label class="retailer-checkbox"><input type="checkbox" id="connector-amazon" value="amazon" checked> Amazon</label>
           <label class="retailer-checkbox"><input type="checkbox" id="connector-target" value="target"> Target &amp; Circle</label>
@@ -88,12 +91,13 @@
           <label class="retailer-checkbox"><input type="checkbox" id="connector-walmart" value="walmart"> Walmart</label>
           <label class="retailer-checkbox"><input type="checkbox" id="connector-costco" value="costco"> Costco Wholesale</label>
         </div>
+        <div id="retailers-feedback" class="subpage-hint" role="status" aria-live="polite" hidden></div>
         <div id="retailer-status-list" class="retailer-status-list"></div>
       </div>
 
       <div id="retailer-debug-panel" class="subpage-card">
         <div class="debug-header">
-          <label class="subpage-label" style="margin:0;">Retailer debug diagnostics (redacted):</label>
+          <h3 class="subpage-label">Retailer debug diagnostics (redacted):</h3>
           <button id="copy-retailer-debug-btn" type="button" class="btn btn-secondary btn-xs">Copy debug</button>
         </div>
         <pre id="retailer-debug-output" class="debug-box">Loading retailer diagnostics...</pre>
@@ -110,11 +114,11 @@
     </div>
     <div class="subpage-body">
       <div class="subpage-card">
-        <label class="subpage-label">Monarch Web App:</label>
+        <h3 class="subpage-label">Monarch Web App:</h3>
         <div class="retailer-toggles">
           <label class="retailer-checkbox">
             <input type="checkbox" id="kill-goldi-toggle">
-            Kill Goldi
+            Kill Goldi (disable all AI)
           </label>
           <label class="retailer-checkbox">
             <input type="checkbox" id="evs-chart-toggle" checked>
@@ -124,7 +128,7 @@
       </div>
 
       <div class="subpage-card">
-        <label class="subpage-label">Automation &amp; Diagnostics:</label>
+        <h3 class="subpage-label">Automation &amp; Diagnostics:</h3>
         <div class="retailer-toggles">
           <label class="retailer-checkbox">
             <input type="checkbox" id="auto-sync-toggle">
@@ -139,14 +143,14 @@
 
       <div class="subpage-card">
         <div class="debug-header">
-          <span id="ignored-charges-summary" class="subpage-label" style="margin:0;">Ignored charges: 0</span>
+          <span id="ignored-charges-summary" class="subpage-label">Ignored charges: 0</span>
           <button id="clear-ignored-btn" type="button" class="btn btn-secondary btn-xs" hidden>Restore all</button>
         </div>
       </div>
 
       <div id="debug-panel" class="subpage-card">
         <div class="debug-header">
-          <label class="subpage-label" style="margin:0;">Full debug report (no secrets included):</label>
+          <h3 class="subpage-label">Full debug report (no secrets included):</h3>
           <button id="copy-debug-btn" type="button" class="btn btn-secondary btn-xs">Copy debug info</button>
         </div>
         <pre id="debug-output" class="debug-box">Loading diagnostics...</pre>
@@ -154,7 +158,7 @@
     </div>
   </section>
 
-  <main id="view-main" class="app-main">
+  <div id="view-main" class="app-main">
     <!-- Configuration & Actions -->
     <section class="controls-section" aria-label="Reconciliation controls">
       <div class="filter-controls">
@@ -232,6 +236,10 @@
       <div id="quick-action-bar" class="quick-action-bar" hidden></div>
 
       <div id="scan-verbose-wrap" class="scan-verbose-wrap" hidden>
+        <div class="scan-verbose-toolbar">
+          <span class="scan-verbose-title">Scan output</span>
+          <button id="copy-scan-log-btn" type="button" class="btn btn-secondary btn-xs">Copy text</button>
+        </div>
         <pre id="scan-verbose-log" class="scan-verbose-log" aria-live="polite"></pre>
       </div>
 
@@ -263,6 +271,7 @@
         <div id="unmatched-list" class="unmatched-list"></div>
       </details>
     </section>
+  </div>
   </main>
 
   <footer id="app-footer" class="app-footer" hidden>

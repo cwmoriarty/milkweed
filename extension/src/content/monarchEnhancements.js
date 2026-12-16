@@ -18,8 +18,18 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-monarch-enhancements-style";
-  const STYLE_VERSION = "7";
+  const STYLE_VERSION = "10";
+  const KILL_GOLDI_DIRECT_KEY = "milkweed_kill_goldi";
+  const RECONCILED_ORDERS_KEY = "milkweed_reconciled_orders";
   const ACCOUNTS_AVG_ATTR = "data-milkweed-accounts-avg";
+  const RETAIL_SYNC_BAR_ID = "milkweed-retail-sync-bar";
+  const RETAIL_SYNC_ROW_ATTR = "data-milkweed-retail-row";
+  const RETAIL_SYNC_DRAWER_ID = "milkweed-retail-drawer-card";
+  const RETAIL_SYNC_TAB_ATTR = "data-milkweed-retail-tab-link";
+  const SIDEBAR_NAV_HOST_ID = "milkweed-sidebar-nav-host";
+  const SIDEBAR_SETTINGS_BTN_ID = "milkweed-sidebar-settings-btn";
+  const SIDEBAR_SETTINGS_POPOVER_ID = "milkweed-sidebar-settings-popover";
+  const HIDDEN_INVITE_ATTR = "data-milkweed-hidden-invite";
   const PULLDOWN_CARD_ID = "milkweed-cashflow-pulldown-widget";
   const EXPANDED_DIALOG_ID = "milkweed-expanded-chart-dialog";
   const LEGACY_EARNING_CARD_ID = "milkweed-earning-dashboard-widget";
@@ -196,6 +206,46 @@
 
   let spendingCardObserver = null;
   let observedSpendingEl = null;
+  let reconciledOrdersLedger = loadLocalReconciledOrders();
+  let observedRetailOrders = loadInitialObservedRetailOrders();
+  const sidebarSettings = {
+    open: false,
+    autoSyncTier1: false,
+    lookbackDays: 60,
+    tolerance: 0.01,
+    splitMode: "split",
+    sampledByTheme: { light: null, dark: null },
+  };
+
+  function loadLocalReconciledOrders() {
+    try {
+      const raw = window.localStorage?.getItem?.(RECONCILED_ORDERS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  function saveLocalReconciledOrders(nextObj) {
+    const clean = nextObj && typeof nextObj === "object" && !Array.isArray(nextObj) ? nextObj : {};
+    reconciledOrdersLedger = clean;
+    try {
+      window.localStorage?.setItem?.(RECONCILED_ORDERS_KEY, JSON.stringify(clean));
+    } catch (_) {}
+  }
+
+  function loadInitialObservedRetailOrders() {
+    try {
+      const raw = document.documentElement?.getAttribute?.("data-milkweed-retail-orders");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (_) {}
+    return [];
+  }
 
   // --- Preferences & Extension Storage Sync ---
 
@@ -241,6 +291,9 @@
           }
         }
       }
+      const directKill = window.localStorage.getItem(KILL_GOLDI_DIRECT_KEY);
+      if (directKill === "1") killGoldi = true;
+      else if (directKill === "0") killGoldi = false;
     } catch (_) {}
 
     return { enableEvsChart, killGoldi, selectedMode, selectedRange };
@@ -260,6 +313,7 @@
     };
     try {
       window.localStorage.setItem(MONARCH_PREFS_KEY, JSON.stringify(prefs));
+      window.localStorage.setItem(KILL_GOLDI_DIRECT_KEY, prefs.killGoldi ? "1" : "0");
       window.localStorage.setItem(
         LEGACY_WIDGET_PREFS_KEY,
         JSON.stringify({ earning: prefs.enableEvsChart, earningVsSpending: prefs.enableEvsChart })
@@ -279,12 +333,13 @@
   }
 
   const FLOATING_GOLDI_SWEEP_SELECTOR = [
-    'button[aria-label="Open assistant"]',
-    'button[aria-label="Open Monarch assistant"]',
-    'button[title="Open Monarch assistant"]',
-    'button[title="Open assistant"]',
-    'button[aria-label="Restore AI Assistant"]',
-    'button[aria-label*="Goldi" i]',
+    "[data-story-assistant]",
+    "[data-goldi-anchor]",
+    '[data-is-ai="true"]',
+    "[data-assistant-handoff]",
+    '[data-external-id^="assistant-"]',
+    '[data-external-id*="-assistant-"]',
+    '[data-external-id$="-assistant"]',
     '[data-external-id="minimized-assistant-button"]',
     '[data-external-id="floating-assistant"]',
     '[data-external-id="persistent-assistant"]',
@@ -293,29 +348,135 @@
     '[data-external-id="assistant-rail"]',
     '[data-external-id="assistant-avatar"]',
     '[data-external-id="assistant-avatar-legacy"]',
+    '[data-external-id="monarch-agent-route"]',
+    '[data-external-id="onboarding-attribution-ai-follow-up"]',
+    '[data-external-id="insights-button"]',
+    '[data-external-id="transaction-explain-modal"]',
+    '[data-testid^="assistant-"]',
+    '[data-testid*="-assistant"]',
     '[data-testid="assistant-face-hop"]',
     '[data-testid="goldi-body"]',
+    '[data-testid*="goldi" i]',
+    '[data-resize-handle][aria-label*="assistant" i]',
+    '[data-resize-handle][aria-label*="goldi" i]',
+    '[data-external-id="panel-resize-handle"][aria-label*="assistant" i]',
+    '[data-external-id="panel-resize-handle"][aria-label*="goldi" i]',
+    'button[aria-label="Open assistant"]',
+    'button[aria-label="Open Monarch assistant"]',
+    'button[title="Open Monarch assistant"]',
+    'button[title="Open assistant"]',
+    'button[aria-label="Restore AI Assistant"]',
+    'button[aria-label*="assistant" i]',
+    'button[title*="assistant" i]',
+    'button[aria-label*="Goldi" i]',
+    'button[title*="Goldi" i]',
+    'button[aria-label*="Ask AI" i]',
+    'button[aria-label*="Monarch AI" i]',
+    'button[aria-label*="AI insight" i]',
+    'button[aria-label*="Explain with AI" i]',
+    'svg[name="goldi-face"]',
+    '[style*="--sparkle-entrance-delay"]',
     'div[style*="--goldi-drawer-width"]',
     'div[aria-hidden="true"][style*="2147483646"]',
+    'a[href="/assistant"]',
+    'a[href^="/assistant/"]',
+    'a[href="/assistant-arena"]',
+    'a[href^="/assistant-arena/"]',
   ].join(", ");
+
+  const AI_CMDK_ITEM_TEXT_RE =
+    /^(?:Toggle\s+(?:Goldi|Assistant(?:\s+panel)?)|Open\s+(?:Goldi|(?:AI\s+|Monarch\s+)?Assistant)|Ask\s+(?:Goldi|(?:AI\s+|Monarch\s+)?Assistant)\b|AI\s+Assistant\b)/i;
+
+  function markNodeKilled(target) {
+    if (!target || isInsideMilkweedUi(target)) return;
+    if (target.getAttribute?.("data-mw-killed-goldi") === "1") return;
+    const prevDisplay = target.style?.getPropertyValue?.("display") || "";
+    const prevPriority = target.style?.getPropertyPriority?.("display") || "";
+    if (prevDisplay) {
+      target.setAttribute("data-mw-prev-display", prevDisplay);
+      if (prevPriority) target.setAttribute("data-mw-prev-display-priority", prevPriority);
+    }
+    target.setAttribute("data-mw-killed-goldi", "1");
+    target.style?.setProperty?.("display", "none", "important");
+  }
+
+  function restoreNodeKilled(el) {
+    if (!el) return;
+    const prevDisplay = el.getAttribute?.("data-mw-prev-display");
+    if (prevDisplay !== null && prevDisplay !== undefined) {
+      const prevPriority = el.getAttribute?.("data-mw-prev-display-priority") || "";
+      el.style?.setProperty?.("display", prevDisplay, prevPriority);
+      el.removeAttribute?.("data-mw-prev-display");
+      el.removeAttribute?.("data-mw-prev-display-priority");
+    } else {
+      el.style?.removeProperty?.("display");
+    }
+    el.removeAttribute?.("data-mw-killed-goldi");
+  }
+
+  function resolveAiKillTarget(el) {
+    if (!el) return null;
+    if (el.tagName === "SPAN" || el.tagName === "SVG") {
+      let cur = el.parentElement;
+      for (let depth = 0; cur && depth < 4; depth++) {
+        if (cur.tagName === "BUTTON") return cur;
+        cur = cur.parentElement;
+      }
+    }
+    return el;
+  }
 
   function sweepFloatingGoldiNodes(kill) {
     if (!document.documentElement) return;
     if (!kill) {
-      document.querySelectorAll('[data-mw-killed-goldi="1"]').forEach((el) => {
-        el.style.removeProperty("display");
-        el.removeAttribute("data-mw-killed-goldi");
-      });
+      document.querySelectorAll('[data-mw-killed-goldi="1"]').forEach(restoreNodeKilled);
+      document
+        .querySelectorAll("[data-assistant-handoff-palette] input")
+        .forEach((inp) => {
+          const orig = inp.getAttribute?.("data-mw-orig-placeholder");
+          if (orig) {
+            inp.setAttribute("placeholder", orig);
+            inp.removeAttribute("data-mw-orig-placeholder");
+          }
+        });
       return;
     }
+
     document.querySelectorAll(FLOATING_GOLDI_SWEEP_SELECTOR).forEach((el) => {
-      const target =
-        el.tagName === "SPAN" && el.parentElement?.tagName === "BUTTON"
-          ? el.parentElement
-          : el;
-      if (target.getAttribute("data-mw-killed-goldi") !== "1") {
-        target.setAttribute("data-mw-killed-goldi", "1");
-        target.style.setProperty("display", "none", "important");
+      markNodeKilled(resolveAiKillTarget(el));
+    });
+
+    document.querySelectorAll("[data-shell-panel]").forEach((panel) => {
+      const hasAi = panel.querySelector?.(
+        '[data-story-assistant], [data-goldi-anchor], [data-external-id^="assistant-"], [data-testid^="assistant-"], [data-testid="goldi-body"]'
+      );
+      if (hasAi) {
+        markNodeKilled(panel);
+        const prev = panel.previousElementSibling;
+        if (prev?.tagName === "DIV" && String(prev.getAttribute?.("style") || "").includes("width")) {
+          markNodeKilled(prev);
+        }
+      }
+    });
+
+    document.querySelectorAll("[cmdk-item]").forEach((item) => {
+      const label = String(item.textContent || "").trim();
+      if (
+        item.getAttribute?.("data-is-ai") === "true" ||
+        item.getAttribute?.("data-assistant-handoff") !== null ||
+        AI_CMDK_ITEM_TEXT_RE.test(label)
+      ) {
+        markNodeKilled(item);
+      }
+    });
+
+    document.querySelectorAll("[data-assistant-handoff-palette] input").forEach((inp) => {
+      const ph = String(inp.getAttribute?.("placeholder") || inp.placeholder || "");
+      if (/\bask\b.*\bquestion\b/i.test(ph)) {
+        if (!inp.getAttribute?.("data-mw-orig-placeholder")) {
+          inp.setAttribute("data-mw-orig-placeholder", ph);
+        }
+        inp.setAttribute("placeholder", "Search or type a command...");
       }
     });
   }
@@ -328,8 +489,13 @@
       root.setAttribute("data-milkweed-kill-goldi", "1");
       sweepFloatingGoldiNodes(true);
       const path = String(window.location?.pathname || "");
-      if (path === "/assistant" || path.startsWith("/assistant/")) {
-        navigateSpa("/dashboard");
+      if (
+        path === "/assistant" ||
+        path.startsWith("/assistant/") ||
+        path === "/assistant-arena" ||
+        path.startsWith("/assistant-arena/")
+      ) {
+        navigateSpa("/dashboard", { replace: true });
       }
     } else {
       root.removeAttribute("data-milkweed-kill-goldi");
@@ -337,9 +503,33 @@
     }
   }
 
-  function initExtensionStorageSync() {
+  function isTrustedExtensionSender(sender) {
+    if (!sender || typeof sender !== "object") return false;
+    const myId = browserAPI?.runtime?.id;
+    if (myId && sender.id && sender.id !== myId) return false;
+    const rawUrl = String(sender.url || sender.origin || sender.tab?.url || "");
+    if (rawUrl) {
+      if (/^(?:https?|file|about|data|blob|ftp):/i.test(rawUrl)) return false;
+      const extBase = String(browserAPI?.runtime?.getURL?.("") || "");
+      if (extBase && !rawUrl.toLowerCase().startsWith(extBase.toLowerCase())) return false;
+      return true;
+    }
+    if (sender.tab) return false;
+    return true;
+  }
+
+  function refreshExtensionStoragePrefs() {
     if (!browserAPI?.storage?.local?.get) return;
-    const keys = ["kill_goldi", "enable_evs_chart"];
+    const keys = [
+      "kill_goldi",
+      "enable_evs_chart",
+      "monarch_rate_limit_until",
+      RECONCILED_ORDERS_KEY,
+      "auto_sync_tier1",
+      "lookback_days",
+      "tolerance",
+      "split_mode",
+    ];
     try {
       // Safari & Firefox `browser.storage.local.get` reject >1 argument with TypeError ("Too many arguments");
       // Chrome MV3, Safari, and Firefox all return a Promise when called with 1 argument.
@@ -360,10 +550,60 @@
         globalThis.chrome?.storage?.local?.get?.(keys, applyStorageValues);
       } catch (_) {}
     }
+  }
+
+  function emitMainWorldKillGoldiSync(killGoldi) {
+    if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+      try {
+        window.dispatchEvent(
+          new CustomEvent("milkweed:kill-goldi-change", { detail: { killGoldi: Boolean(killGoldi) } })
+        );
+      } catch (_) {}
+    }
+  }
+
+  function initExtensionStorageSync() {
+    refreshExtensionStoragePrefs();
 
     try {
-      browserAPI.storage.onChanged?.addListener((changes, area) => {
+      browserAPI?.storage?.onChanged?.addListener((changes, area) => {
         if (area && area !== "local") return;
+        if (changes?.monarch_rate_limit_until !== undefined) {
+          const until = Number(changes.monarch_rate_limit_until.newValue || 0);
+          if (Number.isFinite(until) && until > Date.now()) {
+            applyMonotonicCooldownUntil(until, { syncExtensionStorage: false });
+          }
+        }
+        if (changes?.[RECONCILED_ORDERS_KEY] !== undefined) {
+          saveLocalReconciledOrders(changes[RECONCILED_ORDERS_KEY].newValue || {});
+          scheduleSync();
+        }
+        let sidebarFieldsChanged = false;
+        if (changes?.auto_sync_tier1 !== undefined) {
+          sidebarSettings.autoSyncTier1 = Boolean(changes.auto_sync_tier1.newValue);
+          sidebarFieldsChanged = true;
+        }
+        if (changes?.lookback_days !== undefined) {
+          const lb = Number(changes.lookback_days.newValue);
+          if (Number.isFinite(lb) && lb > 0) {
+            sidebarSettings.lookbackDays = lb;
+            sidebarFieldsChanged = true;
+          }
+        }
+        if (changes?.tolerance !== undefined) {
+          const tol = Number(changes.tolerance.newValue);
+          if (Number.isFinite(tol) && tol >= 0) {
+            sidebarSettings.tolerance = tol;
+            sidebarFieldsChanged = true;
+          }
+        }
+        if (changes?.split_mode !== undefined && changes.split_mode.newValue) {
+          sidebarSettings.splitMode = String(changes.split_mode.newValue);
+          sidebarFieldsChanged = true;
+        }
+        if (sidebarFieldsChanged) {
+          refreshSidebarSettingsControls();
+        }
         const nextPatch = {};
         if (changes?.kill_goldi !== undefined) {
           nextPatch.killGoldi = Boolean(changes.kill_goldi.newValue);
@@ -376,16 +616,63 @@
         }
         if (Object.keys(nextPatch).length > 0) {
           saveLocalPrefs(nextPatch, { syncExtensionStorage: false });
+          if (nextPatch.killGoldi !== undefined) emitMainWorldKillGoldiSync(prefs.killGoldi);
+          applyKillGoldiState();
+          refreshCustomizeToggleVisuals();
+          refreshSidebarSettingsControls();
+          scheduleSync();
+        }
+      });
+    } catch (_) {}
+
+    try {
+      browserAPI?.runtime?.onMessage?.addListener?.((message, sender, sendResponse) => {
+        if (!isTrustedExtensionSender(sender)) return false;
+        if (message?.type === "MILKWEED_SET_KILL_GOLDI" && message.killGoldi !== undefined) {
+          const nextVal = Boolean(message.killGoldi);
+          saveLocalPrefs({ killGoldi: nextVal }, { syncExtensionStorage: false });
+          emitMainWorldKillGoldiSync(nextVal);
           applyKillGoldiState();
           refreshCustomizeToggleVisuals();
           scheduleSync();
+          sendResponse?.({ ok: true, killGoldi: nextVal });
+        } else if (message?.type === "SYNC_RECONCILED_ORDERS" && message.reconciledOrders !== undefined) {
+          saveLocalReconciledOrders(message.reconciledOrders);
+          scheduleSync();
+          sendResponse?.({ ok: true });
         }
+        return false;
       });
     } catch (_) {}
   }
 
   function applyStorageValues(data) {
     if (!data || typeof data !== "object") return;
+    if (data.monarch_rate_limit_until !== undefined) {
+      const until = Number(data.monarch_rate_limit_until || 0);
+      if (Number.isFinite(until) && until > Date.now()) {
+        applyMonotonicCooldownUntil(until, { syncExtensionStorage: false });
+      }
+    }
+    if (data[RECONCILED_ORDERS_KEY] !== undefined) {
+      saveLocalReconciledOrders(data[RECONCILED_ORDERS_KEY]);
+      scheduleSync();
+    }
+    if (data.auto_sync_tier1 !== undefined) {
+      sidebarSettings.autoSyncTier1 = Boolean(data.auto_sync_tier1);
+    }
+    if (data.lookback_days !== undefined) {
+      const lb = Number(data.lookback_days);
+      if (Number.isFinite(lb) && lb > 0) sidebarSettings.lookbackDays = lb;
+    }
+    if (data.tolerance !== undefined) {
+      const tol = Number(data.tolerance);
+      if (Number.isFinite(tol) && tol >= 0) sidebarSettings.tolerance = tol;
+    }
+    if (data.split_mode) {
+      sidebarSettings.splitMode = String(data.split_mode);
+    }
+    refreshSidebarSettingsControls();
     const patch = {};
     if (data.kill_goldi !== undefined) {
       patch.killGoldi = Boolean(data.kill_goldi);
@@ -394,7 +681,11 @@
       patch.enableEvsChart = Boolean(data.enable_evs_chart);
     }
     if (Object.keys(patch).length > 0) {
+      const prevKill = prefs.killGoldi;
       saveLocalPrefs(patch, { syncExtensionStorage: false });
+      if (patch.killGoldi !== undefined && prefs.killGoldi !== prevKill) {
+        emitMainWorldKillGoldiSync(prefs.killGoldi);
+      }
       applyKillGoldiState();
       refreshCustomizeToggleVisuals();
       scheduleSync();
@@ -636,18 +927,17 @@
 
     const todayParts = parseIsoParts(todayIso) || { year: 2026, month: 1, day: 1 };
     const currentMonthMax = daysInMonth(todayParts.year, todayParts.month);
+    const loopMax = Math.min(maxDay, currentMonthMax);
     const out = [];
-    for (let d = 1; d <= maxDay; d++) {
+    for (let d = 1; d <= loopMax; d++) {
       let sum = 0;
-      let count = 0;
       for (const rows of nonZeroMonths) {
         const match = rows.find((r) => parseIsoParts(r?.groupBy?.day)?.day === d);
         if (match) {
           sum += extractor(match);
-          count += 1;
         }
       }
-      const avgVal = count > 0 ? sum / count : 0;
+      const avgVal = sum / nonZeroMonths.length;
       out.push({
         summary: {
           [fieldName]: fieldName === "sumExpense" ? -avgVal : avgVal,
@@ -656,7 +946,7 @@
           day: formatIsoParts({
             year: todayParts.year,
             month: todayParts.month,
-            day: Math.min(d, currentMonthMax),
+            day: d,
           }),
         },
       });
@@ -834,9 +1124,32 @@
     return `${SHORT_MONTHS[parts.month - 1]} '${String(parts.year).slice(-2)}`;
   }
 
-  function computeNiceYAxisTicks(maxValue) {
+  function computeNiceYAxisTicks(maxValue, minValue = 0) {
     const segments = 4;
+    const safeMin = Math.min(0, Number(minValue) || 0);
     const safeMax = Math.max(0, Number(maxValue) || 0);
+    if (safeMin < 0) {
+      const span = Math.max(1, safeMax - safeMin);
+      const rawStep = span / segments;
+      const magnitude = Math.pow(10, Math.floor(Math.log10(rawStep)));
+      const residual = rawStep / magnitude;
+      const mults = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 6.5, 7.5, 8, 10];
+      let step = 10 * magnitude;
+      for (const m of mults) {
+        if (residual <= m) {
+          step = m * magnitude;
+          break;
+        }
+      }
+      if (step >= 10) step = Math.ceil(step);
+      const start = Math.floor(safeMin / step) * step;
+      const out = [];
+      for (let i = 0; i <= segments; i++) out.push(Math.round((start + step * i) * 100) / 100);
+      if (out[out.length - 1] < safeMax) {
+        out.push(Math.round((out[out.length - 1] + step) * 100) / 100);
+      }
+      return out;
+    }
     if (safeMax <= 0) return [0, 250, 500, 750, 1000];
     const rawStep = safeMax / segments;
     const magnitude = Math.pow(10, Math.floor(Math.log10(rawStep)));
@@ -1141,6 +1454,88 @@
   let chartQueueChain = Promise.resolve();
   let lastChartFetchAt = 0;
   let observedRateLimitUntilMs = 0;
+  const PERSISTENT_CHUNK_INDEX_KEY = "milkweed_cf_chunk_index_v1";
+  const PERSISTENT_CHUNK_SCOPE_KEY = "milkweed_cf_chunk_scope_v1";
+
+  function hashUserScope(raw) {
+    let h = 5381;
+    const str = String(raw || "");
+    for (let i = 0; i < str.length; i++) {
+      h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
+    }
+    return h.toString(36);
+  }
+
+  function getActiveUserCacheScope() {
+    try {
+      const profId = window.localStorage?.getItem?.("milkweed_monarch_profile_id");
+      if (profId && profId !== "milkweed-user-profile") {
+        return `p_${hashUserScope(profId)}`;
+      }
+      const token = readAuthTokenFromPersistRoot();
+      if (token) return `t_${hashUserScope(token)}`;
+    } catch (_) {}
+    return "anon";
+  }
+
+  function purgeAllPersistentCashFlowChunks() {
+    aggregateCache.clear();
+    try {
+      const ls = window.localStorage;
+      if (!ls) return;
+      const toRemove = [];
+      if (typeof ls.length === "number" && typeof ls.key === "function") {
+        for (let i = 0; i < ls.length; i++) {
+          const k = ls.key(i);
+          if (k && k.startsWith(PERSISTENT_CHUNK_PREFIX)) toRemove.push(k);
+        }
+      }
+      for (const k of toRemove) ls.removeItem?.(k);
+      ls.removeItem?.(PERSISTENT_CHUNK_INDEX_KEY);
+    } catch (_) {}
+  }
+
+  function ensureCacheScopeMatchesActiveUser() {
+    const scope = getActiveUserCacheScope();
+    try {
+      const ls = window.localStorage;
+      const savedScope = ls?.getItem?.(PERSISTENT_CHUNK_SCOPE_KEY);
+      if (savedScope && savedScope !== scope) {
+        purgeAllPersistentCashFlowChunks();
+      }
+      if (savedScope !== scope) {
+        ls?.setItem?.(PERSISTENT_CHUNK_SCOPE_KEY, scope);
+      }
+    } catch (_) {}
+    return scope;
+  }
+
+  function applyMonotonicCooldownUntil(untilMs, { syncExtensionStorage = true } = {}) {
+    if (!Number.isFinite(untilMs) || untilMs <= Date.now()) return observedRateLimitUntilMs;
+    let merged = Math.max(observedRateLimitUntilMs, untilMs);
+    try {
+      const lsVal = Number(window.localStorage?.getItem?.(SHARED_COOLDOWN_LS_KEY) || 0);
+      if (Number.isFinite(lsVal) && lsVal > merged) merged = lsVal;
+      observedRateLimitUntilMs = merged;
+      window.localStorage?.setItem?.(SHARED_COOLDOWN_LS_KEY, String(merged));
+    } catch (_) {
+      observedRateLimitUntilMs = merged;
+    }
+    if (syncExtensionStorage && browserAPI?.storage?.local?.set) {
+      try {
+        Promise.resolve(browserAPI.storage.local.get?.("monarch_rate_limit_until"))
+          .then((res) => {
+            const stored = Number(res?.monarch_rate_limit_until || 0);
+            const next = Math.max(merged, Number.isFinite(stored) ? stored : 0);
+            if (next > stored) {
+              return browserAPI.storage.local.set({ monarch_rate_limit_until: next });
+            }
+          })
+          .catch(() => {});
+      } catch (_) {}
+    }
+    return observedRateLimitUntilMs;
+  }
 
   function readSharedCooldownUntilMs() {
     let until = observedRateLimitUntilMs;
@@ -1153,13 +1548,9 @@
   }
 
   function recordSharedCooldownMs(pauseMs) {
-    const safe = Math.min(Math.max(Number(pauseMs) || 0, 0), 20_000);
+    const safe = Math.min(Math.max(Number(pauseMs) || 0, 0), 60_000);
     if (!(safe > 0)) return;
-    const until = Date.now() + safe;
-    if (until > observedRateLimitUntilMs) observedRateLimitUntilMs = until;
-    try {
-      window.localStorage?.setItem?.(SHARED_COOLDOWN_LS_KEY, String(observedRateLimitUntilMs));
-    } catch (_) {}
+    applyMonotonicCooldownUntil(Date.now() + safe, { syncExtensionStorage: true });
   }
 
   function chunkTtlMs(endDate) {
@@ -1171,7 +1562,8 @@
   }
 
   function readCachedCashFlowChunk(startDate, endDate, { allowStale = false } = {}) {
-    const cacheKey = `${startDate}:${endDate}`;
+    const scope = ensureCacheScopeMatchesActiveUser();
+    const cacheKey = `${scope}:${startDate}:${endDate}`;
     const ttl = chunkTtlMs(endDate);
     const now = Date.now();
     const mem = aggregateCache.get(cacheKey);
@@ -1194,31 +1586,46 @@
   }
 
   function writeCachedCashFlowChunk(startDate, endDate, rows) {
-    const cacheKey = `${startDate}:${endDate}`;
+    const scope = ensureCacheScopeMatchesActiveUser();
+    const cacheKey = `${scope}:${startDate}:${endDate}`;
+    const fullKey = `${PERSISTENT_CHUNK_PREFIX}${cacheKey}`;
     const ts = Date.now();
     aggregateCache.set(cacheKey, { ts, rows });
     try {
       const ls = window.localStorage;
       if (!ls || typeof ls.setItem !== "function") return;
-      if (typeof ls.length === "number" && typeof ls.key === "function") {
-        const chunkEntries = [];
-        for (let i = 0; i < ls.length; i++) {
-          const k = ls.key(i);
-          if (k && k.startsWith(PERSISTENT_CHUNK_PREFIX)) {
-            let entryTs = 0;
-            try {
-              entryTs = Number(JSON.parse(ls.getItem(k) || "{}").ts || 0);
-            } catch (_) {}
-            chunkEntries.push({ key: k, ts: entryTs });
-          }
+      let index = [];
+      try {
+        const rawIdx = ls.getItem?.(PERSISTENT_CHUNK_INDEX_KEY);
+        if (rawIdx) {
+          const parsedIdx = JSON.parse(rawIdx);
+          if (Array.isArray(parsedIdx)) index = parsedIdx;
         }
-        if (chunkEntries.length >= 24) {
-          chunkEntries.sort((a, b) => a.ts - b.ts);
-          const toRemove = chunkEntries.slice(0, chunkEntries.length - 23);
-          for (const old of toRemove) ls.removeItem?.(old.key);
+      } catch (_) {}
+      index = index.filter((entry) => entry && entry.key && entry.key !== fullKey);
+      index.push({ key: fullKey, ts });
+      while (index.length > 24) {
+        const oldest = index.shift();
+        if (oldest?.key) ls.removeItem?.(oldest.key);
+      }
+      const serialized = JSON.stringify({ ts, rows });
+      try {
+        ls.setItem(fullKey, serialized);
+      } catch (_) {
+        // QuotaExceededError: evict oldest chunks and retry once
+        while (index.length > 1) {
+          const oldest = index.shift();
+          if (oldest?.key && oldest.key !== fullKey) ls.removeItem?.(oldest.key);
+        }
+        try {
+          ls.setItem(fullKey, serialized);
+        } catch (_err) {
+          return;
         }
       }
-      ls.setItem(`${PERSISTENT_CHUNK_PREFIX}${cacheKey}`, JSON.stringify({ ts, rows }));
+      try {
+        ls.setItem(PERSISTENT_CHUNK_INDEX_KEY, JSON.stringify(index));
+      } catch (_) {}
     } catch (_) {}
   }
 
@@ -1239,7 +1646,8 @@
   }
 
   async function fetchSingleCashFlowChunk(startDate, endDate) {
-    const cacheKey = `${startDate}:${endDate}`;
+    const scope = ensureCacheScopeMatchesActiveUser();
+    const cacheKey = `${scope}:${startDate}:${endDate}`;
     const freshCached = readCachedCashFlowChunk(startDate, endDate, { allowStale: false });
     if (freshCached) {
       return freshCached;
@@ -1288,18 +1696,38 @@
           await new Promise((r) => setTimeout(r, Math.min(cooldownWait, 10_000)));
         }
         lastChartFetchAt = Date.now();
-        const resp = await fetch(getGraphqlEndpoint(), {
-          method: "POST",
-          credentials: "include",
-          headers,
-          body: payload,
-        });
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 25_000) : null;
+        let resp;
+        try {
+          resp = await fetch(getGraphqlEndpoint(), {
+            method: "POST",
+            credentials: "include",
+            headers,
+            body: payload,
+            signal: controller?.signal,
+          });
+        } catch (fetchErr) {
+          lastErr = fetchErr?.name === "AbortError" ? new Error("Monarch request timed out") : fetchErr;
+          break;
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+        }
+        if (resp.status === 401 || resp.status === 403) {
+          purgeAllPersistentCashFlowChunks();
+          lastErr = new Error(`Monarch API returned ${resp.status}`);
+          break;
+        }
         if (resp.status === 429) {
-          const retryAfterSec = Number(resp.headers?.get?.("retry-after"));
-          const pauseMs =
-            Number.isFinite(retryAfterSec) && retryAfterSec > 0
-              ? Math.min(retryAfterSec * 1000, 8000)
-              : 2400;
+          const retryRaw = resp.headers?.get?.("retry-after");
+          const retryAfterSec = Number(retryRaw);
+          let pauseMs = 2400;
+          if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+            pauseMs = Math.min(retryAfterSec * 1000, 10_000);
+          } else if (retryRaw) {
+            const dt = Date.parse(String(retryRaw));
+            if (!Number.isNaN(dt) && dt > Date.now()) pauseMs = Math.min(dt - Date.now(), 10_000);
+          }
           recordSharedCooldownMs(pauseMs);
           if (attempt < backoffs.length - 1) {
             await new Promise((r) => setTimeout(r, pauseMs));
@@ -1311,11 +1739,11 @@
           break;
         }
         const json = await resp.json();
-        if (Array.isArray(json?.errors) && json.errors.length > 0 && !json?.data?.byDay) {
-          lastErr = new Error(json.errors[0]?.message || "Unable to load cash flow data");
+        if ((Array.isArray(json?.errors) && json.errors.length > 0) || !Array.isArray(json?.data?.byDay)) {
+          lastErr = new Error(json?.errors?.[0]?.message || "Unable to load cash flow data");
           break;
         }
-        const rows = Array.isArray(json?.data?.byDay) ? json.data.byDay : [];
+        const rows = json.data.byDay;
         writeCachedCashFlowChunk(startDate, endDate, rows);
         return rows;
       }
@@ -1337,7 +1765,7 @@
     return chunks.every((c) => readCachedCashFlowChunk(c.startDate, c.endDate, { allowStale: false }) !== null);
   }
 
-  async function fetchDailyCashFlowWindow(startDate, endDate) {
+  async function fetchDailyCashFlowWindow(startDate, endDate, expectedGen = null) {
     const chunks = splitIsoWindowIntoYearlyChunks(startDate, endDate, 365);
     if (chunks.length <= 1) {
       return fetchSingleCashFlowChunk(startDate, endDate);
@@ -1345,7 +1773,9 @@
     const byDay = new Map();
     // Paced sequential execution (concurrency = 1) so multi-year comparisons never burst 6-10 queries at once
     for (const c of chunks) {
+      if (expectedGen !== null && expectedGen !== widget.fetchGen) return [];
       const rows = await fetchSingleCashFlowChunk(c.startDate, c.endDate);
+      if (expectedGen !== null && expectedGen !== widget.fetchGen) return [];
       for (const r of rows) {
         const day = r?.groupBy?.day;
         if (day) byDay.set(day, r);
@@ -1508,12 +1938,20 @@
         display: none !important;
       }
 
-      /* Kill Goldi (Monarch AI Assistant) */
+      /* Kill Goldi (Eliminate all Monarch AI surfaces) */
       html[data-milkweed-kill-goldi="1"] {
         --goldi-corner-clearance: 0px !important;
         --goldi-corner-width: 0px !important;
         --goldi-drawer-width: 0px !important;
       }
+      html[data-milkweed-kill-goldi="1"] [data-mw-killed-goldi="1"],
+      html[data-milkweed-kill-goldi="1"] [data-story-assistant],
+      html[data-milkweed-kill-goldi="1"] [data-goldi-anchor],
+      html[data-milkweed-kill-goldi="1"] [data-is-ai="true"],
+      html[data-milkweed-kill-goldi="1"] [data-assistant-handoff],
+      html[data-milkweed-kill-goldi="1"] [data-external-id^="assistant-"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id*="-assistant-"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id$="-assistant"],
       html[data-milkweed-kill-goldi="1"] [data-external-id="minimized-assistant-button"],
       html[data-milkweed-kill-goldi="1"] [data-external-id="floating-assistant"],
       html[data-milkweed-kill-goldi="1"] [data-external-id="persistent-assistant"],
@@ -1522,33 +1960,63 @@
       html[data-milkweed-kill-goldi="1"] [data-external-id="assistant-rail"],
       html[data-milkweed-kill-goldi="1"] [data-external-id="assistant-avatar"],
       html[data-milkweed-kill-goldi="1"] [data-external-id="assistant-avatar-legacy"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="monarch-agent-route"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="onboarding-attribution-ai-follow-up"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="insights-button"],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="transaction-explain-modal"],
+      html[data-milkweed-kill-goldi="1"] [data-testid^="assistant-"],
+      html[data-milkweed-kill-goldi="1"] [data-testid*="-assistant"],
       html[data-milkweed-kill-goldi="1"] [data-testid="assistant-face-hop"],
       html[data-milkweed-kill-goldi="1"] button:has([data-testid="assistant-face-hop"]),
       html[data-milkweed-kill-goldi="1"] [data-testid="goldi-body"],
       html[data-milkweed-kill-goldi="1"] button:has([data-testid="goldi-body"]),
+      html[data-milkweed-kill-goldi="1"] [data-testid*="goldi" i],
       html[data-milkweed-kill-goldi="1"] .goldi-avatar__eyes--blink,
       html[data-milkweed-kill-goldi="1"] button:has(.goldi-avatar__eyes--blink),
-      html[data-milkweed-kill-goldi="1"] svg[aria-label="Goldi" i],
-      html[data-milkweed-kill-goldi="1"] button:has(svg[aria-label="Goldi" i]),
+      html[data-milkweed-kill-goldi="1"] svg[aria-label*="Goldi" i],
+      html[data-milkweed-kill-goldi="1"] svg[name="goldi-face"],
+      html[data-milkweed-kill-goldi="1"] button:has(svg[aria-label*="Goldi" i]),
+      html[data-milkweed-kill-goldi="1"] button:has(svg[name="goldi-face"]),
+      html[data-milkweed-kill-goldi="1"] button:has([style*="--sparkle-entrance-delay"]),
+      html[data-milkweed-kill-goldi="1"] button:has([class*="transform-sparkle"]),
+      html[data-milkweed-kill-goldi="1"] button:has(.ease-sparkle),
       html[data-milkweed-kill-goldi="1"] div[style*="--goldi-drawer-width"],
       html[data-milkweed-kill-goldi="1"] div[aria-hidden="true"][style*="2147483646"],
+      html[data-milkweed-kill-goldi="1"] [data-resize-handle][aria-label*="assistant" i],
+      html[data-milkweed-kill-goldi="1"] [data-resize-handle][aria-label*="goldi" i],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="panel-resize-handle"][aria-label*="assistant" i],
+      html[data-milkweed-kill-goldi="1"] [data-external-id="panel-resize-handle"][aria-label*="goldi" i],
       html[data-milkweed-kill-goldi="1"] button[aria-label="Open assistant"],
       html[data-milkweed-kill-goldi="1"] button[title="Open assistant"],
       html[data-milkweed-kill-goldi="1"] button[title="Open Monarch assistant"],
       html[data-milkweed-kill-goldi="1"] button[aria-label="Open Monarch assistant"],
       html[data-milkweed-kill-goldi="1"] button[aria-label="Restore AI Assistant"],
+      html[data-milkweed-kill-goldi="1"] button[aria-label*="assistant" i],
+      html[data-milkweed-kill-goldi="1"] button[title*="assistant" i],
       html[data-milkweed-kill-goldi="1"] button[aria-label*="Goldi" i],
-      html[data-milkweed-kill-goldi="1"] [data-external-id="insights-button"],
+      html[data-milkweed-kill-goldi="1"] button[title*="Goldi" i],
       html[data-milkweed-kill-goldi="1"] button[aria-label="Ask AI Assistant"],
+      html[data-milkweed-kill-goldi="1"] button[aria-label*="Ask AI" i],
+      html[data-milkweed-kill-goldi="1"] button[aria-label*="Monarch AI" i],
+      html[data-milkweed-kill-goldi="1"] button[aria-label*="AI insight" i],
+      html[data-milkweed-kill-goldi="1"] button[aria-label*="Explain with AI" i],
       html[data-milkweed-kill-goldi="1"] button[aria-label^="Ask Goldi" i],
       html[data-milkweed-kill-goldi="1"] a[href="/assistant"],
       html[data-milkweed-kill-goldi="1"] a[href^="/assistant/"],
+      html[data-milkweed-kill-goldi="1"] a[href^="/assistant?"],
+      html[data-milkweed-kill-goldi="1"] a[href="/assistant-arena"],
+      html[data-milkweed-kill-goldi="1"] a[href^="/assistant-arena/"],
       html[data-milkweed-kill-goldi="1"] li:has(> a[href="/assistant"]),
+      html[data-milkweed-kill-goldi="1"] li:has(> a[href^="/assistant/"]),
+      html[data-milkweed-kill-goldi="1"] li:has(> a[href="/assistant-arena"]),
       html[data-milkweed-kill-goldi="1"] button[aria-label="Toggle Goldi"],
       html[data-milkweed-kill-goldi="1"] button[aria-label="Toggle Assistant"],
       html[data-milkweed-kill-goldi="1"] button[aria-label="Toggle Assistant panel"],
+      html[data-milkweed-kill-goldi="1"] [data-shell-panel]:has([data-story-assistant]),
       html[data-milkweed-kill-goldi="1"] [data-shell-panel]:has([data-goldi-anchor]),
       html[data-milkweed-kill-goldi="1"] [data-shell-panel]:has([data-external-id^="assistant-"]),
+      html[data-milkweed-kill-goldi="1"] [data-shell-panel]:has([data-testid^="assistant-"]),
+      html[data-milkweed-kill-goldi="1"] div[style*="width"]:has(+ [data-shell-panel]:has([data-story-assistant])),
       html[data-milkweed-kill-goldi="1"] div[style*="width"]:has(+ [data-shell-panel]:has([data-goldi-anchor])),
       html[data-milkweed-kill-goldi="1"] div[style*="width"]:has(+ [data-shell-panel]:has([data-external-id^="assistant-"])),
       html[data-milkweed-kill-goldi="1"] [data-external-id="assistant-header"],
@@ -1558,10 +2026,7 @@
       html[data-milkweed-kill-goldi="1"] [data-external-id="assistant-disabled-state"],
       html[data-milkweed-kill-goldi="1"] [data-external-id="persistent-assistant-prompt"],
       html[data-milkweed-kill-goldi="1"] [data-external-id="persistent-assistant-opt-in-modal"],
-      html[data-milkweed-kill-goldi="1"] [data-external-id="transaction-explain-modal"],
-      html[data-milkweed-kill-goldi="1"] [data-goldi-anchor],
       html[data-milkweed-kill-goldi="1"] [data-external-id="assistant-handoff-item"],
-      html[data-milkweed-kill-goldi="1"] [data-assistant-handoff],
       html[data-milkweed-kill-goldi="1"] [data-testid="assistant-handoff-goldi"] {
         display: none !important;
       }
@@ -2022,6 +2487,296 @@
       .mw-cust-fallback-switch[aria-checked="true"] .mw-cust-fallback-thumb {
         transform: translateX(18px);
       }
+
+      /* Bottom-left Milkweed Settings button (replaces "Invite a friend" with same Monarch orange) */
+      [${HIDDEN_INVITE_ATTR}="1"] {
+        display: none !important;
+      }
+      #${SIDEBAR_NAV_HOST_ID} {
+        display: flex;
+        width: 100%;
+        box-sizing: border-box;
+        container-type: inline-size;
+      }
+      #${SIDEBAR_SETTINGS_BTN_ID} {
+        anchor-name: --mw-sidebar-settings-btn;
+        display: flex;
+        align-items: center;
+        justify-content: flex-start;
+        gap: var(--mw-invite-gap, 10px);
+        width: 100%;
+        min-block-size: var(--mw-invite-min-h, 36px);
+        min-inline-size: 28px;
+        padding: var(--mw-invite-pad, 8px 12px);
+        border-radius: var(--mw-invite-radius, 8px);
+        border: var(--mw-invite-border, 1px solid transparent);
+        background: var(--mw-invite-bg, transparent);
+        color: var(--mw-invite-fg, #ff692d);
+        font-family: inherit;
+        font-size: var(--mw-invite-font-size, 14px);
+        font-weight: var(--mw-invite-font-weight, 500);
+        line-height: 1.3;
+        text-align: left;
+        cursor: pointer;
+        box-sizing: border-box;
+        transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+      }
+      #${SIDEBAR_SETTINGS_BTN_ID}:hover,
+      #${SIDEBAR_SETTINGS_BTN_ID}[aria-expanded="true"] {
+        background: var(--mw-invite-hover-bg, rgba(255, 105, 45, 0.12));
+      }
+      #${SIDEBAR_SETTINGS_BTN_ID}:focus-visible {
+        outline: 2px solid var(--mw-nav-orange, #ff692d);
+        outline-offset: 2px;
+      }
+      #${SIDEBAR_SETTINGS_BTN_ID} .mw-sidebar-btn-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        color: inherit;
+      }
+      #${SIDEBAR_SETTINGS_BTN_ID} .mw-sidebar-btn-label {
+        flex: 1 1 auto;
+        min-inline-size: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #${SIDEBAR_SETTINGS_BTN_ID} .mw-sidebar-btn-chevron {
+        display: inline-flex;
+        align-items: center;
+        flex-shrink: 0;
+        opacity: 0.75;
+        transition: transform 140ms ease;
+      }
+      #${SIDEBAR_SETTINGS_BTN_ID}[aria-expanded="true"] .mw-sidebar-btn-chevron {
+        transform: rotate(180deg);
+      }
+      #${SIDEBAR_NAV_HOST_ID}[data-mw-collapsed="1"] #${SIDEBAR_SETTINGS_BTN_ID} {
+        justify-content: center;
+        padding-inline: 6px;
+      }
+      #${SIDEBAR_NAV_HOST_ID}[data-mw-collapsed="1"] .mw-sidebar-btn-label,
+      #${SIDEBAR_NAV_HOST_ID}[data-mw-collapsed="1"] .mw-sidebar-btn-chevron {
+        position: absolute !important;
+        clip-path: inset(50%) !important;
+        overflow: hidden !important;
+        width: 1px !important;
+        height: 1px !important;
+        white-space: nowrap !important;
+      }
+      @container (inline-size < 92px) {
+        #${SIDEBAR_SETTINGS_BTN_ID} {
+          justify-content: center;
+          padding-inline: 6px;
+        }
+        #${SIDEBAR_SETTINGS_BTN_ID} .mw-sidebar-btn-label,
+        #${SIDEBAR_SETTINGS_BTN_ID} .mw-sidebar-btn-chevron {
+          position: absolute !important;
+          clip-path: inset(50%) !important;
+          overflow: hidden !important;
+          width: 1px !important;
+          height: 1px !important;
+          white-space: nowrap !important;
+        }
+      }
+
+      #${SIDEBAR_SETTINGS_POPOVER_ID} {
+        width: 292px;
+        max-width: calc(100vw - 20px);
+        max-height: min(460px, calc(100dvh - 24px));
+        overflow-y: auto;
+        padding: 12px;
+        border-radius: 12px;
+        box-sizing: border-box;
+        box-shadow: 0 14px 34px rgba(0, 0, 0, 0.36), 0 2px 8px rgba(0, 0, 0, 0.18);
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID}:not([popover]) {
+        position: fixed;
+        inset: auto;
+        margin: 0;
+        z-index: 2147483646;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID}[popover]:not(:is(:popover-open, .\:popover-open)) {
+        display: none;
+      }
+      @supports (anchor-name: --mw-a) and (position-area: block-start) {
+        #${SIDEBAR_SETTINGS_POPOVER_ID}[popover] {
+          position-anchor: --mw-sidebar-settings-btn;
+          inset: auto;
+          margin: 0;
+          margin-block: 6px;
+          position-area: block-start span-inline-end;
+          position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+        }
+      }
+      @supports not ((anchor-name: --mw-a) and (position-area: block-start)) {
+        #${SIDEBAR_SETTINGS_POPOVER_ID}[popover] {
+          position: fixed;
+          inset: auto;
+          margin: 0;
+        }
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID}[hidden] {
+        display: none !important;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding-bottom: 9px;
+        margin-bottom: 8px;
+        border-bottom: 1px solid var(--mw-sb-divider, rgba(255, 255, 255, 0.08));
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-brand {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-inline-size: 0;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-title {
+        font-size: 14px;
+        font-weight: 600;
+        line-height: 1.2;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-ver {
+        font-size: 11.5px;
+        font-style: italic;
+        opacity: 0.72;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-open-link {
+        min-block-size: 26px;
+        min-inline-size: 24px;
+        padding: 3px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--mw-sb-btn-border, rgba(255, 255, 255, 0.16));
+        background: transparent;
+        color: var(--mw-nav-orange, #ff692d);
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-open-link:hover {
+        background: var(--mw-nav-orange-soft, rgba(255, 105, 45, 0.12));
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-section-label {
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        opacity: 0.68;
+        margin: 8px 0 4px 0;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        min-block-size: 32px;
+        padding: 3px 0;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-row-label {
+        font-size: 13px;
+        font-weight: 450;
+        line-height: 1.3;
+        min-inline-size: 0;
+        flex: 1;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-switch {
+        position: relative;
+        width: 38px;
+        height: 22px;
+        min-inline-size: 38px;
+        min-block-size: 24px;
+        padding: 0;
+        border: 0;
+        border-radius: 999px;
+        background: var(--mw-sb-switch-off, rgba(128, 128, 128, 0.35));
+        cursor: pointer;
+        flex-shrink: 0;
+        display: inline-flex;
+        align-items: center;
+        background-clip: content-box;
+        transition: background-color 140ms ease;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-switch[aria-checked="true"] {
+        background-color: var(--mw-nav-orange, #ff692d);
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-switch-thumb {
+        width: 16px;
+        height: 16px;
+        margin-left: 3px;
+        border-radius: 999px;
+        background: #ffffff;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+        transition: transform 140ms ease;
+        pointer-events: none;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-switch[aria-checked="true"] .mw-sb-switch-thumb {
+        transform: translateX(16px);
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-select {
+        min-block-size: 28px;
+        min-inline-size: 112px;
+        padding: 3px 8px;
+        border-radius: 7px;
+        border: 1px solid var(--mw-sb-btn-border, rgba(255, 255, 255, 0.16));
+        background: var(--mw-sb-input-bg, transparent);
+        color: inherit;
+        font-family: inherit;
+        font-size: 12.5px;
+        cursor: pointer;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-footer {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px solid var(--mw-sb-divider, rgba(255, 255, 255, 0.08));
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-primary-btn {
+        flex: 1;
+        min-block-size: 32px;
+        min-inline-size: 24px;
+        padding: 6px 12px;
+        border-radius: 8px;
+        border: 0;
+        background: var(--mw-nav-orange, #ff692d);
+        color: #ffffff;
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: filter 120ms ease;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-primary-btn:hover {
+        filter: brightness(0.93);
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-secondary-btn {
+        min-block-size: 32px;
+        min-inline-size: 24px;
+        padding: 6px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--mw-sb-btn-border, rgba(255, 255, 255, 0.16));
+        background: transparent;
+        color: inherit;
+        font-family: inherit;
+        font-size: 12.5px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} .mw-sb-secondary-btn:hover {
+        background: var(--mw-sb-hover-bg, rgba(255, 255, 255, 0.06));
+      }
+      #${SIDEBAR_SETTINGS_POPOVER_ID} :is(button, select):focus-visible {
+        outline: 2px solid var(--mw-nav-orange, #ff692d);
+        outline-offset: 2px;
+      }
     `;
     if (isNew) {
       (document.head || document.documentElement).appendChild(style);
@@ -2053,18 +2808,29 @@
     return spendingLink?.getAttribute("href") || "/cash-flow";
   }
 
-  function navigateSpa(href) {
+  function navigateSpa(href, { replace = false } = {}) {
     if (!href) return;
     try {
-      window.history.pushState({}, "", href);
+      if (replace && typeof window.history?.replaceState === "function") {
+        window.history.replaceState({}, "", href);
+      } else {
+        window.history.pushState({}, "", href);
+      }
       window.dispatchEvent(new PopStateEvent("popstate"));
     } catch (_) {
-      window.location.assign(href);
+      if (replace && typeof window.location?.replace === "function") {
+        window.location.replace(href);
+      } else {
+        window.location.assign(href);
+      }
     }
   }
 
   function createSvgEl(tag, attrs = {}) {
-    const el = document.createElementNS(SVG_NS, tag);
+    const el =
+      typeof document.createElementNS === "function"
+        ? document.createElementNS(SVG_NS, tag)
+        : document.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) {
       if (v !== undefined && v !== null) {
         el.setAttribute(k, String(v));
@@ -2425,6 +3191,7 @@
   }
 
   function unmountPulldownCard() {
+    widget.fetchGen += 1;
     closeExpandedChartDialog();
     if (widget.expandedResizeObserver) {
       widget.expandedResizeObserver.disconnect();
@@ -2435,6 +3202,11 @@
       widget.resizeObserver.disconnect();
       widget.resizeObserver = null;
     }
+    if (spendingCardObserver) {
+      spendingCardObserver.disconnect();
+      spendingCardObserver = null;
+    }
+    observedSpendingEl = null;
     widget.modeMenuOpen = false;
     widget.compareMenuOpen = false;
     widget.openMenuHost = null;
@@ -2698,10 +3470,16 @@
     modePopover.appendChild(modeMenuInner);
     wireMenuKeyboardNavigation(modePopover, modeMenuInner, modeBtn, hostEl, "mode");
 
+    let modeWasOpenOnPointerDown = false;
+    modeBtn.addEventListener("pointerdown", () => {
+      modeWasOpenOnPointerDown = Boolean(widget.modeMenuOpen && widget.openMenuHost === hostEl);
+    });
     modeBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       const keyboardOpen = e.detail === 0;
-      if (widget.modeMenuOpen && widget.openMenuHost === hostEl) {
+      const shouldClose = modeWasOpenOnPointerDown || (widget.modeMenuOpen && widget.openMenuHost === hostEl);
+      modeWasOpenOnPointerDown = false;
+      if (shouldClose) {
         closeMenus({ restoreFocusTo: keyboardOpen ? "mode" : null });
       } else {
         openModeMenu(hostEl, { focusFirst: keyboardOpen });
@@ -2882,10 +3660,16 @@
     comparePopover.appendChild(compareMenuInner);
     wireMenuKeyboardNavigation(comparePopover, compareMenuInner, menuBtn, hostEl, "compare");
 
+    let compareWasOpenOnPointerDown = false;
+    menuBtn.addEventListener("pointerdown", () => {
+      compareWasOpenOnPointerDown = Boolean(widget.compareMenuOpen && widget.openMenuHost === hostEl);
+    });
     menuBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       const keyboardOpen = e.detail === 0;
-      if (widget.compareMenuOpen && widget.openMenuHost === hostEl) {
+      const shouldClose = compareWasOpenOnPointerDown || (widget.compareMenuOpen && widget.openMenuHost === hostEl);
+      compareWasOpenOnPointerDown = false;
+      if (shouldClose) {
         closeMenus({ restoreFocusTo: keyboardOpen ? "compare" : null });
       } else {
         openCompareMenu(hostEl, { focusFirst: keyboardOpen });
@@ -3131,7 +3915,7 @@
           });
 
     if (dialog && dialog.open) {
-      renderChartSurface(dialog, { isExpanded: true });
+      renderChartSurface(dialog, { isExpanded: true, preserveDomScroll: false });
     }
   }
 
@@ -3274,7 +4058,11 @@
     }
     card.style.marginTop = "0px";
 
-    if (!widget.resizeObserver && typeof ResizeObserver === "function") {
+    if ((isNew || !widget.resizeObserver) && typeof ResizeObserver === "function") {
+      if (widget.resizeObserver) {
+        widget.resizeObserver.disconnect();
+        widget.resizeObserver = null;
+      }
       const stage = card.querySelector(".mw-earn-chart-stage");
       if (stage) {
         widget.resizeObserver = new ResizeObserver(() => {
@@ -3321,7 +4109,7 @@
     return points.filter((_, idx) => idx % stride === 0 || idx === points.length - 1);
   }
 
-  function renderChartSurface(hostEl, { isExpanded = false } = {}) {
+  function renderChartSurface(hostEl, { isExpanded = false, preserveDomScroll = true } = {}) {
     if (!hostEl) return;
     const refCard = findSpendingCard() || findAnyReferenceWidgetCard();
     applySurfaceChromeStyles(hostEl, refCard, { isExpanded });
@@ -3332,9 +4120,10 @@
     const legend = hostEl.querySelector(".mw-earn-legend");
     if (!stage || !tooltip || !legend) return;
 
-    const existingScroller = isExpanded
-      ? stage.querySelector(".mw-chart-scroll-viewport")
-      : null;
+    const existingScroller =
+      isExpanded && preserveDomScroll
+        ? stage.querySelector(".mw-chart-scroll-viewport")
+        : null;
     if (existingScroller) {
       widget.expandedScrollLeft = existingScroller.scrollLeft;
     }
@@ -3393,11 +4182,16 @@
       : 202;
 
     let maxVal = 0;
+    let minVal = 0;
     for (const pt of data) {
       if (!isEvs) {
-        if (typeof pt.balance === "number" && pt.balance > maxVal) maxVal = pt.balance;
-        if (typeof pt.previousBalance === "number" && pt.previousBalance > maxVal) {
-          maxVal = pt.previousBalance;
+        if (typeof pt.balance === "number") {
+          if (pt.balance > maxVal) maxVal = pt.balance;
+          if (pt.balance < minVal) minVal = pt.balance;
+        }
+        if (typeof pt.previousBalance === "number") {
+          if (pt.previousBalance > maxVal) maxVal = pt.previousBalance;
+          if (pt.previousBalance < minVal) minVal = pt.previousBalance;
         }
       } else {
         for (const k of [
@@ -3417,7 +4211,7 @@
 
     const yTicks = isEvs
       ? computeNiceSymmetricYAxisTicks(maxVal)
-      : computeNiceYAxisTicks(maxVal);
+      : computeNiceYAxisTicks(maxVal, minVal);
     const yMin = yTicks[0];
     const yMax = yTicks[yTicks.length - 1] || 1000;
     const ySpan = Math.max(1, yMax - yMin);
@@ -3816,7 +4610,7 @@
           tooltip,
           `+Earning (${meta.tooltipCurrentPeriodLabel})`,
           typeof point.earningBalance === "number"
-            ? `+${formatCurrencyFull(point.earningBalance)}`
+            ? formatSignedCurrencyFull(point.earningBalance)
             : "-",
           palette.earningColor
         );
@@ -3824,7 +4618,7 @@
           tooltip,
           `-Spending (${meta.tooltipCurrentPeriodLabel})`,
           typeof point.spendingBalance === "number"
-            ? `-${formatCurrencyFull(point.spendingBalance)}`
+            ? formatSignedCurrencyFull(-point.spendingBalance)
             : "-",
           palette.spendingColor
         );
@@ -4091,20 +4885,23 @@
 
       const currentByDay = await fetchDailyCashFlowWindow(
         windows.current.startDate,
-        windows.current.endDate
+        windows.current.endDate,
+        gen
       );
       if (gen !== widget.fetchGen) return;
       const previousYearByDay = windows.previousYear
         ? await fetchDailyCashFlowWindow(
             windows.previousYear.startDate,
-            windows.previousYear.endDate
+            windows.previousYear.endDate,
+            gen
           )
         : [];
       if (gen !== widget.fetchGen) return;
       const averageMonthByDay = windows.averageMonth
         ? await fetchDailyCashFlowWindow(
             windows.averageMonth.startDate,
-            windows.averageMonth.endDate
+            windows.averageMonth.endDate,
+            gen
           )
         : [];
 
@@ -4355,12 +5152,18 @@
   }
 
   function readAccountsSpanMeta() {
-    if (lastAccountsSpan) return lastAccountsSpan;
+    const curPath = String(window.location?.pathname || "");
+    if (lastAccountsSpan) {
+      if (!lastAccountsSpan.pathname || lastAccountsSpan.pathname === curPath) {
+        return lastAccountsSpan;
+      }
+      lastAccountsSpan = null;
+    }
     try {
       const raw = document.documentElement?.getAttribute?.("data-milkweed-accounts-span");
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object") {
+        if (parsed && typeof parsed === "object" && (!parsed.pathname || parsed.pathname === curPath)) {
           lastAccountsSpan = parsed;
           return parsed;
         }
@@ -4532,10 +5335,13 @@
     const spanMeta = readAccountsSpanMeta();
     const activeBadges = new Set();
 
-    const candidates = document.body.querySelectorAll?.("span, div, p") || [];
+    const scopeRoot = document.querySelector?.("main") || document.body;
+    const candidates = scopeRoot.querySelectorAll?.("span, div, p") || [];
     for (let i = 0; i < candidates.length; i++) {
       const el = candidates[i];
       if (!el || isInsideMilkweedUi(el)) continue;
+      const rawLen = String(el.textContent || "").length;
+      if (rawLen === 0 || rawLen > 260) continue;
       if (el.closest?.('button, select, option, [role="option"], [role="menuitem"], [role="listbox"], svg')) {
         continue;
       }
@@ -4624,6 +5430,696 @@
     });
   }
 
+  function isOnRetailSyncRoute() {
+    const path = String(window.location?.pathname || "");
+    return path === "/transactions/retail-sync" || path.startsWith("/transactions/retail-sync/");
+  }
+
+  // --- Bottom-Left Sidebar Milkweed Settings Menu (Replaces "Invite a friend") ---
+
+  function parseCssRgba(colorStr) {
+    const s = String(colorStr || "").trim();
+    if (!s) return null;
+    const hex = /^#([0-9a-f]{6})$/i.exec(s);
+    if (hex) {
+      return {
+        r: Number.parseInt(hex[1].slice(0, 2), 16),
+        g: Number.parseInt(hex[1].slice(2, 4), 16),
+        b: Number.parseInt(hex[1].slice(4, 6), 16),
+        a: 1,
+      };
+    }
+    const rgb = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*[,/]\s*([0-9.]+))?\s*\)/i.exec(s);
+    if (rgb) {
+      return {
+        r: Number(rgb[1]),
+        g: Number(rgb[2]),
+        b: Number(rgb[3]),
+        a: rgb[4] !== undefined ? Number(rgb[4]) : 1,
+      };
+    }
+    return null;
+  }
+
+  function isInviteOrangeColor(colorStr) {
+    const c = parseCssRgba(colorStr);
+    if (!c || c.a <= 0.02) return false;
+    return c.r >= 180 && c.g >= 48 && c.g <= 178 && c.b <= 125 && c.r - c.g >= 42 && c.r - c.b >= 90;
+  }
+
+  function formatOrangeSoftTint(colorStr, alpha = 0.12) {
+    const c = parseCssRgba(colorStr);
+    if (!c) return `rgba(255, 105, 45, ${alpha})`;
+    return `rgba(${c.r}, ${c.g}, ${c.b}, ${alpha})`;
+  }
+
+  function findSidebarInviteElement() {
+    const alreadyHidden = document.querySelector?.(`[${HIDDEN_INVITE_ATTR}="1"]`);
+    if (alreadyHidden && alreadyHidden.isConnected !== false) {
+      return alreadyHidden;
+    }
+    const candidates = document.querySelectorAll?.('a, button, [role="button"]') || [];
+    for (const el of candidates) {
+      if (!el || isInsideMilkweedUi(el)) continue;
+      if (el.closest?.('main, [role="dialog"], header')) continue;
+
+      const href = String(el.getAttribute?.("href") || "");
+      const aria = String(el.getAttribute?.("aria-label") || el.getAttribute?.("title") || "");
+      const extId = String(el.getAttribute?.("data-external-id") || el.getAttribute?.("data-testid") || "");
+      const txt = String(el.textContent || "").replace(/\s+/g, " ").trim();
+
+      const matchesInviteText =
+        /^(?:invite\s+(?:a\s+)?friends?|refer\s+(?:a\s+)?friends?)(?:\b|\s|·)/i.test(txt) ||
+        /\binvite\s+(?:a\s+)?friends?\b|\brefer\s+(?:a\s+)?friends?\b/i.test(aria) ||
+        /(?:^|[-_])(?:invite[-_]?a?[-_]?friend|referrals?[-_]?nav|nav[-_]?referrals?)(?:$|[-_])/i.test(extId);
+      const matchesReferralHref = /^\/(?:settings\/)?referrals(?:\/|[?#]|$)/i.test(href);
+
+      if (!matchesInviteText && !matchesReferralHref) continue;
+
+      const inNavOrAside = Boolean(el.closest?.("nav, aside, [data-sidebar], [data-rail]"));
+      let inLeftColumn = inNavOrAside;
+      if (!inLeftColumn && typeof el.getBoundingClientRect === "function") {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.left < 300) {
+          inLeftColumn = true;
+        }
+      }
+      if (!inLeftColumn) continue;
+      return el;
+    }
+    return null;
+  }
+
+  function findFallbackLeftSidebarFooter() {
+    const navs = document.querySelectorAll?.("nav, aside") || [];
+    for (const nav of navs) {
+      if (!nav || nav.closest?.('main, [role="dialog"], header')) continue;
+      if (typeof nav.getBoundingClientRect === "function") {
+        const r = nav.getBoundingClientRect();
+        if (r.width > 0 && r.left >= 260) continue;
+      }
+      const hasPrimaryLinks = Boolean(
+        nav.querySelector?.('a[href="/dashboard"], a[href="/accounts"], a[href="/transactions"]')
+      );
+      if (hasPrimaryLinks) return nav;
+    }
+    return null;
+  }
+
+  function sampleInviteVisuals(inviteEl, dark) {
+    const themeKey = dark ? "dark" : "light";
+    if (sidebarSettings.sampledByTheme[themeKey]) {
+      return sidebarSettings.sampledByTheme[themeKey];
+    }
+
+    const rootStyle = document.documentElement ? window.getComputedStyle?.(document.documentElement) : null;
+    const brandVar =
+      rootStyle?.getPropertyValue?.("--content-brand")?.trim() ||
+      rootStyle?.getPropertyValue?.("--color-content-brand")?.trim() ||
+      rootStyle?.getPropertyValue?.("--chart-fill-orange")?.trim() ||
+      "";
+    const defaultOrange = isInviteOrangeColor(brandVar)
+      ? brandVar
+      : widget.sampledNativeOrange || (dark ? "#ff692d" : "#f25f22");
+
+    const visuals = {
+      orangeColor: defaultOrange,
+      fgColor: defaultOrange,
+      bgColor: "transparent",
+      hoverBg: formatOrangeSoftTint(defaultOrange, dark ? 0.14 : 0.1),
+      border: "1px solid transparent",
+      radius: "8px",
+      padding: "8px 12px",
+      minHeight: "36px",
+      fontSize: "14px",
+      fontWeight: "500",
+      gap: "10px",
+    };
+
+    if (!inviteEl || inviteEl.getAttribute?.(HIDDEN_INVITE_ATTR) === "1") {
+      return visuals;
+    }
+
+    try {
+      const cs = window.getComputedStyle?.(inviteEl);
+      if (cs) {
+        if (cs.borderRadius && cs.borderRadius !== "0px") visuals.radius = cs.borderRadius;
+        if (cs.padding && cs.padding !== "0px") visuals.padding = cs.padding;
+        if (cs.fontSize) visuals.fontSize = cs.fontSize;
+        if (cs.fontWeight) visuals.fontWeight = cs.fontWeight;
+        if (cs.gap && cs.gap !== "normal" && cs.gap !== "0px") visuals.gap = cs.gap;
+        if (cs.minHeight && cs.minHeight !== "0px" && cs.minHeight !== "auto") {
+          visuals.minHeight = cs.minHeight;
+        } else if (cs.height && cs.height !== "0px" && cs.height !== "auto") {
+          visuals.minHeight = cs.height;
+        }
+
+        let detectedOrange = "";
+        const bgRgba = parseCssRgba(cs.backgroundColor);
+        const hasVisibleBg = Boolean(bgRgba && bgRgba.a > 0.04);
+
+        const nodesToProbe = [
+          inviteEl,
+          ...(inviteEl.querySelectorAll?.("svg, path, span, div") || []),
+        ];
+        for (const n of nodesToProbe) {
+          const ncs = n === inviteEl ? cs : window.getComputedStyle?.(n);
+          for (const candidate of [
+            ncs?.color,
+            ncs?.fill,
+            ncs?.stroke,
+            n.getAttribute?.("fill"),
+            n.getAttribute?.("stroke"),
+          ]) {
+            if (isInviteOrangeColor(candidate)) {
+              detectedOrange = String(candidate).trim();
+              break;
+            }
+          }
+          if (detectedOrange) break;
+        }
+
+        if (hasVisibleBg && isInviteOrangeColor(cs.backgroundColor)) {
+          if (bgRgba.a >= 0.5) {
+            visuals.orangeColor = cs.backgroundColor;
+            visuals.bgColor = cs.backgroundColor;
+            visuals.fgColor = cs.color || "#ffffff";
+            visuals.hoverBg = cs.backgroundColor;
+          } else {
+            visuals.orangeColor = detectedOrange || defaultOrange;
+            visuals.bgColor = cs.backgroundColor;
+            visuals.fgColor = detectedOrange || defaultOrange;
+            visuals.hoverBg = formatOrangeSoftTint(visuals.orangeColor, dark ? 0.2 : 0.16);
+          }
+        } else if (detectedOrange) {
+          visuals.orangeColor = detectedOrange;
+          visuals.fgColor = detectedOrange;
+          visuals.hoverBg = formatOrangeSoftTint(detectedOrange, dark ? 0.14 : 0.1);
+        }
+
+        if (cs.borderTopWidth && cs.borderTopWidth !== "0px" && cs.borderTopStyle !== "none") {
+          visuals.border = `${cs.borderTopWidth} ${cs.borderTopStyle} ${cs.borderTopColor}`;
+        }
+      }
+      sidebarSettings.sampledByTheme[themeKey] = visuals;
+    } catch (_) {}
+
+    return visuals;
+  }
+
+  function createMilkweedBotanicalIconSvg(size = 18) {
+    const svg = createSvgEl("svg", {
+      width: String(size),
+      height: String(size),
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.85",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    });
+    // Stem
+    svg.appendChild(createSvgEl("path", { d: "M12 21V7.5" }));
+    // Opposite lower milkweed leaves
+    svg.appendChild(createSvgEl("path", { d: "M12 17.5C8 17.5 5 14.8 4.5 11.2C8.1 11.2 11.1 13.8 12 17.5Z" }));
+    svg.appendChild(createSvgEl("path", { d: "M12 15.5C16 15.5 19 12.8 19.5 9.2C15.9 9.2 12.9 11.8 12 15.5Z" }));
+    // Crown umbel florets
+    svg.appendChild(createSvgEl("circle", { cx: "12", cy: "4.5", r: "1.35", fill: "currentColor", stroke: "none" }));
+    svg.appendChild(createSvgEl("circle", { cx: "8.4", cy: "6.2", r: "1.2", fill: "currentColor", stroke: "none" }));
+    svg.appendChild(createSvgEl("circle", { cx: "15.6", cy: "6.2", r: "1.2", fill: "currentColor", stroke: "none" }));
+    return svg;
+  }
+
+  function createChevronUpIconSvg() {
+    const svg = createSvgEl("svg", {
+      width: "14",
+      height: "14",
+      viewBox: "0 0 20 20",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.8",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    });
+    svg.appendChild(createSvgEl("path", { d: "M5.5 12.5L10 8l4.5 4.5" }));
+    return svg;
+  }
+
+  function persistExtensionStoragePatch(patch) {
+    try {
+      browserAPI?.storage?.local?.set?.(patch)?.catch?.(() => {});
+    } catch (_) {}
+  }
+
+  function positionSidebarSettingsPopover(btn, popover) {
+    if (!btn || !popover) return;
+    if (supportsNativePopover(popover) && supportsCssAnchorPositioning()) {
+      popover.style.left = "";
+      popover.style.top = "";
+      return;
+    }
+    const rect = btn.getBoundingClientRect?.() || { left: 12, top: 600, bottom: 636, right: 220 };
+    const popW = popover.offsetWidth || 292;
+    const popH = popover.offsetHeight || 350;
+    const winW = window.innerWidth || 1280;
+    const winH = window.innerHeight || 800;
+    const margin = 10;
+    const gap = 8;
+
+    let left = Math.max(margin, rect.left);
+    if (left + popW > winW - margin) {
+      left = Math.max(margin, winW - popW - margin);
+    }
+
+    let top = rect.top - gap - popH;
+    if (top < margin && rect.bottom + gap + popH <= winH - margin) {
+      top = rect.bottom + gap;
+    } else if (top < margin) {
+      top = margin;
+    }
+
+    popover.style.left = `${Math.round(left)}px`;
+    popover.style.top = `${Math.round(top)}px`;
+  }
+
+  function closeSidebarSettingsMenu({ restoreFocus = false } = {}) {
+    const btn = document.getElementById(SIDEBAR_SETTINGS_BTN_ID);
+    const popover = document.getElementById(SIDEBAR_SETTINGS_POPOVER_ID);
+    sidebarSettings.open = false;
+    if (btn) btn.setAttribute("aria-expanded", "false");
+    if (popover) hideMenuOverlay(popover);
+    if (restoreFocus && btn && typeof btn.focus === "function") {
+      btn.focus();
+    }
+  }
+
+  function openSidebarSettingsMenu() {
+    const btn = document.getElementById(SIDEBAR_SETTINGS_BTN_ID);
+    const popover = ensureSidebarSettingsPopover();
+    if (!btn || !popover) return;
+    closeMenus();
+    refreshSidebarSettingsControls();
+    sidebarSettings.open = true;
+    btn.setAttribute("aria-expanded", "true");
+    popover.removeAttribute("hidden");
+    popover.hidden = false;
+    if (supportsNativePopover(popover)) {
+      if (!isMenuPopoverOpen(popover)) {
+        try {
+          popover.showPopover({ source: btn });
+        } catch (_) {
+          try {
+            popover.showPopover();
+          } catch (_err) {}
+        }
+      }
+    }
+    positionSidebarSettingsPopover(btn, popover);
+    const firstControl = popover.querySelector?.("button, select");
+    firstControl?.focus?.();
+  }
+
+  function refreshSidebarSettingsControls() {
+    const popover = document.getElementById(SIDEBAR_SETTINGS_POPOVER_ID);
+    if (!popover) return;
+    const swKill = popover.querySelector?.('[data-mw-sb-switch="killGoldi"]');
+    if (swKill) swKill.setAttribute("aria-checked", prefs.killGoldi ? "true" : "false");
+
+    const swEvs = popover.querySelector?.('[data-mw-sb-switch="enableEvsChart"]');
+    if (swEvs) swEvs.setAttribute("aria-checked", prefs.enableEvsChart ? "true" : "false");
+
+    const swAuto = popover.querySelector?.('[data-mw-sb-switch="autoSyncTier1"]');
+    if (swAuto) swAuto.setAttribute("aria-checked", sidebarSettings.autoSyncTier1 ? "true" : "false");
+
+    const selLookback = popover.querySelector?.("#mw-sidebar-lookback");
+    if (selLookback) selLookback.value = String(sidebarSettings.lookbackDays || 60);
+
+    const selTol = popover.querySelector?.("#mw-sidebar-tolerance");
+    if (selTol) selTol.value = Number(sidebarSettings.tolerance ?? 0.01).toFixed(2);
+
+    const selSplit = popover.querySelector?.("#mw-sidebar-split-mode");
+    if (selSplit) selSplit.value = String(sidebarSettings.splitMode || "split");
+  }
+
+  function styleSidebarSettingsPopover(popover, palette, orangeColor) {
+    if (!popover) return;
+    popover.style.background = palette.menuBg;
+    popover.style.border = `1px solid ${palette.menuBorder}`;
+    popover.style.color = palette.textPrimary;
+    popover.style.fontFamily = palette.fontFamily;
+    popover.style.setProperty("--mw-nav-orange", orangeColor);
+    popover.style.setProperty("--mw-nav-orange-soft", formatOrangeSoftTint(orangeColor, palette.dark ? 0.15 : 0.1));
+    popover.style.setProperty("--mw-sb-divider", palette.divider);
+    popover.style.setProperty("--mw-sb-btn-border", palette.buttonBorder);
+    popover.style.setProperty("--mw-sb-hover-bg", palette.menuHoverBg);
+    popover.style.setProperty("--mw-sb-input-bg", palette.dark ? "#1b1b19" : "#f8f8f7");
+    popover.style.setProperty(
+      "--mw-sb-switch-off",
+      palette.dark ? "rgba(255, 255, 255, 0.22)" : "rgba(25, 25, 24, 0.22)"
+    );
+  }
+
+  function ensureSidebarSettingsPopover() {
+    let popover = document.getElementById(SIDEBAR_SETTINGS_POPOVER_ID);
+    if (popover) return popover;
+    if (!document.body) return null;
+
+    popover = document.createElement("div");
+    popover.id = SIDEBAR_SETTINGS_POPOVER_ID;
+    popover.setAttribute("role", "group");
+    popover.setAttribute("aria-label", "Milkweed settings");
+    if (typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover")) {
+      popover.setAttribute("popover", "auto");
+    } else {
+      popover.hidden = true;
+    }
+
+    popover.addEventListener("toggle", (e) => {
+      if (e?.newState === "closed") {
+        sidebarSettings.open = false;
+        const btn = document.getElementById(SIDEBAR_SETTINGS_BTN_ID);
+        if (btn) btn.setAttribute("aria-expanded", "false");
+      }
+    });
+
+    // Header
+    const head = document.createElement("div");
+    head.className = "mw-sb-head";
+
+    const brand = document.createElement("div");
+    brand.className = "mw-sb-brand";
+    const iconWrap = document.createElement("span");
+    iconWrap.style.color = "var(--mw-nav-orange, #ff692d)";
+    iconWrap.style.display = "inline-flex";
+    iconWrap.appendChild(createMilkweedBotanicalIconSvg(17));
+
+    const title = document.createElement("span");
+    title.className = "mw-sb-title";
+    title.textContent = "Milkweed";
+
+    const ver = document.createElement("span");
+    ver.className = "mw-sb-ver";
+    const manifestVer = browserAPI?.runtime?.getManifest?.()?.version || "";
+    ver.textContent = manifestVer ? `v${manifestVer}` : "";
+    brand.append(iconWrap, title, ver);
+
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "mw-sb-open-link";
+    openBtn.textContent = "Open ↗";
+    openBtn.setAttribute("aria-label", "Open ↗ full Milkweed tab");
+    openBtn.addEventListener("click", () => {
+      closeSidebarSettingsMenu();
+      try {
+        browserAPI?.runtime?.sendMessage?.({ type: "OPEN_MILKWEED_TAB", autoScan: false });
+      } catch (_) {}
+    });
+    head.append(brand, openBtn);
+
+    const makeSectionLabel = (text) => {
+      const lbl = document.createElement("div");
+      lbl.className = "mw-sb-section-label";
+      lbl.textContent = text;
+      return lbl;
+    };
+
+    const makeSwitchRow = ({ key, id, labelText, initialChecked, onToggle }) => {
+      const row = document.createElement("div");
+      row.className = "mw-sb-row";
+      const lbl = document.createElement("span");
+      lbl.id = `${id}-label`;
+      lbl.className = "mw-sb-row-label";
+      lbl.textContent = labelText;
+
+      const sw = document.createElement("button");
+      sw.type = "button";
+      sw.id = id;
+      sw.className = "mw-sb-switch";
+      sw.setAttribute("role", "switch");
+      sw.setAttribute("data-mw-sb-switch", key);
+      sw.setAttribute("aria-labelledby", `${id}-label`);
+      sw.setAttribute("aria-checked", initialChecked ? "true" : "false");
+
+      const thumb = document.createElement("span");
+      thumb.className = "mw-sb-switch-thumb";
+      sw.appendChild(thumb);
+
+      sw.addEventListener("click", () => {
+        const next = sw.getAttribute("aria-checked") !== "true";
+        sw.setAttribute("aria-checked", next ? "true" : "false");
+        onToggle(next);
+      });
+
+      row.append(lbl, sw);
+      return row;
+    };
+
+    const makeSelectRow = ({ selectId, labelText, options, currentValue, onChange }) => {
+      const row = document.createElement("div");
+      row.className = "mw-sb-row";
+      const lbl = document.createElement("label");
+      lbl.className = "mw-sb-row-label";
+      lbl.setAttribute("for", selectId);
+      lbl.textContent = labelText;
+
+      const sel = document.createElement("select");
+      sel.id = selectId;
+      sel.className = "mw-sb-select";
+      for (const optDef of options) {
+        const opt = document.createElement("option");
+        opt.value = optDef.value;
+        opt.textContent = optDef.label;
+        if (String(optDef.value) === String(currentValue)) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      sel.addEventListener("change", () => onChange(sel.value));
+      row.append(lbl, sel);
+      return row;
+    };
+
+    const monarchSec = makeSectionLabel("Monarch UI");
+    const killRow = makeSwitchRow({
+      key: "killGoldi",
+      id: "mw-sidebar-kill-goldi",
+      labelText: "Kill Goldi (disable AI)",
+      initialChecked: Boolean(prefs.killGoldi),
+      onToggle: (next) => {
+        saveLocalPrefs({ killGoldi: next }, { syncExtensionStorage: true });
+        emitMainWorldKillGoldiSync(next);
+        applyKillGoldiState();
+        refreshCustomizeToggleVisuals();
+        scheduleSync();
+      },
+    });
+    const evsRow = makeSwitchRow({
+      key: "enableEvsChart",
+      id: "mw-sidebar-evs-chart",
+      labelText: "Earning vs. Spending chart",
+      initialChecked: Boolean(prefs.enableEvsChart),
+      onToggle: (next) => {
+        saveLocalPrefs({ enableEvsChart: next }, { syncExtensionStorage: true });
+        refreshCustomizeToggleVisuals();
+        scheduleSync();
+      },
+    });
+
+    const syncSec = makeSectionLabel("Receipt Sync");
+    const autoRow = makeSwitchRow({
+      key: "autoSyncTier1",
+      id: "mw-sidebar-autosync",
+      labelText: "Auto-sync 1:1 matches",
+      initialChecked: Boolean(sidebarSettings.autoSyncTier1),
+      onToggle: (next) => {
+        sidebarSettings.autoSyncTier1 = next;
+        persistExtensionStoragePatch({ auto_sync_tier1: next });
+      },
+    });
+    const lookbackRow = makeSelectRow({
+      selectId: "mw-sidebar-lookback",
+      labelText: "Lookback",
+      currentValue: String(sidebarSettings.lookbackDays || 60),
+      options: [
+        { value: "30", label: "30 days" },
+        { value: "60", label: "60 days" },
+        { value: "90", label: "90 days" },
+        { value: "365", label: "1 year" },
+        { value: "1095", label: "3 years" },
+        { value: "1825", label: "5 years" },
+      ],
+      onChange: (val) => {
+        const num = Number.parseInt(val, 10) || 60;
+        sidebarSettings.lookbackDays = num;
+        persistExtensionStoragePatch({ lookback_days: num });
+      },
+    });
+    const tolRow = makeSelectRow({
+      selectId: "mw-sidebar-tolerance",
+      labelText: "Tolerance",
+      currentValue: Number(sidebarSettings.tolerance ?? 0.01).toFixed(2),
+      options: [
+        { value: "0.00", label: "Exact" },
+        { value: "0.01", label: "±$0.01" },
+        { value: "0.05", label: "±$0.05" },
+        { value: "0.25", label: "±$0.25" },
+      ],
+      onChange: (val) => {
+        const num = Number.parseFloat(val);
+        if (Number.isFinite(num)) {
+          sidebarSettings.tolerance = num;
+          persistExtensionStoragePatch({ tolerance: num });
+        }
+      },
+    });
+    const splitRow = makeSelectRow({
+      selectId: "mw-sidebar-split-mode",
+      labelText: "Multi-item",
+      currentValue: String(sidebarSettings.splitMode || "split"),
+      options: [
+        { value: "split", label: "Itemized splits" },
+        { value: "single", label: "Single category" },
+      ],
+      onChange: (val) => {
+        sidebarSettings.splitMode = val;
+        persistExtensionStoragePatch({ split_mode: val });
+      },
+    });
+
+    const footer = document.createElement("div");
+    footer.className = "mw-sb-footer";
+
+    const scanNowBtn = document.createElement("button");
+    scanNowBtn.type = "button";
+    scanNowBtn.className = "mw-sb-primary-btn";
+    scanNowBtn.textContent = "Scan receipts";
+    scanNowBtn.addEventListener("click", () => {
+      closeSidebarSettingsMenu();
+      if (isOnRetailSyncRoute() && window.__milkweedRetailSyncPageInstalled) {
+        window.dispatchEvent(new CustomEvent("milkweed:trigger-retail-sync-scan"));
+        return;
+      }
+      try {
+        browserAPI?.runtime?.sendMessage?.({ type: "OPEN_MILKWEED_TAB", autoScan: true });
+      } catch (_) {}
+    });
+
+    const retailersBtn = document.createElement("button");
+    retailersBtn.type = "button";
+    retailersBtn.className = "mw-sb-secondary-btn";
+    retailersBtn.textContent = "Retailers ↗";
+    retailersBtn.setAttribute("aria-label", "Retailers ↗ connections in Milkweed");
+    retailersBtn.addEventListener("click", () => {
+      closeSidebarSettingsMenu();
+      try {
+        browserAPI?.runtime?.sendMessage?.({
+          type: "OPEN_MILKWEED_TAB",
+          autoScan: false,
+          initialView: "retailers",
+        });
+      } catch (_) {}
+    });
+
+    footer.append(scanNowBtn, retailersBtn);
+    popover.append(head, monarchSec, killRow, evsRow, syncSec, autoRow, lookbackRow, tolRow, splitRow, footer);
+    document.body.appendChild(popover);
+    return popover;
+  }
+
+  function syncSidebarMilkweedMenu() {
+    ensureStylesheet();
+    const inviteEl = findSidebarInviteElement();
+    const fallbackNav = !inviteEl ? findFallbackLeftSidebarFooter() : null;
+    if (!inviteEl && !fallbackNav) return;
+
+    const refNode = inviteEl?.parentElement || fallbackNav;
+    const palette = resolveThemePalette(refNode);
+    const visuals = sampleInviteVisuals(inviteEl, palette.dark);
+
+    if (inviteEl && inviteEl.getAttribute?.(HIDDEN_INVITE_ATTR) !== "1") {
+      inviteEl.setAttribute(HIDDEN_INVITE_ATTR, "1");
+    }
+
+    let navHost = document.getElementById(SIDEBAR_NAV_HOST_ID);
+    if (!navHost) {
+      navHost = document.createElement("div");
+      navHost.id = SIDEBAR_NAV_HOST_ID;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = SIDEBAR_SETTINGS_BTN_ID;
+      btn.setAttribute("aria-expanded", "false");
+      btn.setAttribute("aria-controls", SIDEBAR_SETTINGS_POPOVER_ID);
+      btn.setAttribute("aria-label", "Milkweed settings");
+
+      const iconSpan = document.createElement("span");
+      iconSpan.className = "mw-sidebar-btn-icon";
+      iconSpan.appendChild(createMilkweedBotanicalIconSvg(18));
+
+      const labelSpan = document.createElement("span");
+      labelSpan.className = "mw-sidebar-btn-label";
+      labelSpan.textContent = "Milkweed";
+
+      const chevSpan = document.createElement("span");
+      chevSpan.className = "mw-sidebar-btn-chevron";
+      chevSpan.appendChild(createChevronUpIconSvg());
+
+      btn.append(iconSpan, labelSpan, chevSpan);
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (sidebarSettings.open) {
+          closeSidebarSettingsMenu();
+        } else {
+          openSidebarSettingsMenu();
+        }
+      });
+
+      navHost.appendChild(btn);
+    }
+
+    if (inviteEl && inviteEl.parentElement) {
+      if (navHost.previousElementSibling !== inviteEl) {
+        if (typeof inviteEl.insertAdjacentElement === "function") {
+          inviteEl.insertAdjacentElement("afterend", navHost);
+        } else {
+          inviteEl.parentElement.appendChild(navHost);
+        }
+      }
+    } else if (fallbackNav && navHost.parentElement !== fallbackNav) {
+      fallbackNav.appendChild(navHost);
+    }
+
+    const railContainer = (inviteEl || navHost).closest?.("nav, aside") || navHost.parentElement;
+    const railWidth = railContainer?.getBoundingClientRect?.()?.width || 0;
+    if (railWidth > 0 && railWidth < 102) {
+      navHost.setAttribute("data-mw-collapsed", "1");
+    } else {
+      navHost.removeAttribute("data-mw-collapsed");
+    }
+
+    const btn = navHost.querySelector?.(`#${SIDEBAR_SETTINGS_BTN_ID}`);
+    if (btn?.style?.setProperty) {
+      btn.style.setProperty("--mw-nav-orange", visuals.orangeColor);
+      btn.style.setProperty("--mw-invite-fg", visuals.fgColor);
+      btn.style.setProperty("--mw-invite-bg", visuals.bgColor);
+      btn.style.setProperty("--mw-invite-hover-bg", visuals.hoverBg);
+      btn.style.setProperty("--mw-invite-border", visuals.border);
+      btn.style.setProperty("--mw-invite-radius", visuals.radius);
+      btn.style.setProperty("--mw-invite-pad", visuals.padding);
+      btn.style.setProperty("--mw-invite-min-h", visuals.minHeight);
+      btn.style.setProperty("--mw-invite-font-size", visuals.fontSize);
+      btn.style.setProperty("--mw-invite-font-weight", visuals.fontWeight);
+      btn.style.setProperty("--mw-invite-gap", visuals.gap);
+    }
+
+    const popover = ensureSidebarSettingsPopover();
+    if (popover) {
+      styleSidebarSettingsPopover(popover, palette, visuals.orangeColor);
+      refreshSidebarSettingsControls();
+    }
+  }
+
   // --- Observers & Event Listeners ---
 
   function isInsideMilkweedUi(node) {
@@ -4634,7 +6130,13 @@
       el.closest(`#${PULLDOWN_CARD_ID}`) ||
         el.closest(`#${EXPANDED_DIALOG_ID}`) ||
         el.closest(`#${CUSTOMIZE_GROUP_ID}`) ||
-        el.closest(`[${ACCOUNTS_AVG_ATTR}="1"]`)
+        el.closest(`#${RETAIL_SYNC_BAR_ID}`) ||
+        el.closest(`#${RETAIL_SYNC_DRAWER_ID}`) ||
+        el.closest(`#${SIDEBAR_NAV_HOST_ID}`) ||
+        el.closest(`#${SIDEBAR_SETTINGS_POPOVER_ID}`) ||
+        el.closest(`[${ACCOUNTS_AVG_ATTR}="1"]`) ||
+        el.closest(`[${RETAIL_SYNC_ROW_ATTR}="1"]`) ||
+        el.closest(`[${RETAIL_SYNC_TAB_ATTR}="1"]`)
     );
   }
 
@@ -4687,8 +6189,24 @@
       syncDashboardCardsMounted();
       syncCustomizeDashboardModal();
       syncAccountsChangeAverages();
+      syncSidebarMilkweedMenu();
     });
   }
+
+  window.addEventListener("milkweed:retail-orders", (e) => {
+    if (Array.isArray(e?.detail)) {
+      observedRetailOrders = e.detail;
+      scheduleSync();
+    }
+  });
+
+  window.addEventListener("milkweed:reconciled-orders-change", (e) => {
+    const incoming = e?.detail?.reconciledOrders;
+    if (incoming && typeof incoming === "object" && !Array.isArray(incoming)) {
+      reconciledOrdersLedger = incoming;
+      scheduleSync();
+    }
+  });
 
   window.addEventListener("milkweed:accounts-span", (e) => {
     if (e?.detail && typeof e.detail === "object") {
@@ -4704,20 +6222,56 @@
 
   window.addEventListener("milkweed:spending-range", (e) => {
     const nextRange = typeof e?.detail === "string" ? e.detail : null;
+    const source = document.documentElement?.getAttribute?.("data-milkweed-spending-range-source") || "mutation";
     if (nextRange && COMPARE_OPTIONS.includes(nextRange)) {
-      syncWidgetToSpendingRange(nextRange);
+      if (source === "mutation" || !prefs.selectedRange) {
+        syncWidgetToSpendingRange(nextRange);
+      }
+    }
+  });
+
+  window.addEventListener("milkweed:kill-goldi-change", (e) => {
+    const nextVal = Boolean(e?.detail?.killGoldi);
+    if (nextVal !== Boolean(prefs.killGoldi)) {
+      saveLocalPrefs({ killGoldi: nextVal }, { syncExtensionStorage: false });
+      applyKillGoldiState();
+      refreshCustomizeToggleVisuals();
+      scheduleSync();
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    refreshExtensionStoragePrefs();
+  });
+
+  window.addEventListener("pageshow", () => {
+    refreshExtensionStoragePrefs();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && document.visibilityState !== "hidden") {
+      refreshExtensionStoragePrefs();
     }
   });
 
   window.addEventListener("milkweed:location-change", () => {
+    lastAccountsSpan = null;
     scheduleSync();
   });
 
   window.addEventListener("popstate", () => {
+    lastAccountsSpan = null;
     scheduleSync();
   });
 
   document.addEventListener("click", (e) => {
+    if (sidebarSettings.open) {
+      const sbBtn = document.getElementById(SIDEBAR_SETTINGS_BTN_ID);
+      const sbPop = document.getElementById(SIDEBAR_SETTINGS_POPOVER_ID);
+      if (!sbBtn?.contains?.(e.target) && !sbPop?.contains?.(e.target)) {
+        closeSidebarSettingsMenu();
+      }
+    }
     if (!widget.modeMenuOpen && !widget.compareMenuOpen) return;
     const host = widget.openMenuHost || document.getElementById(widget.cardId);
     const titleGroup = host?.querySelector(".mw-earn-title-group");
@@ -4753,7 +6307,19 @@
 
   document.addEventListener("scroll", syncOpenMenusOnScroll, { capture: true, passive: true });
 
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && sidebarSettings.open) {
+      e.stopPropagation();
+      closeSidebarSettingsMenu({ restoreFocus: true });
+    }
+  });
+
   window.addEventListener("resize", () => {
+    if (sidebarSettings.open) {
+      const sbBtn = document.getElementById(SIDEBAR_SETTINGS_BTN_ID);
+      const sbPop = document.getElementById(SIDEBAR_SETTINGS_POPOVER_ID);
+      if (sbBtn && sbPop) positionSidebarSettingsPopover(sbBtn, sbPop);
+    }
     const dialog = document.getElementById(EXPANDED_DIALOG_ID);
     if (widget.isExpanded && dialog && dialog.open) {
       positionExpandedDialogToDashboard(dialog);
@@ -4774,14 +6340,19 @@
   });
 
   if (typeof MutationObserver === "function") {
+    const isMilkweedOnlyMutation = (m) => {
+      if (isInsideMilkweedUi(m.target)) return true;
+      if (m.type === "childList") {
+        const added = Array.from(m.addedNodes || []);
+        const removed = Array.from(m.removedNodes || []);
+        if (added.length + removed.length > 0) {
+          return [...added, ...removed].every((n) => isInsideMilkweedUi(n));
+        }
+      }
+      return false;
+    };
     const docObserver = new MutationObserver((mutations) => {
-      if (
-        mutations.length > 0 &&
-        mutations.every((m) => {
-          if (isInsideMilkweedUi(m.target)) return true;
-          return false;
-        })
-      ) {
+      if (mutations.length > 0 && mutations.every(isMilkweedOnlyMutation)) {
         return;
       }
       scheduleSync();
@@ -4801,13 +6372,21 @@
         for (const m of mutations) {
           if (m.attributeName === "data-milkweed-spending-range") {
             const attrVal = document.documentElement.getAttribute("data-milkweed-spending-range");
-            if (attrVal && COMPARE_OPTIONS.includes(attrVal) && attrVal !== lastObservedSpendingRange) {
+            const source =
+              document.documentElement.getAttribute("data-milkweed-spending-range-source") || "mutation";
+            if (
+              attrVal &&
+              COMPARE_OPTIONS.includes(attrVal) &&
+              attrVal !== lastObservedSpendingRange &&
+              (source === "mutation" || !prefs.selectedRange)
+            ) {
               syncWidgetToSpendingRange(attrVal);
             }
           } else if (m.attributeName === "data-theme" || m.attributeName === "class") {
             if (document.getElementById(widget.cardId)) {
               renderWidgetChartBody();
             }
+            scheduleSync();
           }
         }
       });

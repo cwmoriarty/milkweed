@@ -27,7 +27,7 @@ DEFAULT_CATEGORY_RULES: List[Tuple[str, List[str]]] = [
     ]),
     ("Entertainment", [
         "prime video", "rent", "rental", "movie", "video on demand", "stream",
-        "blu-ray", "dvd", "paramount+", "max", "starz", "mgm+", "showtime"
+        "blu-ray", "dvd", "paramount+", "hbo max", "max subscription", "starz", "mgm+", "showtime"
     ]),
     ("Subscriptions", [
         "subscribe & save", "subscription", "channel", "prime membership",
@@ -61,7 +61,7 @@ DEFAULT_CATEGORY_RULES: List[Tuple[str, List[str]]] = [
         "gym", "running", "foam roller", "mat", "sports"
     ]),
     ("Auto Maintenance", [
-        "wiper", "motor oil", "filter", "car", "tire", "windshield", "brake",
+        "wiper", "motor oil", "oil filter", "air filter", "car", "tire", "windshield", "brake",
         "automotive", "spark plug", "coolant"
     ]),
 ]
@@ -89,8 +89,8 @@ class CategoryClassifier:
         # Check explicit rules
         for category_name, keywords in DEFAULT_CATEGORY_RULES:
             for kw in keywords:
-                # Whole-word or sub-phrase matching
-                if re.search(r"\b" + re.escape(kw) + r"\b", title_lower):
+                # Non-alphanumeric-safe word boundary matching (supports Paramount+, MGM+)
+                if re.search(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", title_lower):
                     return category_name
 
         return "Shopping"

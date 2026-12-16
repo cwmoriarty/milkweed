@@ -128,9 +128,12 @@ export class NormalizedReceipt {
       this.totalAmount !== null &&
       this.giftCardAmount !== null &&
       this.giftCardAmount > 0 &&
-      this.totalAmount > this.giftCardAmount
+      this.totalAmount > 0
     ) {
-      this.netChargedAmount = Math.round((this.totalAmount - this.giftCardAmount) * 100) / 100;
+      this.netChargedAmount =
+        this.giftCardAmount >= this.totalAmount
+          ? 0
+          : Math.round((this.totalAmount - this.giftCardAmount) * 100) / 100;
     } else {
       this.netChargedAmount = null;
     }
@@ -172,6 +175,13 @@ export class NormalizedReceipt {
     return this.refundAmount !== null && this.refundAmount > 0;
   }
 
+  get isRefundOnly() {
+    return (
+      String(this.status || "").toUpperCase() === "REFUND" ||
+      (this.isRefund && (this.totalAmount === null || this.totalAmount === 0))
+    );
+  }
+
   static fromJSON(raw) {
     if (raw instanceof NormalizedReceipt) return raw;
     return new NormalizedReceipt(raw || {});
@@ -205,6 +215,10 @@ export class MatchResult {
     failureDetails = "",
     itemCategories = null,
     customNotes = null,
+    syncState = null,
+    checked = null,
+    selectedCategoryId = null,
+    selectedCategoryName = null,
   }) {
     this.order = order instanceof NormalizedReceipt ? order : NormalizedReceipt.fromJSON(order);
     this.transactions = (transactions || []).map(t => Transaction.fromJSON(t));
@@ -216,6 +230,10 @@ export class MatchResult {
     this.failureDetails = failureDetails || "";
     this.itemCategories = Array.isArray(itemCategories) ? [...itemCategories] : null;
     this.customNotes = customNotes !== null && customNotes !== undefined ? String(customNotes) : null;
+    this.syncState = syncState || null;
+    this.checked = typeof checked === "boolean" ? checked : null;
+    this.selectedCategoryId = selectedCategoryId || null;
+    this.selectedCategoryName = selectedCategoryName || null;
     this.updates = (updates || []).map(u => (u instanceof TransactionUpdate ? u : new TransactionUpdate(u)));
   }
 

@@ -26,9 +26,10 @@ def temp_store(tmp_path):
 
 
 def test_idempotent_order_saving_and_status_preservation(temp_store):
+    order_day = datetime.date.today() - datetime.timedelta(days=10)
     order = AmazonOrder(
         order_id="111-0000000-0000001",
-        order_date=datetime.date(2026, 10, 1),
+        order_date=order_day,
         total_amount=50.00,
         items=[OrderItem(title="Item A", price=50.00, quantity=1)],
     )
@@ -41,7 +42,7 @@ def test_idempotent_order_saving_and_status_preservation(temp_store):
     # Match the order
     tx = BankTransaction(
         id="tx-1",
-        date=datetime.date(2026, 10, 3),
+        date=order_day + datetime.timedelta(days=2),
         amount=-50.00,
         merchant_name="Amazon",
     )
@@ -64,7 +65,7 @@ def test_idempotent_order_saving_and_status_preservation(temp_store):
     # Re-saving order with default UNMATCHED status MUST NOT downgrade the status in SQLite
     order_reimport = AmazonOrder(
         order_id="111-0000000-0000001",
-        order_date=datetime.date(2026, 10, 1),
+        order_date=order_day,
         total_amount=50.00,
         status=OrderMatchStatus.UNMATCHED,
     )

@@ -26,11 +26,16 @@ done
 TMP_DIR="$(mktemp -d)"
 KC="${TMP_DIR}/milkweed-local.keychain-db"
 KPW="$(openssl rand -hex 16)"
-ORIG_KCS=$(security list-keychains -d user | tr -d '"')
+ORIG_KCS=()
+while IFS= read -r kc_line; do
+  kc_clean="$(echo "${kc_line}" | sed -e 's/^[[:space:]]*//' -e 's/^"//' -e 's/"$//')"
+  [[ -n "${kc_clean}" ]] && ORIG_KCS+=("${kc_clean}")
+done < <(security list-keychains -d user)
 
 cleanup() {
-  # shellcheck disable=SC2086
-  security list-keychains -d user -s ${ORIG_KCS} >/dev/null 2>&1 || true
+  if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+    security list-keychains -d user -s "${ORIG_KCS[@]}" >/dev/null 2>&1 || true
+  fi
   security delete-keychain "${KC}" >/dev/null 2>&1 || true
   rm -rf "${TMP_DIR}"
 }
@@ -43,8 +48,7 @@ security import "${DEVID_INTERMEDIATE}" -k "${KC}" -T /usr/bin/codesign >/dev/nu
 security import "${DEVID_CERT}" -k "${KC}" -T /usr/bin/codesign >/dev/null
 security import "${DEVID_PRIVATE_KEY}" -k "${KC}" -T /usr/bin/codesign >/dev/null
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KPW}" "${KC}" >/dev/null
-# shellcheck disable=SC2086
-security list-keychains -d user -s "${KC}" ${ORIG_KCS}
+security list-keychains -d user -s "${KC}" "${ORIG_KCS[@]}"
 
 APP_IDENTITY="${APP_IDENTITY}" \
 TEAM_ID="${TEAM_ID}" \

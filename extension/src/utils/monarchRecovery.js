@@ -4,25 +4,29 @@
  * dynamic content-script injection, session verification, and status-bar recovery actions.
  */
 
-import { sleepMs } from "../clients/monarchUtils.js";
+import { sleepMs, isMutationOperation, parseRetryAfterSeconds } from "../clients/monarchUtils.js";
 import { logDiag } from "./diag.js";
 
 const MONARCH_DASHBOARD_URL = "https://app.monarch.com/dashboard";
-const MONARCH_TAB_PATTERNS = ["*://app.monarch.com/*", "*://app.monarchmoney.com/*"];
+const MONARCH_TAB_PATTERNS = ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"];
 const TOKEN_SYNC_SCRIPT = "src/content/monarchTokenSync.js";
 
 /**
  * Send a message to an open Monarch tab, dynamically injecting `monarchTokenSync.js`
  * if the tab was opened prior to extension install/reload.
+ * Never resends non-idempotent GraphQL mutations when the message port closed mid-flight.
  */
 export async function sendMonarchTabMessage(browserAPI, tabId, message) {
   const api = browserAPI || globalThis.browser || globalThis.chrome;
+  const isMutation =
+    message?.type === "MONARCH_GQL_PROXY" && isMutationOperation(message?.query);
   try {
     return await api.tabs.sendMessage(tabId, message);
   } catch (firstErr) {
     const msg = String(firstErr?.message || firstErr || "");
-    const missingReceiver = /receiving end does not exist|could not establish connection|message port closed/i.test(msg);
-    if (!missingReceiver) throw firstErr;
+    const receiverNotLoaded = /receiving end does not exist|could not establish connection/i.test(msg);
+    const portClosed = /message port closed/i.test(msg);
+    if (!receiverNotLoaded && !(portClosed && !isMutation)) throw firstErr;
     if (api?.scripting?.executeScript) {
       await api.scripting.executeScript({
         target: { tabId },
@@ -48,12 +52,10 @@ export function buildMonarchHttpError(status, statusText = "", pinpointedLines =
     return err;
   }
   if (status === 429) {
-    const parsed = Number.parseFloat(String(retryAfterHeader || "").trim());
     const err = new Error("Monarch busy (429).");
     err.status = 429;
     err.code = "MONARCH_RATE_LIMIT";
-    err.retryAfterSeconds =
-      Number.isFinite(parsed) && parsed > 0 ? Math.min(15, Math.max(1, Math.ceil(parsed))) : 5;
+    err.retryAfterSeconds = parseRetryAfterSeconds(retryAfterHeader, 5, 300);
     return err;
   }
   const detail = pinpointedLines.length > 0 ? ` — ${pinpointedLines.join(" | ")}` : "";
@@ -82,7 +84,7 @@ export function classifyMonarchError(err) {
     typeof err === "object" && Number.isFinite(Number(err.retryAfterSeconds))
       ? Number(err.retryAfterSeconds)
       : 0;
-  const clampRetry = (n) => Math.min(15, Math.max(1, Math.ceil(n || 5)));
+  const clampRetry = (n) => Math.min(300, Math.max(1, Math.ceil(n || 5)));
 
   if (
     status === 429 ||
@@ -341,6 +343,8 @@ export function createStatusBannerController({
   setStatusPill,
   onEnsureMetadata,
   onRecheckSessions,
+  sleepFn = sleepMs,
+  nowFn = Date.now,
 }) {
   let activeRecoveryGen = 0;
   let activeRecoveryContext = null;
@@ -421,15 +425,15 @@ export function createStatusBannerController({
     statusActionBtn.hidden = false;
 
     if (classified.kind === "rate_limit") {
-      const cooldownUntil = Date.now() + (waitSeconds || classified.retryAfterSeconds || 15) * 1000;
+      const cooldownUntil = nowFn() + (waitSeconds || classified.retryAfterSeconds || 15) * 1000;
       statusActionBtn.onclick = async () => {
         if (myGen !== activeRecoveryGen) return;
         statusActionBtn.disabled = true;
-        while (Date.now() < cooldownUntil) {
+        while (nowFn() < cooldownUntil) {
           if (myGen !== activeRecoveryGen) return;
-          const secs = Math.max(1, Math.ceil((cooldownUntil - Date.now()) / 1000));
+          const secs = Math.max(1, Math.ceil((cooldownUntil - nowFn()) / 1000));
           statusActionBtn.textContent = `Waiting ${formatBackoffDuration(secs)}…`;
-          await sleepMs(Math.min(1000, cooldownUntil - Date.now()));
+          await sleepFn(Math.min(1000, cooldownUntil - nowFn()));
         }
         if (myGen !== activeRecoveryGen) return;
         clearAction();

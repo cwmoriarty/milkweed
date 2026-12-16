@@ -87,13 +87,11 @@ class AmazonOrder:
 
     @property
     def effective_charge_amount(self) -> float:
-        if self.net_charged_amount is not None and self.net_charged_amount > 0:
-            return round(self.net_charged_amount, 2)
-        if (
-            self.gift_card_amount is not None
-            and self.gift_card_amount > 0
-            and self.total_amount > self.gift_card_amount
-        ):
+        if self.net_charged_amount is not None:
+            return round(max(0.0, self.net_charged_amount), 2)
+        if self.gift_card_amount is not None and self.gift_card_amount > 0 and self.total_amount > 0:
+            if self.gift_card_amount >= self.total_amount:
+                return 0.0
             return round(self.total_amount - self.gift_card_amount, 2)
         return round(self.total_amount, 2)
 
@@ -121,6 +119,7 @@ class BankTransaction:
     tag_ids: List[str] = field(default_factory=list)
     is_pending: bool = False
     original_description: Optional[str] = None
+    has_split_transactions: bool = False
 
     @property
     def abs_amount(self) -> float:
@@ -133,7 +132,7 @@ class BankTransaction:
     @property
     def is_discover(self) -> bool:
         combined = f"{self.account_name or ''} {self.merchant_name or ''} {self.original_description or ''}".lower()
-        return "discover" in combined or "7416" in combined
+        return "discover" in combined
 
     @property
     def is_amex(self) -> bool:

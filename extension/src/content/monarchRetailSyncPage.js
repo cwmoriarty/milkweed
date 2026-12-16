@@ -1,0 +1,2927 @@
+/**
+ * Deep In-Page Integration for Monarch Retail Sync (`/transactions/retail-sync`)
+ * and Transactions Sub-Navigation (`/transactions`).
+ *
+ * Capabilities:
+ * 1. Ensures a `Retail Sync` navigation link to `/transactions/retail-sync` is available
+ *    on `/transactions` in Safari, Firefox, and Chrome even without Monarch's Chrome extension.
+ * 2. Mounts a full in-page Milkweed reconciliation workspace (`#milkweed-retail-sync-bar`)
+ *    on `/transactions/retail-sync` with retailer connection pills, Lookback/Tolerance/Multi-item
+ *    controls, live streaming scan logs (with Copy text), filterable responsive matches table
+ *    with expandable itemized split + note editor, in-page Apply, Undo last sync, and
+ *    unmatched bank charge manual linking.
+ * 3. Enhances Monarch's native `[data-external-id="retail-transaction-list-item"]` rows with:
+ *      - One-click `Apply split (-$XX.XX)` / `Apply match (-$XX.XX)` when matched in scan
+ *      - `Milkweed · View charge ↗` SPA link when reconciled
+ *      - `Scan to match` in-page scan trigger when unmatched
+ * 4. Injects a live Milkweed Reconciliation card (`#milkweed-retail-drawer-card`) inside
+ *    Monarch's right-hand order detail drawer (`retail-transaction-detail-drawer` /
+ *    `receipt-detail-drawer`) for one-click drawer reconciliation.
+ */
+
+(function initMilkweedMonarchRetailSyncPage() {
+  if (window.__milkweedRetailSyncPageInstalled) return;
+  window.__milkweedRetailSyncPageInstalled = true;
+
+  const browserAPI = globalThis.browser || globalThis.chrome;
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const STYLE_ID = "milkweed-retail-sync-page-style";
+  const RECONCILED_ORDERS_KEY = "milkweed_reconciled_orders";
+  const RETAIL_SYNC_BAR_ID = "milkweed-retail-sync-bar";
+  const RETAIL_SYNC_ROW_ATTR = "data-milkweed-retail-row";
+  const RETAIL_SYNC_DRAWER_ID = "milkweed-retail-drawer-card";
+  const RETAIL_SYNC_TAB_ATTR = "data-milkweed-retail-tab-link";
+
+  const SHORT_STORE_NAMES = {
+    amazon: "Amazon",
+    target: "Target",
+    shop_app: "Shop Pay",
+    walmart: "Walmart",
+    costco: "Costco",
+  };
+
+  function readInitialReconciledLedger() {
+    try {
+      const raw = window.localStorage?.getItem?.(RECONCILED_ORDERS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed;
+        }
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  function readInitialObservedRetailOrders() {
+    try {
+      const attr = document.documentElement?.getAttribute?.("data-milkweed-retail-orders");
+      if (attr) {
+        const parsed = JSON.parse(attr);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  const state = {
+    hydrated: false,
+    hydrating: false,
+    collapsed: false,
+    scanning: false,
+    applying: false,
+    undoing: false,
+    logOpen: false,
+    orphansOpen: false,
+    filterQuery: "",
+    statusText: "",
+    statusIsAlert: false,
+    recoveryAction: null, // { label, onClick }
+    verboseLog: [],
+    settings: {
+      lookbackDays: 60,
+      tolerance: 0.01,
+      splitMode: "split",
+      customTag: "",
+    },
+    retailers: [],
+    categories: [],
+    matches: [], // combined exact + near matches
+    orphanCharges: [],
+    unmatchedReceipts: [],
+    scanCounts: null,
+    untaggedTxCount: null,
+    receiptCount: null,
+    undoSummary: null,
+    reconciledOrders: readInitialReconciledLedger(),
+    observedRetailOrders: readInitialObservedRetailOrders(),
+    expandedDrawers: new Set(),
+  };
+
+  // --- Utilities ---
+
+  function createSvgEl(tag, attrs = {}) {
+    const el =
+      typeof document.createElementNS === "function"
+        ? document.createElementNS(SVG_NS, tag)
+        : document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      el.setAttribute(k, String(v));
+    }
+    return el;
+  }
+
+  function createBotanicalIcon(size = 17) {
+    const svg = createSvgEl("svg", {
+      width: String(size),
+      height: String(size),
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.9",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    });
+    svg.appendChild(createSvgEl("path", { d: "M12 21V7.5" }));
+    svg.appendChild(createSvgEl("path", { d: "M12 17.5C8 17.5 5 14.8 4.5 11.2C8.1 11.2 11.1 13.8 12 17.5Z" }));
+    svg.appendChild(createSvgEl("path", { d: "M12 15.5C16 15.5 19 12.8 19.5 9.2C15.9 9.2 12.9 11.8 12 15.5Z" }));
+    svg.appendChild(createSvgEl("circle", { cx: "12", cy: "4.5", r: "1.35", fill: "currentColor", stroke: "none" }));
+    svg.appendChild(createSvgEl("circle", { cx: "8.4", cy: "6.2", r: "1.2", fill: "currentColor", stroke: "none" }));
+    svg.appendChild(createSvgEl("circle", { cx: "15.6", cy: "6.2", r: "1.2", fill: "currentColor", stroke: "none" }));
+    return svg;
+  }
+
+  function safeHttpUrl(url) {
+    if (!url) return "";
+    try {
+      const parsed = new URL(String(url));
+      return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function formatMoney(val) {
+    return `$${Number(val || 0).toFixed(2)}`;
+  }
+
+  function formatMonthDay(dateOrIso) {
+    if (!dateOrIso) return "";
+    const iso = String(dateOrIso).split("T")[0];
+    const m = /^(\d{4})-(\d{2}-\d{2})$/.exec(iso);
+    return m ? m[2] : iso;
+  }
+
+  function normalizeOrderId(id) {
+    return String(id || "").trim().toLowerCase().replace(/^#/, "");
+  }
+
+  function resolveOrderGrandTotal(order) {
+    if (!order) return null;
+    if (order.totalAmount !== null && order.totalAmount !== undefined && Number.isFinite(Number(order.totalAmount))) {
+      return Number(order.totalAmount);
+    }
+    if (
+      order.netChargedAmount !== null &&
+      order.netChargedAmount !== undefined &&
+      order.giftCardAmount !== null &&
+      order.giftCardAmount !== undefined
+    ) {
+      return Math.round((Number(order.netChargedAmount) + Number(order.giftCardAmount)) * 100) / 100;
+    }
+    if (order.netChargedAmount !== null && order.netChargedAmount !== undefined && Number.isFinite(Number(order.netChargedAmount))) {
+      return Number(order.netChargedAmount);
+    }
+    const items = Array.isArray(order.items) ? order.items : Array.isArray(order.lineItems) ? order.lineItems : [];
+    let sum = 0;
+    let count = 0;
+    for (const it of items) {
+      const p = it?.unitPrice ?? it?.price;
+      if (p !== null && p !== undefined && Number.isFinite(Number(p))) {
+        sum += Number(p) * (Number(it?.quantity) || 1);
+        count += 1;
+      }
+    }
+    return count > 0 ? Math.round(sum * 100) / 100 : null;
+  }
+
+  function isSyntheticOrderStubItem(item, order) {
+    const title = String(item?.name || item?.title || "").trim();
+    if (!title) return true;
+    if (!order?.orderId) return false;
+    const escapedId = String(order.orderId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`order\\s*#?${escapedId}$`, "i").test(title);
+  }
+
+  function isOnRetailSyncRoute() {
+    const path = String(window.location?.pathname || "");
+    return path === "/transactions/retail-sync" || path.startsWith("/transactions/retail-sync/");
+  }
+
+  function isOnTransactionsSectionRoute() {
+    const path = String(window.location?.pathname || "");
+    return path === "/transactions" || path.startsWith("/transactions/");
+  }
+
+  function navigateSpa(url) {
+    if (!url) return;
+    try {
+      window.history.pushState({}, "", url);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+      window.dispatchEvent(new CustomEvent("milkweed:location-change"));
+    } catch (_) {
+      window.location.href = url;
+    }
+  }
+
+  function isDarkTheme() {
+    const rootAttr = String(document.documentElement?.getAttribute?.("data-theme") || "").toLowerCase();
+    const rootClass = String(document.documentElement?.className || "").toLowerCase();
+    if (rootAttr === "dark" || rootClass.includes("dark")) return true;
+    if (rootAttr === "light" || rootClass.includes("light")) return false;
+    try {
+      const bg = String(window.getComputedStyle?.(document.body || document.documentElement)?.backgroundColor || "");
+      const m = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(bg);
+      if (m) {
+        const lum = 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3]);
+        return lum < 128;
+      }
+    } catch (_) {}
+    return Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
+  }
+
+  function applyThemeVars(el, dark = isDarkTheme()) {
+    if (!el?.style?.setProperty) return;
+    // milkweed.app green ecosystem palette (<RULE[user_global]>)
+    el.style.setProperty("--mw-rs-accent-bg", dark ? "#74c69d" : "#2d6a4f");
+    el.style.setProperty("--mw-rs-accent-hover", dark ? "#8fd4b2" : "#23533d");
+    el.style.setProperty("--mw-rs-accent-ink", dark ? "#0c1f17" : "#ffffff");
+    el.style.setProperty("--mw-rs-accent-text", dark ? "#74c69d" : "#2d6a4f");
+    el.style.setProperty("--mw-rs-focus", dark ? "#74c69d" : "#2d6a4f");
+    el.style.setProperty("--mw-rs-soft-bg", dark ? "rgba(116, 198, 157, 0.14)" : "rgba(45, 106, 79, 0.11)");
+    el.style.setProperty("--mw-rs-soft-hover", dark ? "rgba(116, 198, 157, 0.22)" : "rgba(45, 106, 79, 0.18)");
+    el.style.setProperty("--mw-rs-soft-border", dark ? "rgba(116, 198, 157, 0.34)" : "rgba(45, 106, 79, 0.28)");
+    el.style.setProperty("--mw-rs-card-bg", dark ? "#222220" : "#ffffff");
+    el.style.setProperty("--mw-rs-surface-2", dark ? "#191918" : "#f7f7f5");
+    el.style.setProperty("--mw-rs-header-bg", dark ? "#282826" : "#f2f3f0");
+    el.style.setProperty("--mw-rs-border", dark ? "rgba(255, 255, 255, 0.11)" : "rgba(25, 25, 24, 0.12)");
+    el.style.setProperty("--mw-rs-btn-border", dark ? "rgba(255, 255, 255, 0.18)" : "rgba(25, 25, 24, 0.18)");
+    el.style.setProperty("--mw-rs-text", dark ? "#f3f3f1" : "#191918");
+    el.style.setProperty("--mw-rs-muted", dark ? "#a6a5a1" : "#62615d");
+    el.style.setProperty("--mw-rs-warn-bg", dark ? "rgba(245, 158, 11, 0.15)" : "rgba(217, 119, 6, 0.11)");
+    el.style.setProperty("--mw-rs-warn-text", dark ? "#fbbf24" : "#b45309");
+    el.style.setProperty("--mw-rs-err-bg", dark ? "rgba(239, 68, 68, 0.16)" : "rgba(220, 38, 38, 0.10)");
+    el.style.setProperty("--mw-rs-err-text", dark ? "#fca5a5" : "#b91c1c");
+  }
+
+  function ensureStylesheet() {
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = `
+      html[data-milkweed-retail-sync-active="1"] [data-external-id="retail-sync-banner"] {
+        display: none !important;
+      }
+
+      .mw-rs-subnav-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin-inline-start: 12px;
+        vertical-align: middle;
+      }
+      .mw-rs-subnav-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-block-size: 30px;
+        padding: 4px 11px;
+        border-radius: 999px;
+        border: 1px solid var(--mw-rs-soft-border, rgba(45, 106, 79, 0.28));
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
+        color: var(--mw-rs-accent-text, #2d6a4f);
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1.2;
+        text-decoration: none;
+        white-space: nowrap;
+        cursor: pointer;
+        transition: background-color 120ms ease, border-color 120ms ease;
+      }
+      .mw-rs-subnav-link:hover {
+        background: var(--mw-rs-soft-hover, rgba(45, 106, 79, 0.18));
+      }
+      .mw-rs-subnav-link[aria-current="page"] {
+        background: var(--mw-rs-accent-bg, #2d6a4f);
+        color: var(--mw-rs-accent-ink, #ffffff);
+        border-color: var(--mw-rs-accent-bg, #2d6a4f);
+      }
+
+      #${RETAIL_SYNC_BAR_ID} {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        padding: 14px 16px;
+        margin-block-end: 14px;
+        border-radius: 12px;
+        background: var(--mw-rs-card-bg, #ffffff);
+        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        color: var(--mw-rs-text, #191918);
+        box-sizing: border-box;
+        font-size: 13px;
+        line-height: 1.4;
+      }
+      #${RETAIL_SYNC_BAR_ID} [hidden] {
+        display: none !important;
+      }
+      #${RETAIL_SYNC_BAR_ID} .tabular {
+        font-variant-numeric: tabular-nums;
+      }
+
+      .mw-rs-top-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .mw-rs-brand-group {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-inline-size: 0;
+        flex: 1 1 240px;
+      }
+      .mw-rs-brand-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 30px;
+        height: 30px;
+        border-radius: 8px;
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
+        color: var(--mw-rs-accent-text, #2d6a4f);
+        flex-shrink: 0;
+      }
+      .mw-rs-bar-copy {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        min-inline-size: 0;
+      }
+      .mw-rs-bar-title {
+        font-size: 14px;
+        font-weight: 600;
+        line-height: 1.25;
+        color: var(--mw-rs-text, #191918);
+      }
+      .mw-rs-bar-sub {
+        font-size: 12.5px;
+        line-height: 1.35;
+        color: var(--mw-rs-muted, #62615d);
+      }
+
+      .mw-rs-retailers-strip {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .mw-rs-store-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        min-block-size: 26px;
+        padding: 3px 9px;
+        border-radius: 999px;
+        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        background: var(--mw-rs-surface-2, #f7f7f5);
+        color: var(--mw-rs-text, #191918);
+        font-size: 12px;
+        font-weight: 500;
+        text-decoration: none;
+        white-space: nowrap;
+      }
+      a.mw-rs-store-pill:hover {
+        border-color: var(--mw-rs-soft-border, rgba(45, 106, 79, 0.28));
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
+      }
+      .mw-rs-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        flex-shrink: 0;
+      }
+      .mw-rs-dot.is-ok {
+        background: #22c55e;
+      }
+      .mw-rs-dot.is-warn {
+        background: #f59e0b;
+      }
+      .mw-rs-store-count {
+        color: var(--mw-rs-muted, #62615d);
+        font-size: 11.5px;
+      }
+
+      .mw-rs-controls-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        padding-block-start: 10px;
+        border-block-start: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+      }
+      .mw-rs-selects-group,
+      .mw-rs-actions-group {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .mw-rs-field {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 12px;
+        color: var(--mw-rs-muted, #62615d);
+      }
+      .mw-rs-select,
+      .mw-rs-cat-select,
+      .mw-rs-item-cat-select,
+      .mw-rs-manual-select {
+        min-block-size: 30px;
+        padding: 4px 8px;
+        border-radius: 7px;
+        border: 1px solid var(--mw-rs-btn-border, rgba(25, 25, 24, 0.18));
+        background: var(--mw-rs-surface-2, #f7f7f5);
+        color: var(--mw-rs-text, #191918);
+        font-family: inherit;
+        font-size: 12.5px;
+        cursor: pointer;
+      }
+      .mw-rs-cat-select {
+        max-inline-size: 185px;
+        inline-size: 100%;
+      }
+      .mw-rs-item-cat-select {
+        max-inline-size: 165px;
+      }
+
+      .mw-rs-btn,
+      .mw-rs-scan-btn {
+        min-block-size: 32px;
+        min-inline-size: 28px;
+        padding: 5px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--mw-rs-btn-border, rgba(25, 25, 24, 0.18));
+        background: transparent;
+        color: var(--mw-rs-text, #191918);
+        font-family: inherit;
+        font-size: 12.5px;
+        font-weight: 600;
+        line-height: 1.2;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        white-space: nowrap;
+        transition: background-color 120ms ease, opacity 120ms ease;
+      }
+      .mw-rs-btn:hover:not(:disabled) {
+        background: var(--mw-rs-surface-2, #f7f7f5);
+      }
+      .mw-rs-btn:disabled,
+      .mw-rs-scan-btn:disabled {
+        opacity: 0.48;
+        cursor: not-allowed;
+      }
+      .mw-rs-scan-btn,
+      .mw-rs-btn-primary {
+        border-color: transparent;
+        background: var(--mw-rs-accent-bg, #2d6a4f);
+        color: var(--mw-rs-accent-ink, #ffffff);
+      }
+      .mw-rs-scan-btn:hover:not(:disabled),
+      .mw-rs-btn-primary:hover:not(:disabled) {
+        background: var(--mw-rs-accent-hover, #23533d);
+      }
+      .mw-rs-btn-soft {
+        border-color: var(--mw-rs-soft-border, rgba(45, 106, 79, 0.28));
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
+        color: var(--mw-rs-accent-text, #2d6a4f);
+      }
+      .mw-rs-btn-soft:hover:not(:disabled) {
+        background: var(--mw-rs-soft-hover, rgba(45, 106, 79, 0.18));
+      }
+      .mw-rs-btn-xs {
+        min-block-size: 26px;
+        padding: 3px 9px;
+        font-size: 12px;
+      }
+
+      .mw-rs-status-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        padding: 8px 11px;
+        border-radius: 8px;
+        background: var(--mw-rs-surface-2, #f7f7f5);
+        font-size: 12.5px;
+      }
+      .mw-rs-status-bar.is-alert {
+        background: var(--mw-rs-err-bg, rgba(220, 38, 38, 0.10));
+        color: var(--mw-rs-err-text, #b91c1c);
+      }
+      .mw-rs-status-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .mw-rs-log-wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .mw-rs-log-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .mw-rs-log-pre {
+        margin: 0;
+        padding: 9px 11px;
+        border-radius: 8px;
+        background: var(--mw-rs-surface-2, #f7f7f5);
+        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        color: var(--mw-rs-muted, #62615d);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11.5px;
+        line-height: 1.45;
+        max-block-size: 170px;
+        overflow: auto;
+        white-space: pre-wrap;
+      }
+
+      .mw-rs-filter-input {
+        inline-size: 100%;
+        min-block-size: 34px;
+        padding: 6px 11px;
+        border-radius: 8px;
+        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        background: var(--mw-rs-surface-2, #f7f7f5);
+        color: var(--mw-rs-text, #191918);
+        font-family: inherit;
+        font-size: 12.5px;
+        box-sizing: border-box;
+      }
+
+      /* Responsive data table (modern-web-guidance: responsive-table) */
+      .mw-rs-table-wrapper {
+        overflow: auto;
+        max-inline-size: 100%;
+        max-block-size: min(500px, 74vh);
+        container-type: inline-size;
+        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        border-radius: 10px;
+      }
+      .mw-rs-table {
+        inline-size: 100%;
+        border-collapse: separate;
+        border-spacing: 0;
+        font-size: 12.5px;
+        --label-2: "Monarch Charge";
+        --label-3: "Receipt / Order";
+        --label-4: "Match type";
+        --label-5: "Category";
+      }
+      .mw-rs-table thead {
+        position: sticky;
+        inset-block-start: 0;
+        z-index: 2;
+        background: var(--mw-rs-header-bg, #f2f3f0);
+      }
+      .mw-rs-table th {
+        text-align: left;
+        padding: 9px 10px;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--mw-rs-muted, #62615d);
+        border-block-end: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        background: var(--mw-rs-header-bg, #f2f3f0);
+        white-space: nowrap;
+      }
+      .mw-rs-table td {
+        padding: 10px;
+        vertical-align: top;
+        border-block-end: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+      }
+      .mw-rs-table tbody tr:last-child td {
+        border-block-end: 0;
+      }
+      .mw-rs-col-check {
+        inline-size: 32px;
+        text-align: center;
+      }
+      .mw-rs-charge-cell {
+        white-space: nowrap;
+        min-inline-size: 108px;
+      }
+      .mw-rs-charge-link {
+        color: var(--mw-rs-accent-text, #2d6a4f);
+        font-weight: 600;
+        text-decoration: none;
+      }
+      .mw-rs-charge-link:hover {
+        text-decoration: underline;
+      }
+      .mw-rs-charge-meta {
+        font-size: 11.5px;
+        color: var(--mw-rs-muted, #62615d);
+        margin-block-start: 2px;
+      }
+
+      .mw-rs-order-head {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .mw-rs-order-total {
+        font-weight: 600;
+      }
+      .mw-rs-order-chip {
+        font-size: 11.5px;
+        color: var(--mw-rs-muted, #62615d);
+      }
+      .mw-rs-merchant-link {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 7px;
+        border-radius: 6px;
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
+        color: var(--mw-rs-accent-text, #2d6a4f);
+        font-size: 11.5px;
+        font-weight: 600;
+        text-decoration: none;
+      }
+      a.mw-rs-merchant-link:hover {
+        background: var(--mw-rs-soft-hover, rgba(45, 106, 79, 0.18));
+      }
+      .mw-rs-items-ol {
+        margin: 5px 0 4px 0;
+        padding: 0;
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .mw-rs-items-li {
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+        font-size: 12px;
+      }
+      .mw-rs-item-num {
+        color: var(--mw-rs-muted, #62615d);
+        flex-shrink: 0;
+      }
+      .mw-rs-item-name {
+        flex: 1 1 auto;
+        min-inline-size: 0;
+      }
+      .mw-rs-item-price {
+        color: var(--mw-rs-muted, #62615d);
+        flex-shrink: 0;
+      }
+      .mw-rs-expand-btn {
+        margin-block-start: 3px;
+        padding: 2px 6px;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--mw-rs-muted, #62615d);
+        font-family: inherit;
+        font-size: 11.5px;
+        font-weight: 500;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .mw-rs-expand-btn:hover {
+        color: var(--mw-rs-text, #191918);
+        background: var(--mw-rs-surface-2, #f7f7f5);
+      }
+      .mw-rs-near-reason {
+        display: block;
+        margin-block-start: 3px;
+        font-size: 11.5px;
+        color: var(--mw-rs-warn-text, #b45309);
+      }
+
+      .mw-rs-tier-tag {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11.5px;
+        font-weight: 600;
+        white-space: nowrap;
+        background: var(--mw-rs-surface-2, #f7f7f5);
+        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+      }
+      .mw-rs-tier-tag.is-synced {
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
+        border-color: var(--mw-rs-soft-border, rgba(45, 106, 79, 0.28));
+        color: var(--mw-rs-accent-text, #2d6a4f);
+      }
+      .mw-rs-tier-tag.is-warn {
+        background: var(--mw-rs-warn-bg, rgba(217, 119, 6, 0.11));
+        border-color: transparent;
+        color: var(--mw-rs-warn-text, #b45309);
+      }
+      .mw-rs-tier-tag.is-failed {
+        background: var(--mw-rs-err-bg, rgba(220, 38, 38, 0.10));
+        border-color: transparent;
+        color: var(--mw-rs-err-text, #b91c1c);
+      }
+
+      .mw-rs-inline-drawer {
+        padding: 10px 14px;
+        background: var(--mw-rs-surface-2, #f7f7f5);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .mw-rs-split-line {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        font-size: 12px;
+      }
+      .mw-rs-split-right {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .mw-rs-split-pill {
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
+        color: var(--mw-rs-accent-text, #2d6a4f);
+        font-size: 11.5px;
+        font-weight: 600;
+      }
+      .mw-rs-note-label {
+        font-size: 11.5px;
+        font-weight: 500;
+        color: var(--mw-rs-muted, #62615d);
+      }
+      .mw-rs-note-input {
+        inline-size: 100%;
+        padding: 7px 9px;
+        border-radius: 7px;
+        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        background: var(--mw-rs-card-bg, #ffffff);
+        color: var(--mw-rs-text, #191918);
+        font-family: inherit;
+        font-size: 12px;
+        resize: vertical;
+        box-sizing: border-box;
+      }
+
+      @container (width < 600px) {
+        .mw-rs-table,
+        .mw-rs-table thead,
+        .mw-rs-table tbody,
+        .mw-rs-table tr,
+        .mw-rs-table th,
+        .mw-rs-table td {
+          display: block;
+        }
+        .mw-rs-table thead {
+          display: none;
+        }
+        .mw-rs-table tbody tr.mw-rs-match-row {
+          margin: 8px;
+          border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+          border-radius: 8px;
+        }
+        .mw-rs-table td:nth-child(2)::before {
+          content: var(--label-2) ": ";
+          font-weight: 600;
+          color: var(--mw-rs-muted, #62615d);
+        }
+        .mw-rs-table td:nth-child(3)::before {
+          content: var(--label-3) ": ";
+          display: block;
+          font-weight: 600;
+          color: var(--mw-rs-muted, #62615d);
+          margin-block-end: 4px;
+        }
+        .mw-rs-table td:nth-child(4)::before {
+          content: var(--label-4) ": ";
+          font-weight: 600;
+          color: var(--mw-rs-muted, #62615d);
+        }
+        .mw-rs-table td:nth-child(5)::before {
+          content: var(--label-5) ": ";
+          font-weight: 600;
+          color: var(--mw-rs-muted, #62615d);
+        }
+      }
+
+      .mw-rs-orphans-box {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding-block-start: 6px;
+        border-block-start: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+      }
+      .mw-rs-orphans-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        max-block-size: 220px;
+        overflow: auto;
+      }
+      .mw-rs-orphan-row {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--mw-rs-surface-2, #f7f7f5);
+        font-size: 12px;
+      }
+      .mw-rs-orphan-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .mw-rs-orphan-reason {
+        color: var(--mw-rs-muted, #62615d);
+        font-size: 11.5px;
+      }
+
+      /* Native row & drawer badges */
+      .mw-rs-row-badge {
+        min-block-size: 26px;
+        min-inline-size: 24px;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1.2;
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        white-space: nowrap;
+        flex-shrink: 0;
+        margin-inline-start: auto;
+        cursor: pointer;
+        box-sizing: border-box;
+      }
+      .mw-rs-row-badge.mw-rs-row-synced {
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
+        border: 1px solid var(--mw-rs-soft-border, rgba(45, 106, 79, 0.28));
+        color: var(--mw-rs-accent-text, #2d6a4f);
+      }
+      .mw-rs-row-badge.mw-rs-row-synced:hover {
+        background: var(--mw-rs-soft-hover, rgba(45, 106, 79, 0.18));
+      }
+      .mw-rs-row-badge.mw-rs-row-ready {
+        background: var(--mw-rs-accent-bg, #2d6a4f);
+        border: 1px solid transparent;
+        color: var(--mw-rs-accent-ink, #ffffff);
+      }
+      .mw-rs-row-badge.mw-rs-row-ready:hover:not(:disabled) {
+        background: var(--mw-rs-accent-hover, #23533d);
+      }
+      .mw-rs-row-badge.mw-rs-row-unmatched {
+        background: transparent;
+        border: 1px solid var(--mw-rs-btn-border, rgba(25, 25, 24, 0.18));
+        color: var(--mw-rs-accent-text, #2d6a4f);
+      }
+      .mw-rs-row-badge.mw-rs-row-unmatched:hover {
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
+        border-color: var(--mw-rs-soft-border, rgba(45, 106, 79, 0.28));
+      }
+
+      #${RETAIL_SYNC_DRAWER_ID} {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 12px 14px;
+        margin: 10px 0;
+        border-radius: 10px;
+        background: var(--mw-rs-surface-2, #f7f7f5);
+        border: 1px solid var(--mw-rs-soft-border, rgba(45, 106, 79, 0.28));
+        color: var(--mw-rs-text, #191918);
+        font-size: 12.5px;
+        line-height: 1.4;
+      }
+      #${RETAIL_SYNC_DRAWER_ID} .mw-rs-drawer-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-weight: 600;
+      }
+      #${RETAIL_SYNC_DRAWER_ID} .mw-rs-drawer-splits {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+      }
+
+      #${RETAIL_SYNC_BAR_ID} :focus-visible,
+      .mw-rs-row-badge:focus-visible,
+      .mw-rs-subnav-link:focus-visible,
+      #${RETAIL_SYNC_DRAWER_ID} :focus-visible {
+        outline: 2px solid var(--mw-rs-focus, #2d6a4f);
+        outline-offset: 2px;
+      }
+    `;
+    (document.head || document.documentElement)?.appendChild?.(style);
+  }
+
+  function sendRuntimeMessage(payload) {
+    try {
+      const res = browserAPI?.runtime?.sendMessage?.(payload);
+      if (res && typeof res.then === "function") {
+        return res.catch(() => null);
+      }
+      return Promise.resolve(res || null);
+    } catch (_) {
+      return Promise.resolve(null);
+    }
+  }
+
+  // --- Correlation Helpers for Native Rows & Detail Drawer ---
+
+  function inferPlatformFromText(lowerText) {
+    if (/\b(?:amazon|amzn|whole foods)\b/.test(lowerText)) return "amazon";
+    if (/\btarget\b/.test(lowerText)) return "target";
+    if (/\b(?:walmart|wal-mart)\b/.test(lowerText)) return "walmart";
+    if (/\bcostco\b/.test(lowerText)) return "costco";
+    if (/\b(?:shop pay|shopify|shop\.app)\b/.test(lowerText)) return "shop_app";
+    return "";
+  }
+
+  function extractCleanNodeText(rootEl) {
+    if (!rootEl) return "";
+    let text = String(rootEl.textContent || "");
+    const ownBadge = rootEl.querySelector?.(`[${RETAIL_SYNC_ROW_ATTR}="1"]`);
+    if (ownBadge?.textContent) {
+      text = text.replace(ownBadge.textContent, " ");
+    }
+    const ownDrawer = rootEl.querySelector?.(`#${RETAIL_SYNC_DRAWER_ID}`);
+    if (ownDrawer?.textContent) {
+      text = text.replace(ownDrawer.textContent, " ");
+    }
+    return text.replace(/\s+/g, " ").trim();
+  }
+
+  function parsePrimaryAmount(cleanText) {
+    const m = cleanText.match(/\$\s*(\d[\d,]*\.\d{2})/);
+    if (!m) return null;
+    const val = Number.parseFloat(m[1].replace(/,/g, ""));
+    return Number.isFinite(val) && val > 0 ? val : null;
+  }
+
+  function findReconciledEntryForText(cleanText, usedKeys = new Set()) {
+    const lower = cleanText.toLowerCase();
+    const rowPlat = inferPlatformFromText(lower);
+    const ledgerEntries = Object.entries(state.reconciledOrders || {}).filter(
+      ([, v]) => v && typeof v === "object" && v.orderId
+    );
+
+    for (const [k, entry] of ledgerEntries) {
+      const oid = normalizeOrderId(entry.orderId);
+      if (oid.length >= 4 && lower.includes(oid)) {
+        usedKeys.add(k);
+        return entry;
+      }
+    }
+
+    const rowAmt = parsePrimaryAmount(cleanText);
+    if (!rowAmt) return null;
+
+    for (const obs of state.observedRetailOrders || []) {
+      if (!obs?.vendorOrderId) continue;
+      if (rowPlat && obs.platform && obs.platform !== "retail" && obs.platform !== rowPlat) continue;
+      if (Math.abs(Number(obs.grandTotal || 0) - rowAmt) > 0.02) continue;
+      const oid = normalizeOrderId(obs.vendorOrderId);
+      for (const [k, entry] of ledgerEntries) {
+        if (usedKeys.has(k)) continue;
+        if (normalizeOrderId(entry.orderId) === oid) {
+          usedKeys.add(k);
+          return entry;
+        }
+      }
+    }
+
+    for (const [k, entry] of ledgerEntries) {
+      if (usedKeys.has(k)) continue;
+      if (rowPlat && entry.sourcePlatform && entry.sourcePlatform !== "retail" && entry.sourcePlatform !== rowPlat) {
+        continue;
+      }
+      if (Math.abs(Number(entry.amount || 0) - rowAmt) <= 0.02) {
+        usedKeys.add(k);
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  function findCandidateMatchForText(cleanText, usedMatchIndices = new Set()) {
+    if (!Array.isArray(state.matches) || state.matches.length === 0) return null;
+    const lower = cleanText.toLowerCase();
+    const rowPlat = inferPlatformFromText(lower);
+    const rowAmt = parsePrimaryAmount(cleanText);
+
+    // 1. Direct order ID match
+    for (let idx = 0; idx < state.matches.length; idx++) {
+      if (usedMatchIndices.has(idx)) continue;
+      const m = state.matches[idx];
+      if (!m || m.syncState === "synced" || m.syncState === "split") continue;
+      const oid = normalizeOrderId(m.order?.orderId);
+      if (oid.length >= 4 && lower.includes(oid)) {
+        usedMatchIndices.add(idx);
+        return { match: m, index: idx };
+      }
+    }
+
+    if (!rowAmt) return null;
+
+    // 2. Observed retailOrdersConnection correlation by vendorOrderId
+    for (const obs of state.observedRetailOrders || []) {
+      if (!obs?.vendorOrderId) continue;
+      if (rowPlat && obs.platform && obs.platform !== "retail" && obs.platform !== rowPlat) continue;
+      if (Math.abs(Number(obs.grandTotal || 0) - rowAmt) > 0.02) continue;
+      const oid = normalizeOrderId(obs.vendorOrderId);
+      for (let idx = 0; idx < state.matches.length; idx++) {
+        if (usedMatchIndices.has(idx)) continue;
+        const m = state.matches[idx];
+        if (!m || m.syncState === "synced" || m.syncState === "split") continue;
+        if (normalizeOrderId(m.order?.orderId) === oid) {
+          usedMatchIndices.add(idx);
+          return { match: m, index: idx };
+        }
+      }
+    }
+
+    // 3. Platform + amount correlation against active exact matches
+    for (let idx = 0; idx < state.matches.length; idx++) {
+      if (usedMatchIndices.has(idx)) continue;
+      const m = state.matches[idx];
+      if (!m || m.syncState === "synced" || m.syncState === "split" || m.tier === "Near Match") continue;
+      const plat = String(m.order?.sourcePlatform || "").toLowerCase();
+      if (rowPlat && plat && plat !== "retail" && plat !== "monarch_retail_sync" && plat !== rowPlat) {
+        continue;
+      }
+      const orderTotal = resolveOrderGrandTotal(m.order);
+      const netAmt = Number(m.order?.netChargedAmount ?? orderTotal ?? 0);
+      if (
+        (orderTotal !== null && Math.abs(orderTotal - rowAmt) <= 0.02) ||
+        (netAmt > 0 && Math.abs(netAmt - rowAmt) <= 0.02)
+      ) {
+        usedMatchIndices.add(idx);
+        return { match: m, index: idx };
+      }
+    }
+    return null;
+  }
+
+  // --- Background State & Action Handlers ---
+
+  function ingestScanState(scanState) {
+    if (!scanState || typeof scanState !== "object") return;
+    state.scanCounts = scanState.counts || null;
+    state.untaggedTxCount = typeof scanState.untaggedTxCount === "number" ? scanState.untaggedTxCount : null;
+    state.receiptCount = typeof scanState.receiptCount === "number" ? scanState.receiptCount : null;
+    if (Array.isArray(scanState.verboseLog) && scanState.verboseLog.length > 0) {
+      state.verboseLog = scanState.verboseLog;
+    }
+
+    const exact = (scanState.matches || []).map((m) => ({
+      ...m,
+      checked: typeof m.checked === "boolean" ? m.checked : !(m.syncState === "synced" || m.syncState === "split"),
+    }));
+    const near = (scanState.nearMatches || []).map((m) => ({
+      ...m,
+      checked: typeof m.checked === "boolean" ? m.checked : false,
+    }));
+
+    state.matches = [...exact, ...near];
+    state.orphanCharges = Array.isArray(scanState.orphanCharges) ? scanState.orphanCharges : [];
+    state.unmatchedReceipts = Array.isArray(scanState.unmatchedReceipts) ? scanState.unmatchedReceipts : [];
+    state.expandedDrawers.clear();
+
+    if (exact.length > 0) {
+      const c = scanState.counts || {};
+      const parts = [];
+      if (c.direct) parts.push(`${c.direct} direct`);
+      if (c.split) parts.push(`${c.split} split`);
+      if (c.tip) parts.push(`${c.tip} tip`);
+      if (c.refund) parts.push(`${c.refund} refund`);
+      state.statusText = `Matched ${exact.length} ${exact.length === 1 ? "order" : "orders"}${parts.length ? ` (${parts.join(", ")})` : ""}${near.length ? ` · ${near.length} near-match to review` : ""}.`;
+      state.statusIsAlert = false;
+    } else if (near.length > 0) {
+      state.statusText = `0 exact matches within tolerance across ${scanState.receiptCount || 0} receipts — review ${near.length} near-match ${near.length === 1 ? "candidate" : "candidates"} below.`;
+      state.statusIsAlert = false;
+    } else if (typeof scanState.receiptCount === "number") {
+      state.statusText = `Scanned ${scanState.receiptCount} receipts and ${scanState.untaggedTxCount || 0} untagged Monarch charges — 0 new matches.`;
+      state.statusIsAlert = false;
+    }
+  }
+
+  async function hydrateFromBackground() {
+    if (state.hydrating) return;
+    state.hydrating = true;
+    try {
+      const res = await sendRuntimeMessage({ type: "MONARCH_RS_GET_STATE" });
+      if (!res || !res.ok) {
+        state.hydrated = true;
+        return;
+      }
+      state.hydrated = true;
+      if (res.settings) {
+        state.settings = { ...state.settings, ...res.settings };
+      }
+      if (Array.isArray(res.retailers)) {
+        state.retailers = res.retailers;
+      }
+      if (Array.isArray(res.categories) && res.categories.length > 0) {
+        state.categories = res.categories;
+      }
+      if (res.reconciledOrders && typeof res.reconciledOrders === "object") {
+        state.reconciledOrders = res.reconciledOrders;
+      }
+      state.undoSummary = res.undoSummary || null;
+      if (res.inProgress) {
+        state.scanning = true;
+        state.verboseLog = Array.isArray(res.verboseLog) ? res.verboseLog : [];
+        state.statusText = state.verboseLog[state.verboseLog.length - 1] || "Receipt scan in progress…";
+      } else if (res.scanState) {
+        ingestScanState(res.scanState);
+      }
+      renderAll();
+    } finally {
+      state.hydrating = false;
+    }
+  }
+
+  async function runInPageScan() {
+    if (state.scanning || state.applying) return;
+    state.collapsed = false;
+    state.scanning = true;
+    state.statusIsAlert = false;
+    state.recoveryAction = null;
+    state.statusText = "Starting receipt scan across connected retailers…";
+    state.verboseLog = [];
+    renderAll();
+
+    const res = await sendRuntimeMessage({
+      type: "MONARCH_RS_RUN_SCAN",
+      lookbackDays: state.settings.lookbackDays,
+      tolerance: state.settings.tolerance,
+      splitMode: state.settings.splitMode,
+      customTag: state.settings.customTag,
+    });
+
+    state.scanning = false;
+    if (!res) {
+      // Fallback if background bridge is unreachable
+      state.statusIsAlert = true;
+      state.statusText = "Could not reach Milkweed background worker. Reload the extension and try again.";
+      renderAll();
+      return;
+    }
+    if (res.cancelled) {
+      state.statusText = "Scan cancelled.";
+      renderAll();
+      return;
+    }
+    if (!res.ok) {
+      state.statusIsAlert = true;
+      const waitHint = res.retryAfterSeconds ? ` Wait ~${Math.ceil(Number(res.retryAfterSeconds))}s and retry.` : "";
+      state.statusText = `Scan failed: ${res.error || "Unknown error"}.${waitHint}`;
+      state.recoveryAction = {
+        label: "Retry scan",
+        onClick: () => runInPageScan(),
+      };
+      renderAll();
+      return;
+    }
+
+    if (Array.isArray(res.categories) && res.categories.length > 0) {
+      state.categories = res.categories;
+    }
+    if (Array.isArray(res.retailers)) {
+      state.retailers = res.retailers;
+    }
+    if (res.reconciledOrders && typeof res.reconciledOrders === "object") {
+      state.reconciledOrders = res.reconciledOrders;
+    }
+    state.undoSummary = res.undoSummary || state.undoSummary;
+    ingestScanState(res.state);
+    renderAll();
+  }
+
+  async function cancelInPageScan() {
+    await sendRuntimeMessage({ type: "MONARCH_RS_CANCEL_SCAN" });
+    state.scanning = false;
+    state.statusText = "Scan cancelled.";
+    renderAll();
+  }
+
+  async function applyMatchesSubset(targetMatches, { paced = false } = {}) {
+    if (state.applying || state.scanning || !Array.isArray(targetMatches) || targetMatches.length === 0) return;
+    state.applying = true;
+    state.statusIsAlert = false;
+    state.recoveryAction = null;
+    state.statusText = `Applying ${targetMatches.length} ${targetMatches.length === 1 ? "match" : "matches"} to Monarch…`;
+    renderAll();
+
+    const res = await sendRuntimeMessage({
+      type: "MONARCH_RS_APPLY_MATCHES",
+      matches: targetMatches,
+      splitMode: state.settings.splitMode,
+      customTag: state.settings.customTag,
+      paced,
+    });
+
+    state.applying = false;
+    if (!res || !res.ok) {
+      state.statusIsAlert = true;
+      state.statusText = `Apply failed: ${res?.error || "Could not reach Milkweed background worker."}`;
+      renderAll();
+      return;
+    }
+
+    if (res.reconciledOrders && typeof res.reconciledOrders === "object") {
+      state.reconciledOrders = res.reconciledOrders;
+      try {
+        window.localStorage?.setItem?.(RECONCILED_ORDERS_KEY, JSON.stringify(res.reconciledOrders));
+      } catch (_) {}
+      window.dispatchEvent(
+        new CustomEvent("milkweed:reconciled-orders-change", {
+          detail: { reconciledOrders: res.reconciledOrders },
+        })
+      );
+    }
+    state.undoSummary = res.undoSummary || null;
+
+    const resultByKey = new Map();
+    for (const r of res.results || []) {
+      if (r?.matchKey) resultByKey.set(r.matchKey, r);
+    }
+
+    for (const m of state.matches) {
+      const outcome = resultByKey.get(m.matchKey);
+      if (!outcome) continue;
+      if (outcome.ok) {
+        m.syncState = outcome.syncState || "synced";
+        m.syncError = null;
+        m.checked = false;
+      } else {
+        m.syncState = "failed";
+        m.syncError = outcome.error || "Update failed";
+      }
+    }
+
+    if (res.recoveryError) {
+      state.statusIsAlert = true;
+      const waitSec = res.recoveryError.retryAfterSeconds
+        ? ` (retry in ~${Math.ceil(Number(res.recoveryError.retryAfterSeconds))}s)`
+        : "";
+      state.statusText = `Applied ${res.appliedCount}, paused on Monarch error: ${res.recoveryError.message}${waitSec}`;
+      state.recoveryAction = {
+        label: "Retry remaining",
+        onClick: () => applySelectedMatches({ paced: true }),
+      };
+    } else if (res.failedCount > 0) {
+      state.statusIsAlert = true;
+      state.statusText =
+        res.appliedCount > 0
+          ? `Applied ${res.appliedCount}, ${res.failedCount} failed: ${res.lastErrorMsg}`
+          : `Failed (${res.failedCount}): ${res.lastErrorMsg}`;
+    } else {
+      state.statusIsAlert = false;
+      state.statusText = `Applied ${res.appliedCount} ${res.appliedCount === 1 ? "update" : "updates"} to Monarch.`;
+    }
+
+    renderAll();
+  }
+
+  function getVisibleSelectedMatches() {
+    const q = state.filterQuery.trim().toLowerCase();
+    return state.matches.filter((m) => {
+      if (!m || !m.checked || m.syncState === "synced" || m.syncState === "split") return false;
+      if (!q) return true;
+      return buildMatchSearchText(m).includes(q);
+    });
+  }
+
+  function applySelectedMatches({ paced = false } = {}) {
+    const selected = getVisibleSelectedMatches();
+    if (selected.length === 0) return;
+    return applyMatchesSubset(selected, { paced });
+  }
+
+  async function undoLastSync({ paced = false } = {}) {
+    if (state.undoing || state.applying || !state.undoSummary) return;
+    state.undoing = true;
+    state.statusIsAlert = false;
+    state.recoveryAction = null;
+    state.statusText = `Reverting ${state.undoSummary.count} ${state.undoSummary.count === 1 ? "transaction" : "transactions"} in Monarch…`;
+    renderAll();
+
+    const res = await sendRuntimeMessage({
+      type: "MONARCH_RS_UNDO_LAST",
+      paced,
+    });
+
+    state.undoing = false;
+    if (!res || !res.ok) {
+      state.statusIsAlert = true;
+      state.statusText = res?.error || "Undo failed.";
+      renderAll();
+      return;
+    }
+
+    if (res.reconciledOrders && typeof res.reconciledOrders === "object") {
+      state.reconciledOrders = res.reconciledOrders;
+      try {
+        window.localStorage?.setItem?.(RECONCILED_ORDERS_KEY, JSON.stringify(res.reconciledOrders));
+      } catch (_) {}
+      window.dispatchEvent(
+        new CustomEvent("milkweed:reconciled-orders-change", {
+          detail: { reconciledOrders: res.reconciledOrders },
+        })
+      );
+    }
+    state.undoSummary = res.undoSummary || null;
+
+    const revertedSet = new Set((res.revertedTxIds || []).map((id) => String(id)));
+    for (const m of state.matches) {
+      const hit = (m.transactions || []).some((t) => revertedSet.has(String(t?.id || "")));
+      if (hit) {
+        m.syncState = null;
+        m.checked = m.tier !== "Near Match";
+      }
+    }
+
+    if (res.recoveryError) {
+      state.statusIsAlert = true;
+      state.statusText = `Reverted ${res.reverted}, paused on Monarch error: ${res.recoveryError.message}`;
+      state.recoveryAction = {
+        label: "Retry undo",
+        onClick: () => undoLastSync({ paced: true }),
+      };
+    } else {
+      state.statusIsAlert = res.failed > 0;
+      state.statusText =
+        res.failed > 0
+          ? `Reverted ${res.reverted} (${res.failed} failed${res.error ? `: ${res.error}` : ""}).`
+          : `Reverted ${res.reverted} ${res.reverted === 1 ? "transaction" : "transactions"}.`;
+    }
+
+    renderAll();
+  }
+
+  // --- DOM Builders ---
+
+  function buildMatchSearchText(match) {
+    const o = match?.order || {};
+    const items = (o.items || []).map((i) => i?.name || i?.title || "").join(" ");
+    const txAmts = (match?.transactions || []).map((t) => Math.abs(Number(t?.amount || 0)).toFixed(2)).join(" ");
+    return `${o.merchantName || ""} ${o.orderId || ""} ${o.orderDate || ""} ${resolveOrderGrandTotal(o) ?? ""} ${txAmts} ${items} ${match?.selectedCategoryName || match?.categoryId || ""}`.toLowerCase();
+  }
+
+  function buildCategorySelectEl(selectedId, fallbackLabel, className, ariaLabel) {
+    const sel = document.createElement("select");
+    sel.className = className;
+    sel.setAttribute("aria-label", ariaLabel);
+    if (Array.isArray(state.categories) && state.categories.length > 0) {
+      if (!selectedId) {
+        const keepOpt = document.createElement("option");
+        keepOpt.value = "";
+        keepOpt.textContent = "— Keep current —";
+        keepOpt.selected = true;
+        sel.appendChild(keepOpt);
+      }
+      for (const c of state.categories) {
+        const opt = document.createElement("option");
+        opt.value = c.id;
+        opt.textContent = c.name;
+        if (selectedId && String(c.id) === String(selectedId)) {
+          opt.selected = true;
+        }
+        sel.appendChild(opt);
+      }
+      if (selectedId) sel.value = String(selectedId);
+    } else {
+      const opt = document.createElement("option");
+      opt.value = fallbackLabel || "Shopping";
+      opt.textContent = fallbackLabel || "Shopping";
+      opt.selected = true;
+      sel.appendChild(opt);
+    }
+    return sel;
+  }
+
+  function buildOrderTotalsInline(order) {
+    const wrap = document.createElement("span");
+    wrap.className = "mw-rs-order-totals tabular";
+    const grand = resolveOrderGrandTotal(order);
+    if (grand !== null) {
+      const gt = document.createElement("span");
+      gt.className = "mw-rs-order-total";
+      gt.textContent = formatMoney(grand);
+      wrap.appendChild(gt);
+    }
+
+    const parts = [];
+    if (order?.tax && Number(order.tax) > 0) parts.push(`+${formatMoney(order.tax)} tax`);
+    if (order?.shipping && Number(order.shipping) > 0) parts.push(`+${formatMoney(order.shipping)} ship`);
+    if (order?.tip && Number(order.tip) > 0) parts.push(`+${formatMoney(order.tip)} tip`);
+    if (parts.length > 0) {
+      const chip = document.createElement("span");
+      chip.className = "mw-rs-order-chip";
+      chip.textContent = ` (${parts.join(" ")})`;
+      wrap.appendChild(chip);
+    }
+    if (order?.giftCardAmount && Number(order.giftCardAmount) > 0) {
+      const gc = document.createElement("span");
+      gc.className = "mw-rs-order-chip";
+      gc.textContent = ` · -${formatMoney(order.giftCardAmount)} gift card`;
+      wrap.appendChild(gc);
+    }
+    if (
+      order?.netChargedAmount !== null &&
+      order?.netChargedAmount !== undefined &&
+      Number(order.netChargedAmount) > 0 &&
+      grand !== null &&
+      Math.abs(Number(order.netChargedAmount) - grand) >= 0.01
+    ) {
+      const net = document.createElement("span");
+      net.className = "mw-rs-order-chip";
+      net.textContent = ` → ${formatMoney(order.netChargedAmount)} net`;
+      wrap.appendChild(net);
+    }
+    return wrap;
+  }
+
+  function buildInlineSplitDrawerTd(match, index) {
+    const td = document.createElement("td");
+    td.colSpan = 5;
+    td.style.padding = "0";
+
+    const box = document.createElement("div");
+    box.className = "mw-rs-inline-drawer";
+
+    const items = Array.isArray(match.order?.items) ? match.order.items : [];
+    const splits = Array.isArray(match.previewSplits) ? match.previewSplits : [];
+    const showSplits = Boolean(match.canItemSplit && splits.length > 1 && state.settings.splitMode === "split");
+    const splitByIdx = new Map();
+    splits.forEach((sp, sIdx) => {
+      const k = typeof sp?._itemIndex === "number" ? sp._itemIndex : sIdx;
+      splitByIdx.set(k, sp);
+    });
+
+    items.forEach((it, itemIdx) => {
+      const row = document.createElement("div");
+      row.className = "mw-rs-split-line";
+
+      const left = document.createElement("span");
+      left.textContent = `${Number(it.quantity || 1)}× ${it.name || it.title || "Item"}`;
+
+      const right = document.createElement("span");
+      right.className = "mw-rs-split-right tabular";
+
+      const unitP = it.unitPrice ?? it.price;
+      if (unitP !== null && unitP !== undefined && Number.isFinite(Number(unitP))) {
+        const pSpan = document.createElement("span");
+        pSpan.textContent = formatMoney(Number(unitP));
+        right.appendChild(pSpan);
+      }
+
+      if (showSplits) {
+        const sp = splitByIdx.get(itemIdx);
+        if (sp) {
+          const pill = document.createElement("span");
+          pill.className = "mw-rs-split-pill";
+          pill.textContent = `Split ${Number(sp.amount) >= 0 ? "+" : "-"}${formatMoney(Math.abs(Number(sp.amount)))}`;
+          right.appendChild(pill);
+        }
+        const selectedItemCat = Array.isArray(match.itemCategories) ? match.itemCategories[itemIdx] : null;
+        const itemSel = buildCategorySelectEl(
+          selectedItemCat,
+          String(selectedItemCat || "Shopping"),
+          "mw-rs-item-cat-select",
+          `Split category for ${it.name || it.title || "item"}`
+        );
+        itemSel.addEventListener("change", async () => {
+          if (!Array.isArray(match.itemCategories)) match.itemCategories = [];
+          match.itemCategories[itemIdx] = itemSel.value;
+          const chosenOpt = Array.from(itemSel.options || []).find((o) => o.value === itemSel.value);
+          const updated = await sendRuntimeMessage({
+            type: "MONARCH_RS_UPDATE_MATCH_PREFS",
+            match,
+            itemIndex: itemIdx,
+            categoryName: chosenOpt?.textContent || "",
+            categories: state.categories,
+            splitMode: state.settings.splitMode,
+          });
+          if (updated?.ok && updated.match) {
+            state.matches[index] = { ...updated.match, checked: match.checked };
+            renderWorkspaceBar();
+          }
+        });
+        right.appendChild(itemSel);
+      }
+
+      row.append(left, right);
+      box.appendChild(row);
+    });
+
+    const isMultiTx = Array.isArray(match.updates) && match.updates.length > 1;
+    const noteId = `mw-rs-note-${index}`;
+    const noteLbl = document.createElement("label");
+    noteLbl.className = "mw-rs-note-label";
+    noteLbl.setAttribute("for", noteId);
+    noteLbl.textContent = isMultiTx
+      ? "Monarch note (read-only for multi-shipment matches):"
+      : "Monarch note (editable — preserves existing notes):";
+
+    const noteArea = document.createElement("textarea");
+    noteArea.id = noteId;
+    noteArea.className = "mw-rs-note-input";
+    noteArea.rows = 3;
+    noteArea.readOnly = isMultiTx;
+    noteArea.value =
+      match.customNotes !== null && match.customNotes !== undefined
+        ? match.customNotes
+        : match.defaultMergedNote || match.notes || "";
+    noteArea.addEventListener("input", () => {
+      match.customNotes = noteArea.value;
+    });
+
+    box.append(noteLbl, noteArea);
+    td.appendChild(box);
+    return td;
+  }
+
+  function computeSubtitle(domReconciledRows, domUnmatchedRows) {
+    let milkweedMatchedOnPage = 0;
+    let remainingUnmatchedOnPage = 0;
+    if (Array.isArray(state.observedRetailOrders) && state.observedRetailOrders.length > 0) {
+      for (const obs of state.observedRetailOrders) {
+        const oid = normalizeOrderId(obs?.vendorOrderId);
+        const inLedger =
+          Boolean(obs?.milkweedReconciled) ||
+          (oid &&
+            Object.values(state.reconciledOrders || {}).some(
+              (e) => normalizeOrderId(e?.orderId) === oid
+            ));
+        if (inLedger) milkweedMatchedOnPage += 1;
+        else if (obs?.nativeUnmatched) remainingUnmatchedOnPage += 1;
+      }
+    }
+
+    const syncedDisplayCount = Math.max(milkweedMatchedOnPage, domReconciledRows);
+    const unmatchedDisplayCount =
+      state.observedRetailOrders.length > 0 ? remainingUnmatchedOnPage : domUnmatchedRows;
+    const ledgerCount = Object.keys(state.reconciledOrders || {}).length;
+
+    if (syncedDisplayCount > 0 && unmatchedDisplayCount > 0) {
+      return `${syncedDisplayCount} matched by Milkweed · ${unmatchedDisplayCount} unmatched ready to scan.`;
+    }
+    if (syncedDisplayCount > 0) {
+      return `${syncedDisplayCount} ${syncedDisplayCount === 1 ? "order" : "orders"} matched by Milkweed.`;
+    }
+    if (unmatchedDisplayCount > 0) {
+      return `${unmatchedDisplayCount} unmatched ${unmatchedDisplayCount === 1 ? "order" : "orders"} ready to scan in Milkweed.`;
+    }
+    if (ledgerCount > 0) {
+      return `${ledgerCount} ${ledgerCount === 1 ? "order" : "orders"} reconciled in Milkweed across Amazon, Target, Walmart, Costco, and Shop Pay.`;
+    }
+    return "Reconcile Amazon, Target, Walmart, Costco, and Shop Pay orders directly on this page.";
+  }
+
+  function renderWorkspaceBar(domReconciledRows = 0, domUnmatchedRows = 0) {
+    const hostContainer =
+      document.querySelector('[data-external-id="retail-orders-content"]')?.parentElement ||
+      document.querySelector('[data-external-id="retail-sync-banner"]')?.parentElement ||
+      document.querySelector('[data-external-id="retail-sync-tab"]') ||
+      document.querySelector("main");
+    if (!hostContainer) return;
+
+    const dark = isDarkTheme();
+    const anchorBefore =
+      hostContainer.querySelector?.('[data-external-id="retail-orders-content"]') ||
+      hostContainer.querySelector?.('[data-external-id="retail-sync-banner"]') ||
+      hostContainer.firstElementChild ||
+      null;
+
+    let bar = document.getElementById(RETAIL_SYNC_BAR_ID);
+    if (!bar) {
+      bar = document.createElement("section");
+      bar.id = RETAIL_SYNC_BAR_ID;
+      bar.setAttribute("aria-label", "Milkweed Retail Sync workspace");
+      if (anchorBefore && anchorBefore.parentElement === hostContainer) {
+        hostContainer.insertBefore(bar, anchorBefore);
+      } else {
+        hostContainer.appendChild(bar);
+      }
+    } else if (bar.parentElement !== hostContainer) {
+      if (anchorBefore && anchorBefore.parentElement === hostContainer) {
+        hostContainer.insertBefore(bar, anchorBefore);
+      } else {
+        hostContainer.appendChild(bar);
+      }
+    }
+    applyThemeVars(bar, dark);
+
+    const children = [];
+
+    // 1. Top Row: Brand + Subtitle + Retailer Connection Strip + Collapse Toggle
+    const topRow = document.createElement("div");
+    topRow.className = "mw-rs-top-row";
+
+    const brandGroup = document.createElement("div");
+    brandGroup.className = "mw-rs-brand-group";
+
+    const iconBox = document.createElement("span");
+    iconBox.className = "mw-rs-brand-icon";
+    iconBox.appendChild(createBotanicalIcon(17));
+
+    const copyWrap = document.createElement("div");
+    copyWrap.className = "mw-rs-bar-copy";
+
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "mw-rs-bar-title";
+    titleSpan.textContent = "Milkweed Retail Sync";
+
+    const subSpan = document.createElement("span");
+    subSpan.className = "mw-rs-bar-sub";
+    subSpan.textContent = computeSubtitle(domReconciledRows, domUnmatchedRows);
+
+    copyWrap.append(titleSpan, subSpan);
+    brandGroup.append(iconBox, copyWrap);
+
+    const strip = document.createElement("div");
+    strip.className = "mw-rs-retailers-strip";
+
+    for (const r of state.retailers) {
+      const shortLabel = SHORT_STORE_NAMES[r.id] || r.displayName || r.id;
+      const openHref = !r.authenticated ? safeHttpUrl(r.signinUrl) : "";
+      const pill = document.createElement(openHref ? "a" : "span");
+      pill.className = "mw-rs-store-pill";
+      if (openHref) {
+        pill.setAttribute("href", openHref);
+        pill.setAttribute("target", "_blank");
+        pill.setAttribute("rel", "noopener noreferrer");
+        pill.title = `${shortLabel}: sign in required — click to open ${shortLabel}`;
+      } else {
+        pill.title = r.email ? `${shortLabel}: ${r.email}` : `${shortLabel}: connected`;
+      }
+
+      const dot = document.createElement("span");
+      dot.className = `mw-rs-dot ${r.authenticated ? "is-ok" : "is-warn"}`;
+      dot.setAttribute("aria-hidden", "true");
+
+      const nameNode = document.createElement("span");
+      nameNode.textContent = shortLabel;
+      pill.append(dot, nameNode);
+
+      if (typeof r.lastScanCount === "number") {
+        const cnt = document.createElement("span");
+        cnt.className = "mw-rs-store-count tabular";
+        cnt.textContent = `(${r.lastScanCount})`;
+        pill.appendChild(cnt);
+      } else if (!r.authenticated && openHref) {
+        const sign = document.createElement("span");
+        sign.className = "mw-rs-store-count";
+        sign.textContent = "Sign in ↗";
+        pill.appendChild(sign);
+      }
+      strip.appendChild(pill);
+    }
+
+    const retailersBtn = document.createElement("button");
+    retailersBtn.type = "button";
+    retailersBtn.className = "mw-rs-btn mw-rs-btn-xs";
+    retailersBtn.textContent = "Retailers ↗";
+    retailersBtn.setAttribute("aria-label", "Retailers ↗ settings in Milkweed");
+    retailersBtn.addEventListener("click", () => {
+      sendRuntimeMessage({
+        type: "OPEN_MILKWEED_TAB",
+        autoScan: false,
+        initialView: "retailers",
+      });
+    });
+    strip.appendChild(retailersBtn);
+
+    const collapseBtn = document.createElement("button");
+    collapseBtn.type = "button";
+    collapseBtn.className = "mw-rs-btn mw-rs-btn-xs";
+    collapseBtn.textContent = state.collapsed ? "Expand ▾" : "Hide ▴";
+    collapseBtn.setAttribute("aria-expanded", state.collapsed ? "false" : "true");
+    collapseBtn.addEventListener("click", () => {
+      state.collapsed = !state.collapsed;
+      renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+    });
+    strip.appendChild(collapseBtn);
+
+    topRow.append(brandGroup, strip);
+    children.push(topRow);
+
+    if (state.collapsed) {
+      replaceChildrenCompat(bar, children);
+      return;
+    }
+
+    // 2. Controls & Action Row
+    const controlsRow = document.createElement("div");
+    controlsRow.className = "mw-rs-controls-row";
+
+    const selectsGroup = document.createElement("div");
+    selectsGroup.className = "mw-rs-selects-group";
+
+    const buildLabeledSelect = (id, labelText, options, currentVal, onChange) => {
+      const wrap = document.createElement("label");
+      wrap.className = "mw-rs-field";
+      wrap.setAttribute("for", id);
+      const span = document.createElement("span");
+      span.textContent = labelText;
+      const sel = document.createElement("select");
+      sel.id = id;
+      sel.className = "mw-rs-select";
+      for (const optDef of options) {
+        const opt = document.createElement("option");
+        opt.value = optDef.value;
+        opt.textContent = optDef.label;
+        if (String(optDef.value) === String(currentVal)) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      sel.value = String(currentVal);
+      sel.addEventListener("change", () => onChange(sel.value));
+      wrap.append(span, sel);
+      return wrap;
+    };
+
+    selectsGroup.append(
+      buildLabeledSelect(
+        "mw-rs-lookback",
+        "Lookback",
+        [
+          { value: "30", label: "30 days" },
+          { value: "60", label: "60 days" },
+          { value: "90", label: "90 days" },
+          { value: "365", label: "1 year" },
+          { value: "1095", label: "3 years" },
+          { value: "1825", label: "5 years" },
+        ],
+        String(state.settings.lookbackDays || 60),
+        (val) => {
+          state.settings.lookbackDays = Number.parseInt(val, 10) || 60;
+          try {
+            browserAPI?.storage?.local?.set?.({ lookback_days: state.settings.lookbackDays });
+          } catch (_) {}
+        }
+      ),
+      buildLabeledSelect(
+        "mw-rs-tolerance",
+        "Tolerance",
+        [
+          { value: "0.00", label: "Exact" },
+          { value: "0.01", label: "±$0.01" },
+          { value: "0.05", label: "±$0.05" },
+          { value: "0.25", label: "±$0.25" },
+        ],
+        Number(state.settings.tolerance ?? 0.01).toFixed(2),
+        (val) => {
+          const num = Number.parseFloat(val);
+          if (Number.isFinite(num)) {
+            state.settings.tolerance = num;
+            try {
+              browserAPI?.storage?.local?.set?.({ tolerance: num });
+            } catch (_) {}
+          }
+        }
+      ),
+      buildLabeledSelect(
+        "mw-rs-split-mode",
+        "Multi-item",
+        [
+          { value: "split", label: "Itemized splits" },
+          { value: "single", label: "Single category" },
+        ],
+        String(state.settings.splitMode || "split"),
+        (val) => {
+          state.settings.splitMode = val === "single" ? "single" : "split";
+          try {
+            browserAPI?.storage?.local?.set?.({ split_mode: state.settings.splitMode });
+          } catch (_) {}
+          renderAll();
+        }
+      )
+    );
+
+    const actionsGroup = document.createElement("div");
+    actionsGroup.className = "mw-rs-actions-group";
+
+    const scanBtn = document.createElement("button");
+    scanBtn.type = "button";
+    scanBtn.className = "mw-rs-scan-btn";
+    scanBtn.disabled = state.scanning || state.applying;
+    scanBtn.textContent = state.scanning ? "Scanning…" : "Scan receipts";
+    scanBtn.addEventListener("click", () => runInPageScan());
+    actionsGroup.appendChild(scanBtn);
+
+    if (state.scanning) {
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "mw-rs-btn mw-rs-cancel-btn";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.addEventListener("click", () => cancelInPageScan());
+      actionsGroup.appendChild(cancelBtn);
+    }
+
+    const selectedMatches = getVisibleSelectedMatches();
+    const applyBtn = document.createElement("button");
+    applyBtn.type = "button";
+    applyBtn.className = "mw-rs-btn mw-rs-btn-soft mw-rs-apply-btn tabular";
+    applyBtn.disabled = state.applying || state.scanning || selectedMatches.length === 0;
+    applyBtn.textContent = state.applying
+      ? "Applying…"
+      : `Apply matches (${selectedMatches.length})`;
+    applyBtn.addEventListener("click", () => applySelectedMatches());
+    actionsGroup.appendChild(applyBtn);
+
+    if (state.undoSummary && state.undoSummary.count > 0) {
+      const undoBtn = document.createElement("button");
+      undoBtn.type = "button";
+      undoBtn.className = "mw-rs-btn mw-rs-undo-btn tabular";
+      undoBtn.disabled = state.undoing || state.applying;
+      const prefix = state.undoSummary.source === "auto" ? "Undo auto-sync" : "Undo last sync";
+      undoBtn.textContent = state.undoing ? "Reverting…" : `${prefix} (${state.undoSummary.count})`;
+      undoBtn.addEventListener("click", () => undoLastSync());
+      actionsGroup.appendChild(undoBtn);
+    }
+
+    if (state.verboseLog.length > 0) {
+      const logBtn = document.createElement("button");
+      logBtn.type = "button";
+      logBtn.className = "mw-rs-btn mw-rs-btn-xs mw-rs-log-toggle";
+      logBtn.textContent = state.logOpen ? "Log ▴" : "Log ▾";
+      logBtn.setAttribute("aria-expanded", state.logOpen ? "true" : "false");
+      logBtn.addEventListener("click", () => {
+        state.logOpen = !state.logOpen;
+        renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+      });
+      actionsGroup.appendChild(logBtn);
+    }
+
+    controlsRow.append(selectsGroup, actionsGroup);
+    children.push(controlsRow);
+
+    // 3. Status / Recovery Banner
+    if (state.statusText) {
+      const statusBar = document.createElement("div");
+      statusBar.className = `mw-rs-status-bar${state.statusIsAlert ? " is-alert" : ""}`;
+      const msgSpan = document.createElement("span");
+      msgSpan.className = "mw-rs-status-msg";
+      msgSpan.textContent = state.statusText;
+      statusBar.appendChild(msgSpan);
+
+      if (state.recoveryAction) {
+        const actWrap = document.createElement("div");
+        actWrap.className = "mw-rs-status-actions";
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "mw-rs-btn mw-rs-btn-primary mw-rs-btn-xs";
+        retryBtn.textContent = state.recoveryAction.label;
+        retryBtn.addEventListener("click", state.recoveryAction.onClick);
+        actWrap.appendChild(retryBtn);
+        statusBar.appendChild(actWrap);
+      }
+      children.push(statusBar);
+    }
+
+    // 4. Collapsible Live Progress Log + Copy text
+    if (state.logOpen && state.verboseLog.length > 0) {
+      const logWrap = document.createElement("div");
+      logWrap.className = "mw-rs-log-wrap";
+
+      const logHead = document.createElement("div");
+      logHead.className = "mw-rs-log-head";
+      const logTitle = document.createElement("span");
+      logTitle.className = "mw-rs-note-label";
+      logTitle.textContent = "Scan output";
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "mw-rs-btn mw-rs-btn-xs";
+      copyBtn.textContent = "Copy text";
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(state.verboseLog.join("\n"));
+          copyBtn.textContent = "Copied!";
+          setTimeout(() => {
+            if (copyBtn.isConnected) copyBtn.textContent = "Copy text";
+          }, 1600);
+        } catch (_) {
+          copyBtn.textContent = "Select below to copy";
+        }
+      });
+      logHead.append(logTitle, copyBtn);
+
+      const pre = document.createElement("pre");
+      pre.className = "mw-rs-log-pre";
+      pre.textContent = state.verboseLog.join("\n");
+      logWrap.append(logHead, pre);
+      children.push(logWrap);
+    }
+
+    // 5. Filter + Responsive Matches Table
+    if (state.matches.length > 0) {
+      const filterInput = document.createElement("input");
+      filterInput.type = "search";
+      filterInput.className = "mw-rs-filter-input";
+      filterInput.placeholder = "Filter matches by merchant, item, amount, or order #";
+      filterInput.setAttribute("aria-label", "Filter receipt matches");
+      filterInput.value = state.filterQuery;
+      filterInput.addEventListener("input", () => {
+        state.filterQuery = filterInput.value;
+        renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+      });
+      children.push(filterInput);
+
+      const q = state.filterQuery.trim().toLowerCase();
+      const visibleEntries = [];
+      state.matches.forEach((m, idx) => {
+        if (!q || buildMatchSearchText(m).includes(q)) {
+          visibleEntries.push({ match: m, index: idx });
+        }
+      });
+
+      const tableWrap = document.createElement("div");
+      tableWrap.className = "mw-rs-table-wrapper";
+      tableWrap.setAttribute("tabindex", "0");
+      tableWrap.setAttribute("role", "region");
+      tableWrap.setAttribute("aria-label", "Milkweed receipt matches");
+
+      const table = document.createElement("table");
+      table.className = "mw-rs-table";
+
+      const thead = document.createElement("thead");
+      const headTr = document.createElement("tr");
+
+      const thCheck = document.createElement("th");
+      thCheck.className = "mw-rs-col-check";
+      thCheck.setAttribute("scope", "col");
+      const selectAllCb = document.createElement("input");
+      selectAllCb.type = "checkbox";
+      selectAllCb.className = "mw-rs-select-all";
+      selectAllCb.setAttribute("aria-label", "Select all visible matches");
+      const selectableVisible = visibleEntries.filter(
+        ({ match }) => match.syncState !== "synced" && match.syncState !== "split"
+      );
+      selectAllCb.checked =
+        selectableVisible.length > 0 && selectableVisible.every(({ match }) => Boolean(match.checked));
+      selectAllCb.disabled = selectableVisible.length === 0;
+      selectAllCb.addEventListener("change", () => {
+        for (const { match } of selectableVisible) {
+          match.checked = selectAllCb.checked;
+        }
+        renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+      });
+      thCheck.appendChild(selectAllCb);
+      headTr.appendChild(thCheck);
+
+      for (const colTitle of ["Monarch Charge", "Receipt / Order", "Match type", "Category"]) {
+        const th = document.createElement("th");
+        th.setAttribute("scope", "col");
+        th.textContent = colTitle;
+        headTr.appendChild(th);
+      }
+      thead.appendChild(headTr);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+
+      for (const { match, index } of visibleEntries) {
+        const order = match.order || {};
+        const merchantName = order.merchantName || "Retail";
+        const isSynced = match.syncState === "synced" || match.syncState === "split";
+        const isFailed = match.syncState === "failed";
+        const isNear = match.tier === "Near Match";
+
+        const tr = document.createElement("tr");
+        tr.className = "mw-rs-match-row";
+        tr.setAttribute("data-match-index", String(index));
+
+        // Col 1: Checkbox
+        const tdCheck = document.createElement("td");
+        tdCheck.className = "mw-rs-col-check";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "mw-rs-match-cb";
+        cb.checked = isSynced ? false : Boolean(match.checked);
+        cb.disabled = isSynced;
+        cb.setAttribute("aria-label", `Select match for ${merchantName} order`);
+        cb.addEventListener("change", () => {
+          match.checked = cb.checked;
+          renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+        });
+        tdCheck.appendChild(cb);
+
+        // Col 2: Monarch Charge (signed $ link to Monarch tx + MM-DD date)
+        const tdCharge = document.createElement("td");
+        tdCharge.className = "mw-rs-charge-cell tabular";
+        (match.transactions || []).forEach((tx) => {
+          const entry = document.createElement("div");
+          const amt = Math.abs(Number(tx?.amount || 0));
+          const isCredit = Boolean(tx?.isCredit || Number(tx?.amount) > 0);
+          const signed = `${isCredit ? "+" : "-"}${formatMoney(amt)}`;
+          if (tx?.id) {
+            const txHref = `/transactions?transactionId=${encodeURIComponent(tx.id)}`;
+            const link = document.createElement("a");
+            link.className = "mw-rs-charge-link";
+            link.setAttribute("href", txHref);
+            link.textContent = `${signed} ↗`;
+            link.addEventListener("click", (e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              navigateSpa(txHref);
+            });
+            entry.appendChild(link);
+          } else {
+            const s = document.createElement("span");
+            s.textContent = signed;
+            entry.appendChild(s);
+          }
+          const mmDd = formatMonthDay(tx?.date);
+          if (mmDd) {
+            const d = document.createElement("div");
+            d.className = "mw-rs-charge-meta";
+            d.textContent = tx?.accountName ? `${mmDd} · ${tx.accountName}` : mmDd;
+            entry.appendChild(d);
+          }
+          tdCharge.appendChild(entry);
+        });
+
+        // Col 3: Receipt / Order (side-by-side total, store link without order ID, MM-DD, numbered items, Splits & note)
+        const tdOrder = document.createElement("td");
+        const headLine = document.createElement("div");
+        headLine.className = "mw-rs-order-head";
+        headLine.appendChild(buildOrderTotalsInline(order));
+
+        const safeOrderUrl = safeHttpUrl(order.orderUrl);
+        if (safeOrderUrl) {
+          const storeLink = document.createElement("a");
+          storeLink.className = "mw-rs-merchant-link";
+          storeLink.setAttribute("href", safeOrderUrl);
+          storeLink.setAttribute("target", "_blank");
+          storeLink.setAttribute("rel", "noopener noreferrer");
+          storeLink.textContent = `${merchantName} ↗`;
+          headLine.appendChild(storeLink);
+        } else {
+          const storeSpan = document.createElement("span");
+          storeSpan.className = "mw-rs-merchant-link";
+          storeSpan.textContent = merchantName;
+          headLine.appendChild(storeSpan);
+        }
+
+        const orderMmDd = formatMonthDay(order.orderDate);
+        if (orderMmDd) {
+          const dSpan = document.createElement("span");
+          dSpan.className = "mw-rs-order-chip tabular";
+          dSpan.textContent = orderMmDd;
+          headLine.appendChild(dSpan);
+        }
+        tdOrder.appendChild(headLine);
+
+        const realItems = (order.items || []).filter((it) => !isSyntheticOrderStubItem(it, order));
+        if (realItems.length > 0) {
+          const ol = document.createElement("ol");
+          ol.className = "mw-rs-items-ol";
+          realItems.forEach((it, itemIdx) => {
+            const li = document.createElement("li");
+            li.className = "mw-rs-items-li";
+            const num = document.createElement("span");
+            num.className = "mw-rs-item-num tabular";
+            num.setAttribute("aria-hidden", "true");
+            num.textContent = `${itemIdx + 1}.`;
+            const nm = document.createElement("span");
+            nm.className = "mw-rs-item-name";
+            const qty = Number(it.quantity || 1) > 1 ? `${it.quantity}× ` : "";
+            nm.textContent = `${qty}${it.name || it.title || "Item"}`;
+            li.append(num, nm);
+
+            const unitVal = it.unitPrice ?? it.price;
+            if (unitVal !== null && unitVal !== undefined && Number.isFinite(Number(unitVal))) {
+              const p = document.createElement("span");
+              p.className = "mw-rs-item-price tabular";
+              p.textContent = formatMoney(Number(unitVal) * Number(it.quantity || 1));
+              li.appendChild(p);
+            }
+            ol.appendChild(li);
+          });
+          tdOrder.appendChild(ol);
+        }
+
+        const drawerOpen = state.expandedDrawers.has(index);
+        const drawerId = `mw-rs-inline-drawer-${index}`;
+        const expandBtn = document.createElement("button");
+        expandBtn.type = "button";
+        expandBtn.className = "mw-rs-expand-btn";
+        expandBtn.setAttribute("aria-expanded", drawerOpen ? "true" : "false");
+        expandBtn.setAttribute("aria-controls", drawerId);
+        expandBtn.textContent = drawerOpen ? "▾ Splits & note" : "› Splits & note";
+        expandBtn.addEventListener("click", () => {
+          if (state.expandedDrawers.has(index)) state.expandedDrawers.delete(index);
+          else state.expandedDrawers.add(index);
+          renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+        });
+        tdOrder.appendChild(expandBtn);
+
+        if (isNear && match.reason) {
+          const nearReason = document.createElement("span");
+          nearReason.className = "mw-rs-near-reason";
+          nearReason.textContent = match.reason;
+          tdOrder.appendChild(nearReason);
+        }
+
+        // Col 4: Match type / Sync state
+        const tdStatus = document.createElement("td");
+        if (isSynced && match.transactions?.[0]?.id) {
+          const pill = document.createElement("span");
+          pill.className = "mw-rs-tier-tag is-synced";
+          pill.textContent = match.syncState === "split" ? "Split" : "Synced";
+          const txHref = `/transactions?transactionId=${encodeURIComponent(match.transactions[0].id)}`;
+          const viewA = document.createElement("a");
+          viewA.className = "mw-rs-charge-link";
+          viewA.style.marginInlineStart = "6px";
+          viewA.setAttribute("href", txHref);
+          viewA.textContent = "View ↗";
+          viewA.addEventListener("click", (e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+            e.preventDefault();
+            navigateSpa(txHref);
+          });
+          tdStatus.append(pill, viewA);
+        } else if (isFailed) {
+          const pill = document.createElement("span");
+          pill.className = "mw-rs-tier-tag is-failed";
+          pill.textContent = "Failed";
+          pill.title = match.syncError || "Sync failed";
+          tdStatus.appendChild(pill);
+        } else {
+          const pill = document.createElement("span");
+          pill.className = `mw-rs-tier-tag${isNear ? " is-warn" : match.tier === "Manual Match" ? " is-synced" : ""}`;
+          pill.textContent = match.tier || "Direct Match";
+          if (match.failureDetails || match.reason) {
+            pill.title = match.failureDetails || match.reason;
+          }
+          tdStatus.appendChild(pill);
+        }
+
+        // Col 5: Category
+        const tdCat = document.createElement("td");
+        const catSel = buildCategorySelectEl(
+          match.selectedCategoryId,
+          match.selectedCategoryName || match.categoryId || "Shopping",
+          "mw-rs-cat-select",
+          `Category for ${merchantName} order ${order.orderId || ""}`
+        );
+        catSel.addEventListener("change", async () => {
+          match.selectedCategoryId = catSel.value;
+          const chosenOpt = Array.from(catSel.options || []).find((o) => o.value === catSel.value);
+          match.selectedCategoryName = catSel.value ? chosenOpt?.textContent || "" : "";
+          const updated = await sendRuntimeMessage({
+            type: "MONARCH_RS_UPDATE_MATCH_PREFS",
+            match,
+            categoryName: match.selectedCategoryName,
+            categories: state.categories,
+            splitMode: state.settings.splitMode,
+          });
+          if (updated?.ok && updated.match) {
+            state.matches[index] = { ...updated.match, checked: match.checked };
+          }
+        });
+        tdCat.appendChild(catSel);
+
+        tr.append(tdCheck, tdCharge, tdOrder, tdStatus, tdCat);
+        tbody.appendChild(tr);
+
+        if (drawerOpen) {
+          const drawerTr = document.createElement("tr");
+          drawerTr.id = drawerId;
+          drawerTr.appendChild(buildInlineSplitDrawerTd(match, index));
+          tbody.appendChild(drawerTr);
+        }
+      }
+
+      table.appendChild(tbody);
+      tableWrap.appendChild(table);
+      children.push(tableWrap);
+    }
+
+    // 6. Unmatched Bank Charges (with Manual Link & Ignore)
+    if (state.orphanCharges.length > 0) {
+      const orphansBox = document.createElement("div");
+      orphansBox.className = "mw-rs-orphans-box";
+
+      const listId = "mw-rs-orphans-list";
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "mw-rs-expand-btn";
+      toggleBtn.setAttribute("aria-expanded", state.orphansOpen ? "true" : "false");
+      toggleBtn.setAttribute("aria-controls", listId);
+      toggleBtn.textContent = `${state.orphansOpen ? "▾" : "›"} Unmatched Monarch retail charges (${state.orphanCharges.length})`;
+      toggleBtn.addEventListener("click", () => {
+        state.orphansOpen = !state.orphansOpen;
+        renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+      });
+      orphansBox.appendChild(toggleBtn);
+
+      if (state.orphansOpen) {
+        const list = document.createElement("div");
+        list.id = listId;
+        list.className = "mw-rs-orphans-list";
+
+        state.orphanCharges.forEach((ch) => {
+          const row = document.createElement("div");
+          row.className = "mw-rs-orphan-row";
+
+          const top = document.createElement("div");
+          top.className = "mw-rs-orphan-top";
+
+          const amtVal = Math.abs(Number(ch.absAmount ?? ch.amount ?? 0));
+          const label = document.createElement("span");
+          label.className = "tabular";
+          label.textContent = `${Number(ch.amount) > 0 ? "+" : "-"}${formatMoney(amtVal)} · ${ch.merchant || "Retail"} · ${formatMonthDay(ch.date)}`;
+
+          const btns = document.createElement("div");
+          btns.className = "mw-rs-status-actions";
+
+          const pickerRow = document.createElement("div");
+          pickerRow.className = "mw-rs-orphan-top";
+          pickerRow.hidden = true;
+
+          if (state.unmatchedReceipts.length > 0) {
+            const linkToggle = document.createElement("button");
+            linkToggle.type = "button";
+            linkToggle.className = "mw-rs-btn mw-rs-btn-xs";
+            linkToggle.textContent = "Match…";
+            linkToggle.addEventListener("click", () => {
+              pickerRow.hidden = !pickerRow.hidden;
+              if (pickerRow.hidden || pickerRow.children.length > 0) return;
+
+              const sel = document.createElement("select");
+              sel.className = "mw-rs-manual-select";
+              sel.setAttribute("aria-label", "Select receipt to link");
+              const candidates = state.unmatchedReceipts.slice(0, 40);
+              candidates.forEach((r, rIdx) => {
+                const opt = document.createElement("option");
+                opt.value = String(rIdx);
+                const rAmt = Number(r.netChargedAmount ?? r.totalAmount ?? 0).toFixed(2);
+                opt.textContent = `${r.merchantName || "Retail"} #${r.orderId} · ${formatMonthDay(r.orderDate)} · $${rAmt}`;
+                sel.appendChild(opt);
+              });
+
+              const confirmBtn = document.createElement("button");
+              confirmBtn.type = "button";
+              confirmBtn.className = "mw-rs-btn mw-rs-btn-primary mw-rs-btn-xs";
+              confirmBtn.textContent = "Link";
+              confirmBtn.addEventListener("click", async () => {
+                const chosen = candidates[Number.parseInt(sel.value, 10) || 0];
+                if (!chosen) return;
+                const linked = await sendRuntimeMessage({
+                  type: "MONARCH_RS_LINK_MANUAL_MATCH",
+                  charge: ch,
+                  receipt: chosen,
+                  categories: state.categories,
+                  splitMode: state.settings.splitMode,
+                });
+                if (linked?.ok && linked.match) {
+                  state.matches = [{ ...linked.match, checked: true }, ...state.matches];
+                  state.orphanCharges = state.orphanCharges.filter((c) => String(c.id) !== String(ch.id));
+                  state.unmatchedReceipts = state.unmatchedReceipts.filter(
+                    (r) => normalizeOrderId(r.orderId) !== normalizeOrderId(chosen.orderId)
+                  );
+                  renderAll();
+                }
+              });
+
+              pickerRow.append(sel, confirmBtn);
+            });
+            btns.appendChild(linkToggle);
+          }
+
+          const ignoreBtn = document.createElement("button");
+          ignoreBtn.type = "button";
+          ignoreBtn.className = "mw-rs-btn mw-rs-btn-xs";
+          ignoreBtn.textContent = "Ignore";
+          ignoreBtn.addEventListener("click", async () => {
+            await sendRuntimeMessage({
+              type: "MONARCH_RS_IGNORE_CHARGE",
+              transactionId: ch.id,
+              label: `${formatMoney(amtVal)} · ${ch.merchant || "Retail"}`,
+            });
+            state.orphanCharges = state.orphanCharges.filter((c) => String(c.id) !== String(ch.id));
+            renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+          });
+          btns.appendChild(ignoreBtn);
+
+          if (ch.id) {
+            const txHref = `/transactions?transactionId=${encodeURIComponent(ch.id)}`;
+            const viewLink = document.createElement("a");
+            viewLink.className = "mw-rs-charge-link";
+            viewLink.setAttribute("href", txHref);
+            viewLink.textContent = "Monarch ↗";
+            viewLink.addEventListener("click", (e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              navigateSpa(txHref);
+            });
+            btns.appendChild(viewLink);
+          }
+
+          top.append(label, btns);
+          row.appendChild(top);
+
+          if (ch.reason || ch.failureDetails) {
+            const why = document.createElement("div");
+            why.className = "mw-rs-orphan-reason";
+            why.textContent = ch.reason || ch.failureDetails;
+            row.appendChild(why);
+          }
+          row.appendChild(pickerRow);
+          list.appendChild(row);
+        });
+
+        orphansBox.appendChild(list);
+      }
+
+      children.push(orphansBox);
+    }
+
+    replaceChildrenCompat(bar, children);
+  }
+
+  function replaceChildrenCompat(parent, nextNodes) {
+    if (typeof parent.replaceChildren === "function") {
+      parent.replaceChildren(...nextNodes);
+      return;
+    }
+    const existing = Array.isArray(parent.children) ? [...parent.children] : [];
+    for (const c of existing) c.remove?.();
+    for (const n of nextNodes) parent.appendChild(n);
+  }
+
+  // --- Native Rows & Right-Hand Detail Drawer ---
+
+  function syncNativeRowsAndCount() {
+    const dark = isDarkTheme();
+    const rowEls = Array.from(
+      document.querySelectorAll?.('[data-external-id="retail-transaction-list-item"]') || []
+    );
+    const activeBadges = new Set();
+    const usedLedgerKeys = new Set();
+    const usedMatchIndices = new Set();
+    let domReconciledRows = 0;
+    let domUnmatchedRows = 0;
+
+    for (const rowEl of rowEls) {
+      const cleanText = extractCleanNodeText(rowEl);
+      if (!cleanText) continue;
+
+      const reconciledEntry = findReconciledEntryForText(cleanText, usedLedgerKeys);
+      const candidateHit = !reconciledEntry ? findCandidateMatchForText(cleanText, usedMatchIndices) : null;
+      const isRowUnmatchedText = /\bunmatched\b/i.test(cleanText);
+
+      if (reconciledEntry && reconciledEntry.primaryTransactionId) {
+        domReconciledRows += 1;
+        const txHref = `/transactions?transactionId=${encodeURIComponent(reconciledEntry.primaryTransactionId)}`;
+        const stateKey = `synced:${reconciledEntry.primaryTransactionId}`;
+        let badge = rowEl.querySelector?.(`[${RETAIL_SYNC_ROW_ATTR}="1"]`) || null;
+        if (!badge || badge.tagName !== "A") {
+          if (badge) badge.remove?.();
+          badge = document.createElement("a");
+          badge.setAttribute(RETAIL_SYNC_ROW_ATTR, "1");
+          rowEl.appendChild(badge);
+        }
+        applyThemeVars(badge, dark);
+        if (badge.getAttribute("data-mw-state") !== stateKey) {
+          badge.className = "mw-rs-row-badge mw-rs-row-synced";
+          badge.setAttribute("href", txHref);
+          badge.textContent = "Milkweed · View charge ↗";
+          badge.setAttribute(
+            "aria-label",
+            `Milkweed · View charge ↗ for ${reconciledEntry.merchantName || "retail"} order ${reconciledEntry.orderId}`
+          );
+          badge.onclick = (e) => {
+            e.stopPropagation();
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+            e.preventDefault();
+            navigateSpa(txHref);
+          };
+          badge.onkeydown = (e) => {
+            if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+          };
+          badge.setAttribute("data-mw-state", stateKey);
+        }
+        activeBadges.add(badge);
+      } else if (candidateHit) {
+        domUnmatchedRows += 1;
+        const { match } = candidateHit;
+        const primaryTx = match.transactions?.[0];
+        const amtStr = primaryTx ? `${primaryTx.isCredit || Number(primaryTx.amount) > 0 ? "+" : "-"}${formatMoney(Math.abs(Number(primaryTx.amount || 0)))}` : "";
+        const isSplitReady = Boolean(match.canItemSplit && state.settings.splitMode === "split");
+        const btnLabel = state.applying
+          ? "Applying…"
+          : isSplitReady
+            ? `Apply split (${amtStr})`
+            : `Apply match (${amtStr})`;
+        const stateKey = `ready:${match.matchKey}:${btnLabel}`;
+
+        let badge = rowEl.querySelector?.(`[${RETAIL_SYNC_ROW_ATTR}="1"]`) || null;
+        if (!badge || badge.tagName !== "BUTTON") {
+          if (badge) badge.remove?.();
+          badge = document.createElement("button");
+          badge.type = "button";
+          badge.setAttribute(RETAIL_SYNC_ROW_ATTR, "1");
+          rowEl.appendChild(badge);
+        }
+        applyThemeVars(badge, dark);
+        badge.disabled = state.applying || state.scanning;
+        if (badge.getAttribute("data-mw-state") !== stateKey) {
+          badge.className = "mw-rs-row-badge mw-rs-row-ready tabular";
+          badge.textContent = btnLabel;
+          badge.setAttribute("aria-label", `${btnLabel} for order ${match.order?.orderId || ""}`);
+          badge.onclick = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            applyMatchesSubset([match]);
+          };
+          badge.onkeydown = (e) => {
+            if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+          };
+          badge.setAttribute("data-mw-state", stateKey);
+        }
+        activeBadges.add(badge);
+      } else if (isRowUnmatchedText) {
+        domUnmatchedRows += 1;
+        const label = state.scanning ? "Scanning…" : "Scan to match";
+        const stateKey = `unmatched:${label}`;
+        let badge = rowEl.querySelector?.(`[${RETAIL_SYNC_ROW_ATTR}="1"]`) || null;
+        if (!badge || badge.tagName !== "BUTTON") {
+          if (badge) badge.remove?.();
+          badge = document.createElement("button");
+          badge.type = "button";
+          badge.setAttribute(RETAIL_SYNC_ROW_ATTR, "1");
+          rowEl.appendChild(badge);
+        }
+        applyThemeVars(badge, dark);
+        badge.disabled = state.scanning;
+        if (badge.getAttribute("data-mw-state") !== stateKey) {
+          badge.className = "mw-rs-row-badge mw-rs-row-unmatched";
+          badge.textContent = label;
+          badge.setAttribute("aria-label", `${label} — ${cleanText.slice(0, 72)}`);
+          badge.onclick = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            runInPageScan();
+          };
+          badge.onkeydown = (e) => {
+            if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+          };
+          badge.setAttribute("data-mw-state", stateKey);
+        }
+        activeBadges.add(badge);
+      }
+    }
+
+    document.querySelectorAll?.(`[${RETAIL_SYNC_ROW_ATTR}="1"]`)?.forEach((el) => {
+      if (!activeBadges.has(el)) el.remove?.();
+    });
+
+    return { domReconciledRows, domUnmatchedRows };
+  }
+
+  function syncNativeDetailDrawer() {
+    const drawerEl =
+      document.querySelector?.('[data-external-id="retail-transaction-detail-drawer"]') ||
+      document.querySelector?.('[data-external-id="receipt-detail-drawer"]') ||
+      null;
+
+    const existingCard = document.getElementById(RETAIL_SYNC_DRAWER_ID);
+    if (!drawerEl) {
+      if (existingCard) existingCard.remove?.();
+      return;
+    }
+
+    const cleanText = extractCleanNodeText(drawerEl);
+    if (!cleanText) return;
+
+    const reconciledEntry = findReconciledEntryForText(cleanText);
+    const candidateHit = !reconciledEntry ? findCandidateMatchForText(cleanText) : null;
+
+    let card = existingCard;
+    const matchContainer = drawerEl.querySelector?.('[data-external-id="match-row-container"]');
+    if (!card) {
+      card = document.createElement("section");
+      card.id = RETAIL_SYNC_DRAWER_ID;
+      card.setAttribute("aria-label", "Milkweed order reconciliation");
+      if (matchContainer && matchContainer.parentElement) {
+        matchContainer.parentElement.insertBefore(card, matchContainer);
+      } else if (drawerEl.firstElementChild) {
+        drawerEl.insertBefore(card, drawerEl.firstElementChild.nextSibling || null);
+      } else {
+        drawerEl.appendChild(card);
+      }
+    } else if (!drawerEl.contains?.(card) && card.parentElement !== drawerEl) {
+      drawerEl.appendChild(card);
+    }
+
+    applyThemeVars(card, isDarkTheme());
+    const nodes = [];
+
+    const head = document.createElement("div");
+    head.className = "mw-rs-drawer-head";
+    const headLeft = document.createElement("span");
+    headLeft.style.display = "inline-flex";
+    headLeft.style.alignItems = "center";
+    headLeft.style.gap = "6px";
+    const ic = document.createElement("span");
+    ic.style.color = "var(--mw-rs-accent-text, #2d6a4f)";
+    ic.style.display = "inline-flex";
+    ic.appendChild(createBotanicalIcon(15));
+    const headTitle = document.createElement("span");
+
+    if (reconciledEntry && reconciledEntry.primaryTransactionId) {
+      headTitle.textContent = "Reconciled by Milkweed";
+      headLeft.append(ic, headTitle);
+
+      const pill = document.createElement("span");
+      pill.className = "mw-rs-tier-tag is-synced";
+      pill.textContent = reconciledEntry.syncState === "split" ? "Itemized split" : reconciledEntry.tier || "Synced";
+      head.append(headLeft, pill);
+      nodes.push(head);
+
+      const txHref = `/transactions?transactionId=${encodeURIComponent(reconciledEntry.primaryTransactionId)}`;
+      const link = document.createElement("a");
+      link.className = "mw-rs-charge-link";
+      link.setAttribute("href", txHref);
+      link.textContent = "View transaction in Monarch ↗";
+      link.addEventListener("click", (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        e.preventDefault();
+        navigateSpa(txHref);
+      });
+      nodes.push(link);
+    } else if (candidateHit) {
+      const { match, index } = candidateHit;
+      const tx = match.transactions?.[0];
+      const isSplitReady = Boolean(match.canItemSplit && state.settings.splitMode === "split");
+      headTitle.textContent = "Milkweed Match Ready";
+      headLeft.append(ic, headTitle);
+
+      const tierPill = document.createElement("span");
+      tierPill.className = "mw-rs-tier-tag is-synced";
+      tierPill.textContent = match.tier || "Direct Match";
+      head.append(headLeft, tierPill);
+      nodes.push(head);
+
+      if (tx) {
+        const txLine = document.createElement("div");
+        txLine.className = "tabular";
+        const amtStr = `${tx.isCredit || Number(tx.amount) > 0 ? "+" : "-"}${formatMoney(Math.abs(Number(tx.amount || 0)))}`;
+        txLine.textContent = `Monarch charge: ${amtStr} · ${formatMonthDay(tx.date)}${tx.accountName ? ` · ${tx.accountName}` : ""}`;
+        nodes.push(txLine);
+      }
+
+      if (isSplitReady && Array.isArray(match.previewSplits) && match.previewSplits.length > 1) {
+        const splitsWrap = document.createElement("div");
+        splitsWrap.className = "mw-rs-drawer-splits tabular";
+        for (const sp of match.previewSplits) {
+          const spPill = document.createElement("span");
+          spPill.className = "mw-rs-split-pill";
+          spPill.textContent = `${formatMoney(Math.abs(Number(sp.amount || 0)))}`;
+          splitsWrap.appendChild(spPill);
+        }
+        nodes.push(splitsWrap);
+      }
+
+      const controls = document.createElement("div");
+      controls.className = "mw-rs-status-actions";
+      controls.style.flexWrap = "wrap";
+
+      const catSel = buildCategorySelectEl(
+        match.selectedCategoryId,
+        match.selectedCategoryName || match.categoryId || "Shopping",
+        "mw-rs-cat-select",
+        `Category for order ${match.order?.orderId || ""}`
+      );
+      catSel.addEventListener("change", async () => {
+        match.selectedCategoryId = catSel.value;
+        const chosenOpt = Array.from(catSel.options || []).find((o) => o.value === catSel.value);
+        match.selectedCategoryName = catSel.value ? chosenOpt?.textContent || "" : "";
+        const updated = await sendRuntimeMessage({
+          type: "MONARCH_RS_UPDATE_MATCH_PREFS",
+          match,
+          categoryName: match.selectedCategoryName,
+          categories: state.categories,
+          splitMode: state.settings.splitMode,
+        });
+        if (updated?.ok && updated.match) {
+          state.matches[index] = { ...updated.match, checked: match.checked };
+          renderAll();
+        }
+      });
+
+      const applyOneBtn = document.createElement("button");
+      applyOneBtn.type = "button";
+      applyOneBtn.className = "mw-rs-btn mw-rs-btn-primary mw-rs-btn-xs";
+      applyOneBtn.disabled = state.applying || state.scanning;
+      applyOneBtn.textContent = state.applying
+        ? "Applying…"
+        : isSplitReady
+          ? "Apply itemized split"
+          : "Apply match in Monarch";
+      applyOneBtn.addEventListener("click", () => applyMatchesSubset([match]));
+
+      controls.append(catSel, applyOneBtn);
+      nodes.push(controls);
+    } else {
+      headTitle.textContent = "Milkweed Retail Sync";
+      headLeft.append(ic, headTitle);
+      head.appendChild(headLeft);
+      nodes.push(head);
+
+      const desc = document.createElement("div");
+      desc.style.color = "var(--mw-rs-muted, #62615d)";
+      desc.textContent = "Scan your connected retailers to match and split this order.";
+      nodes.push(desc);
+
+      const scanOneBtn = document.createElement("button");
+      scanOneBtn.type = "button";
+      scanOneBtn.className = "mw-rs-btn mw-rs-btn-primary mw-rs-btn-xs";
+      scanOneBtn.style.alignSelf = "flex-start";
+      scanOneBtn.disabled = state.scanning;
+      scanOneBtn.textContent = state.scanning ? "Scanning…" : "Scan receipts";
+      scanOneBtn.addEventListener("click", () => runInPageScan());
+      nodes.push(scanOneBtn);
+    }
+
+    replaceChildrenCompat(card, nodes);
+  }
+
+  // --- `/transactions` Sub-Navigation Link ---
+
+  function syncTransactionsSubnavLink() {
+    if (!isOnTransactionsSectionRoute()) {
+      document.querySelectorAll?.(`[${RETAIL_SYNC_TAB_ATTR}="1"]`)?.forEach((el) => el.remove?.());
+      return;
+    }
+
+    ensureStylesheet();
+
+    // Check if Monarch already renders a native link to /transactions/retail-sync inside main/header
+    const allLinks = Array.from(document.querySelectorAll?.('a[href="/transactions/retail-sync"]') || []);
+    const hasNativeRetailTab = allLinks.some(
+      (a) =>
+        a.getAttribute?.(RETAIL_SYNC_TAB_ATTR) !== "1" &&
+        !a.closest?.(`[${RETAIL_SYNC_TAB_ATTR}="1"], nav, aside`)
+    );
+    if (hasNativeRetailTab) {
+      document.querySelectorAll?.(`[${RETAIL_SYNC_TAB_ATTR}="1"]`)?.forEach((el) => el.remove?.());
+      return;
+    }
+
+    const scope = document.querySelector?.("main") || document.body;
+    if (!scope) return;
+
+    // Anchor beside an existing in-page /transactions tab or page heading
+    const headings = Array.from(scope.querySelectorAll?.("h1, h2") || []);
+    const txHeading = headings.find((h) => /^(?:transactions|retail\s+sync)$/i.test(String(h.textContent || "").trim()));
+    if (!txHeading) return;
+
+    let wrap = document.querySelector?.(`[${RETAIL_SYNC_TAB_ATTR}="1"]`);
+    if (!wrap) {
+      wrap = document.createElement("span");
+      wrap.className = "mw-rs-subnav-wrap";
+      wrap.setAttribute(RETAIL_SYNC_TAB_ATTR, "1");
+      if (typeof txHeading.insertAdjacentElement === "function") {
+        txHeading.insertAdjacentElement("afterend", wrap);
+      } else if (txHeading.parentElement) {
+        txHeading.parentElement.appendChild(wrap);
+      }
+    }
+
+    applyThemeVars(wrap, isDarkTheme());
+    const onRetail = isOnRetailSyncRoute();
+    const desiredState = onRetail ? "retail" : "tx";
+    if (wrap.getAttribute("data-mw-route") === desiredState) return;
+    wrap.setAttribute("data-mw-route", desiredState);
+
+    const links = [];
+    if (onRetail) {
+      const backLink = document.createElement("a");
+      backLink.className = "mw-rs-subnav-link";
+      backLink.setAttribute("href", "/transactions");
+      backLink.textContent = "← All Transactions";
+      backLink.addEventListener("click", (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        e.preventDefault();
+        navigateSpa("/transactions");
+      });
+      links.push(backLink);
+    }
+
+    const rsLink = document.createElement("a");
+    rsLink.className = "mw-rs-subnav-link";
+    rsLink.setAttribute("href", "/transactions/retail-sync");
+    rsLink.textContent = "Retail Sync";
+    if (onRetail) {
+      rsLink.setAttribute("aria-current", "page");
+    }
+    rsLink.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      e.preventDefault();
+      if (!isOnRetailSyncRoute()) {
+        navigateSpa("/transactions/retail-sync");
+      }
+    });
+    links.push(rsLink);
+
+    replaceChildrenCompat(wrap, links);
+  }
+
+  // --- Main Render Loop & Observers ---
+
+  function teardownRetailSyncDom() {
+    document.documentElement?.removeAttribute?.("data-milkweed-retail-sync-active");
+    document.getElementById(RETAIL_SYNC_BAR_ID)?.remove?.();
+    document.getElementById(RETAIL_SYNC_DRAWER_ID)?.remove?.();
+    document.querySelectorAll?.(`[${RETAIL_SYNC_ROW_ATTR}="1"]`)?.forEach((el) => el.remove?.());
+  }
+
+  function renderAll() {
+    syncTransactionsSubnavLink();
+
+    if (!isOnRetailSyncRoute()) {
+      teardownRetailSyncDom();
+      return;
+    }
+
+    ensureStylesheet();
+    document.documentElement?.setAttribute?.("data-milkweed-retail-sync-active", "1");
+
+    if (!state.hydrated && !state.hydrating) {
+      hydrateFromBackground();
+    }
+
+    const { domReconciledRows, domUnmatchedRows } = syncNativeRowsAndCount();
+    renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+    syncNativeDetailDrawer();
+  }
+
+  let syncPending = false;
+  function scheduleRender() {
+    if (syncPending) return;
+    syncPending = true;
+    requestAnimationFrame(() => {
+      syncPending = false;
+      renderAll();
+    });
+  }
+
+  function isInsideOwnUi(node) {
+    if (!node) return false;
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    if (!el || typeof el.closest !== "function") return false;
+    return Boolean(
+      el.closest(`#${RETAIL_SYNC_BAR_ID}`) ||
+        el.closest(`#${RETAIL_SYNC_DRAWER_ID}`) ||
+        el.closest(`[${RETAIL_SYNC_ROW_ATTR}="1"]`) ||
+        el.closest(`[${RETAIL_SYNC_TAB_ATTR}="1"]`)
+    );
+  }
+
+  // Listeners for cross-world events, background progress, and SPA navigation
+  window.addEventListener("milkweed:retail-orders", (e) => {
+    if (Array.isArray(e?.detail)) {
+      state.observedRetailOrders = e.detail;
+      scheduleRender();
+    }
+  });
+
+  window.addEventListener("milkweed:reconciled-orders-change", (e) => {
+    const incoming = e?.detail?.reconciledOrders;
+    if (incoming && typeof incoming === "object" && !Array.isArray(incoming)) {
+      state.reconciledOrders = incoming;
+      scheduleRender();
+    }
+  });
+
+  window.addEventListener("milkweed:trigger-retail-sync-scan", () => {
+    if (isOnRetailSyncRoute()) {
+      runInPageScan();
+    }
+  });
+
+  window.addEventListener("milkweed:location-change", () => scheduleRender());
+  window.addEventListener("popstate", () => scheduleRender());
+
+  browserAPI?.runtime?.onMessage?.addListener?.((msg, sender) => {
+    if (sender?.id && browserAPI?.runtime?.id && sender.id !== browserAPI.runtime.id) {
+      return false;
+    }
+    if (msg?.type === "MILKWEED_RS_SCAN_PROGRESS") {
+      if (Array.isArray(msg.verboseLog)) {
+        state.verboseLog = msg.verboseLog;
+      } else if (msg.line) {
+        state.verboseLog.push(msg.line);
+      }
+      if (msg.message) {
+        state.statusText = msg.message;
+      }
+      if (isOnRetailSyncRoute()) {
+        scheduleRender();
+      }
+    } else if (msg?.type === "SYNC_RECONCILED_ORDERS" && msg.reconciledOrders) {
+      state.reconciledOrders = msg.reconciledOrders;
+      if (isOnRetailSyncRoute()) {
+        scheduleRender();
+      }
+    }
+    return false;
+  });
+
+  browserAPI?.storage?.onChanged?.addListener?.((changes, area) => {
+    if (area !== "local" || !changes) return;
+    let touched = false;
+    if (changes.lookback_days?.newValue !== undefined) {
+      state.settings.lookbackDays = Number(changes.lookback_days.newValue) || 60;
+      touched = true;
+    }
+    if (changes.tolerance?.newValue !== undefined) {
+      const t = Number(changes.tolerance.newValue);
+      if (Number.isFinite(t)) state.settings.tolerance = t;
+      touched = true;
+    }
+    if (changes.split_mode?.newValue) {
+      state.settings.splitMode = String(changes.split_mode.newValue);
+      touched = true;
+    }
+    if (changes[RECONCILED_ORDERS_KEY]?.newValue && typeof changes[RECONCILED_ORDERS_KEY].newValue === "object") {
+      state.reconciledOrders = changes[RECONCILED_ORDERS_KEY].newValue;
+      touched = true;
+    }
+    if (touched && isOnRetailSyncRoute()) {
+      scheduleRender();
+    }
+  });
+
+  if (typeof MutationObserver === "function") {
+    const isOwnOnlyMutation = (m) => {
+      if (isInsideOwnUi(m.target)) return true;
+      if (m.type === "childList") {
+        const nodes = [...Array.from(m.addedNodes || []), ...Array.from(m.removedNodes || [])];
+        if (nodes.length > 0 && nodes.every((n) => isInsideOwnUi(n))) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const obs = new MutationObserver((mutations) => {
+      if (!isOnTransactionsSectionRoute()) return;
+      if (mutations.length > 0 && mutations.every(isOwnOnlyMutation)) return;
+      scheduleRender();
+    });
+
+    if (document.body) {
+      obs.observe(document.body, { childList: true, characterData: true, subtree: true });
+    } else {
+      document.addEventListener("DOMContentLoaded", () => {
+        if (document.body) {
+          obs.observe(document.body, { childList: true, characterData: true, subtree: true });
+        }
+      });
+    }
+
+    if (document.documentElement) {
+      const themeObs = new MutationObserver(() => {
+        if (isOnTransactionsSectionRoute()) scheduleRender();
+      });
+      themeObs.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-theme", "class"],
+      });
+    }
+  }
+
+  scheduleRender();
+})();

@@ -16,16 +16,50 @@
     return h === "shop.com" || h.endsWith(".shop.com") || h === "shop.app" || h.endsWith(".shop.app");
   }
 
+  function isHttpsPage() {
+    const loc = globalThis.location;
+    if (!loc) return false;
+    if (loc.protocol) return loc.protocol === "https:";
+    if (loc.href) return String(loc.href).startsWith("https://");
+    return false;
+  }
+
+  function isAllowedShopPath(pathname) {
+    const p = String(pathname || "");
+    return (
+      p.startsWith("/web/api/") ||
+      p === "/pay/api/graphql" ||
+      p.startsWith("/api/orders")
+    );
+  }
+
+  if (!isHttpsPage() || !isAllowedShopHost(globalThis.location?.hostname)) return;
+
+  function isTrustedExtensionSender(sender) {
+    if (!sender || typeof sender !== "object") return false;
+    if (sender.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
+    const rawUrl = String(sender.url || sender.origin || sender.tab?.url || "");
+    if (rawUrl) {
+      if (/^(?:https?|file|about|data|blob|ftp):/i.test(rawUrl)) return false;
+      const extBase = String(browserAPI.runtime?.getURL?.("") || "");
+      if (extBase && !rawUrl.toLowerCase().startsWith(extBase.toLowerCase())) return false;
+      return true;
+    }
+    if (sender.tab) return false;
+    return true;
+  }
+
   browserAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (sender?.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
-    if (sender?.tab) return false;
+    if (!isTrustedExtensionSender(sender)) return false;
     if (message?.type !== "SHOP_APP_FETCH_PROXY") {
       return false;
     }
 
     const runFetch = async () => {
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 20_000) : null;
       try {
-        if (!isAllowedShopHost(globalThis.location?.hostname)) {
+        if (!isHttpsPage() || !isAllowedShopHost(globalThis.location?.hostname)) {
           return { ok: false, status: 400, error: "Not a Shop Pay host" };
         }
 
@@ -33,18 +67,30 @@
         // (`https://shop.com` or `https://shop.app`) so cookies match the tab's exact domain!
         let parsedUrl;
         const rawTarget = String(message.path || message.url || "");
+        const tabHost = String(globalThis.location?.hostname || "").toLowerCase();
         if (rawTarget.startsWith("/")) {
+          if (tabHost === "pay.shop.app" && rawTarget.startsWith("/web/api/")) {
+            return { ok: false, status: 400, error: "pay.shop.app does not host /web/api/*" };
+          }
           parsedUrl = new URL(rawTarget, globalThis.location.origin);
         } else {
           parsedUrl = new URL(rawTarget);
           // If caller passed https://shop.app/... while tab is on https://shop.com (or vice versa),
-          // rewrite to the open tab's origin so same-origin session cookies are sent!
-          if (isAllowedShopHost(parsedUrl.hostname) && parsedUrl.origin !== globalThis.location.origin) {
+          // rewrite to the open tab's origin (except pay.shop.app for /web/api/*) so same-origin session cookies are sent!
+          if (
+            isAllowedShopHost(parsedUrl.hostname) &&
+            parsedUrl.origin !== globalThis.location.origin &&
+            !(tabHost === "pay.shop.app" && parsedUrl.pathname.startsWith("/web/api/"))
+          ) {
             parsedUrl = new URL(parsedUrl.pathname + parsedUrl.search, globalThis.location.origin);
           }
         }
 
-        if (parsedUrl.protocol !== "https:" || !isAllowedShopHost(parsedUrl.hostname)) {
+        if (
+          parsedUrl.protocol !== "https:" ||
+          !isAllowedShopHost(parsedUrl.hostname) ||
+          !isAllowedShopPath(parsedUrl.pathname)
+        ) {
           return { ok: false, status: 400, error: "Invalid Shop Pay URL" };
         }
 
@@ -57,6 +103,7 @@
           method,
           credentials: "include",
           headers: message.headers || { Accept: "application/json" },
+          ...(controller ? { signal: controller.signal } : {}),
         };
         if (message.body) {
           opts.body = typeof message.body === "string" ? message.body : JSON.stringify(message.body);
@@ -77,6 +124,8 @@
           status: 0,
           error: err?.message || String(err),
         };
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
       }
     };
 

@@ -17,17 +17,24 @@ import {
   OFFICIAL_RETAIL_ORDERS_QUERY,
 } from "./monarchQueries.js";
 import {
+  computeOfficialRetailOrdersMaxPages,
   isOfficialRetailOrderUnmatched,
   normalizeOfficialRetailOrder,
+  readReconciledOrdersLedger,
+  syncReconciledLedgerFromMonarchTransactions,
 } from "../engine/officialRetailSync.js";
 import {
   extractOperationName,
+  isMutationOperation,
+  formatLocalIsoDate,
+  parseRetryAfterSeconds,
   pinpointGraphQLErrors,
-  sleepMs,
   isTransientHttpStatus,
   formatCompactCount,
   computeMinimalSearchRoots,
   mergeReceiptNoteWithExisting,
+  throwIfMutationErrors,
+  buildDynamicTransactionsSpec,
 } from "./monarchUtils.js";
 import { sendMonarchTabMessage, buildMonarchHttpError } from "../utils/monarchRecovery.js";
 import { sharedMonarchPacer, createShortLivedTxWindowCache } from "../utils/monarchRequestQueue.js";
@@ -40,10 +47,12 @@ export class MonarchClient {
     this.token = token;
     this.categoryCache = new Map();
     this.tagCache = new Map();
+    this._tagsLoaded = false;
     this._workingTxVariant = null;
     this._cachedDynamicTxSpec = null;
     this._pacer = sharedMonarchPacer;
     this._txWindowCache = createShortLivedTxWindowCache(90_000);
+    this.lastReconciledOrders = null;
   }
 
   async setToken(token) {
@@ -54,10 +63,13 @@ export class MonarchClient {
    * Auto-detect Monarch session token from storage, open app.monarchmoney.com tabs
    * (localStorage persist:root), or active browser cookies.
    */
-  async getCsrfToken() {
+  async getCsrfToken(preferredDomain = "monarch.com") {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.cookies?.getAll) return null;
-    for (const domain of ["monarch.com", "monarchmoney.com"]) {
+    const domains = preferredDomain === "monarchmoney.com"
+      ? ["monarchmoney.com", "monarch.com"]
+      : ["monarch.com", "monarchmoney.com"];
+    for (const domain of domains) {
       try {
         const cookies = await browserAPI.cookies.getAll({ domain });
         const csrf = (cookies || []).find(c => c.name.toLowerCase() === "csrftoken" && c.value);
@@ -107,7 +119,7 @@ export class MonarchClient {
     try {
       if (browserAPI?.tabs?.query && browserAPI?.tabs?.sendMessage) {
         const tabs = await browserAPI.tabs.query({
-          url: ["*://app.monarch.com/*", "*://app.monarchmoney.com/*"],
+          url: ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"],
         });
         diag.tabsFound = (tabs || []).length;
         for (const tab of tabs || []) {
@@ -146,7 +158,12 @@ export class MonarchClient {
             if (lower.includes("csrf") || lower.includes("xsrf")) continue;
             if ((lower.includes("token") || lower.includes("auth")) && c.value && c.value.length > 20) {
               this.token = c.value;
-              await browserAPI.storage?.local?.set({ monarch_token: c.value, monarch_client_diag: diag }).catch?.(() => {});
+              // Do not downgrade HttpOnly cookies into persistent storage.local
+              if (!c.httpOnly) {
+                await browserAPI.storage?.local?.set({ monarch_token: c.value, monarch_client_diag: diag }).catch?.(() => {});
+              } else {
+                await browserAPI.storage?.local?.set({ monarch_client_diag: diag }).catch?.(() => {});
+              }
               return this.token;
             }
           }
@@ -162,9 +179,8 @@ export class MonarchClient {
 
   _retryDelayMs(status, attemptIdx, retryAfterHeader = null) {
     if (status === 429) {
-      const parsed = Number.parseFloat(String(retryAfterHeader || "").trim());
-      if (Number.isFinite(parsed) && parsed > 0) {
-        return Math.min(15_000, Math.max(1000, Math.round(parsed * 1000)));
+      if (retryAfterHeader != null && retryAfterHeader !== "") {
+        return Math.min(60_000, Math.max(1000, parseRetryAfterSeconds(retryAfterHeader, 2, 60) * 1000));
       }
       const rateLimitDelays = [1200, 2800, 5500];
       return rateLimitDelays[Math.min(attemptIdx, rateLimitDelays.length - 1)];
@@ -173,35 +189,75 @@ export class MonarchClient {
     return transientDelays[Math.min(attemptIdx, transientDelays.length - 1)];
   }
 
-  async _gqlViaMonarchTab(query, variables = {}, authHeader = null, operationName = null) {
+  _sendTabMessageWithTimeout(browserAPI, tabId, message, signal = null, timeoutMs = 30_000) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+        return;
+      }
+      let settled = false;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal && onAbort) signal.removeEventListener?.("abort", onAbort);
+        fn(val);
+      };
+      const onAbort = () => {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        done(reject, err);
+      };
+      const timer = setTimeout(() => {
+        const err = new Error("Monarch tab proxy timed out");
+        err.name = "TimeoutError";
+        done(reject, err);
+      }, timeoutMs);
+      if (signal) signal.addEventListener?.("abort", onAbort, { once: true });
+      Promise.resolve(sendMonarchTabMessage(browserAPI, tabId, message)).then(
+        res => done(resolve, res),
+        err => done(reject, err)
+      );
+    });
+  }
+
+  async _gqlViaMonarchTab(query, variables = {}, authHeader = null, operationName = null, signal = null) {
     const browserAPI = globalThis.browser || globalThis.chrome;
     const resolvedOp = operationName || extractOperationName(query);
+    const isMutation = isMutationOperation(query);
     const proxyLog = { tabsFound: 0, attempts: [] };
     if (!browserAPI?.tabs?.query || !browserAPI?.tabs?.sendMessage) {
       return { res: null, proxyLog: { ...proxyLog, err: "tabs API unavailable" } };
     }
     try {
       const tabs = await browserAPI.tabs.query({
-        url: ["*://app.monarch.com/*", "*://app.monarchmoney.com/*"],
+        url: ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"],
       });
       proxyLog.tabsFound = (tabs || []).length;
-      const maxAttempts = 4;
+      const maxAttempts = isMutation ? 2 : 4;
 
       for (const tab of tabs || []) {
         if (!tab?.id) continue;
         for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
-          throwIfAborted(this._signal);
+          throwIfAborted(signal);
           try {
             const res = await this._pacer.schedule(
               () =>
-                sendMonarchTabMessage(browserAPI, tab.id, {
-                  type: "MONARCH_GQL_PROXY",
-                  operationName: resolvedOp,
-                  query,
-                  variables,
-                  authHeader,
-                }),
-              { signal: this._signal }
+                this._sendTabMessageWithTimeout(
+                  browserAPI,
+                  tab.id,
+                  {
+                    type: "MONARCH_GQL_PROXY",
+                    operationName: resolvedOp,
+                    query,
+                    variables,
+                    authHeader,
+                  },
+                  signal
+                ),
+              { signal }
             );
             proxyLog.attempts.push({
               tabId: tab.id,
@@ -214,41 +270,48 @@ export class MonarchClient {
             });
             if (res && typeof res.status === "number") {
               if (res.status === 429) this._pacer.noteRateLimitRetryAfter(res.retryAfter);
-              const limitForStatus = res.status === 429 ? maxAttempts : 3;
-              if (isTransientHttpStatus(res.status) && attemptIdx < limitForStatus - 1) {
-                await sleepMs(this._retryDelayMs(res.status, attemptIdx, res.retryAfter));
+              const canRetry = isMutation ? res.status === 429 : isTransientHttpStatus(res.status);
+              const limitForStatus = res.status === 429 ? maxAttempts : (isMutation ? 1 : 3);
+              if (canRetry && attemptIdx < limitForStatus - 1) {
+                await this._pacer.sleepWithSignal(this._retryDelayMs(res.status, attemptIdx, res.retryAfter), signal);
                 continue;
               }
               if (res.status > 0) {
                 return { res, proxyLog };
               }
             }
+            if (isMutation) return { res: res || null, proxyLog };
             break;
           } catch (err) {
+            if (err?.name === "AbortError") throw err;
             proxyLog.attempts.push({ tabId: tab.id, try: attemptIdx + 1, err: err?.message || String(err) });
+            if (isMutation) return { res: null, proxyLog };
             break;
           }
         }
       }
     } catch (err) {
+      if (err?.name === "AbortError") throw err;
       proxyLog.err = err?.message || String(err);
     }
     return { res: null, proxyLog };
   }
 
-  async _gql(query, variables = {}) {
+  async _gql(query, variables = {}, { signal = null } = {}) {
     const browserAPI = globalThis.browser || globalThis.chrome;
+    const activeSignal = signal || null;
     const operationName = extractOperationName(query);
+    const isMutation = isMutationOperation(query);
     if (!this.token) {
       await this.autoDetectToken();
     }
-    const csrfToken = await this.getCsrfToken();
+    const csrfToken = await this.getCsrfToken("monarch.com");
 
     // If no explicit API token exists (e.g. Sign in with Apple / HttpOnly SameSite=Lax session_id),
     // proxy directly through the open app.monarch.com tab so Safari sends same-site cookies.
     let lastProxyLog = null;
     if (!this.token) {
-      const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName);
+      const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName, activeSignal);
       lastProxyLog = proxyLog;
       if (tabRes) {
         const pinpointedLines = pinpointGraphQLErrors(query, tabRes.text);
@@ -313,10 +376,10 @@ export class MonarchClient {
       const payload = { query, variables };
       if (operationName) payload.operationName = operationName;
 
-      const maxAttempts = 4;
+      const maxAttempts = isMutation ? 2 : 4;
       let lastResp = null;
       for (let i = 0; i < maxAttempts; i++) {
-        throwIfAborted(this._signal);
+        throwIfAborted(activeSignal);
         lastResp = await this._pacer.schedule(
           () =>
             fetchWithTimeout(
@@ -326,21 +389,22 @@ export class MonarchClient {
                 credentials: "include",
                 headers,
                 body: JSON.stringify(payload),
-                signal: this._signal || undefined,
+                signal: activeSignal || undefined,
               },
               25_000
             ),
-          { signal: this._signal }
+          { signal: activeSignal }
         );
         if (lastResp.status === 429) {
           this._pacer.noteRateLimitRetryAfter(lastResp.headers?.get?.("retry-after"));
         }
-        const limitForStatus = lastResp.status === 429 ? maxAttempts : 3;
-        if (!isTransientHttpStatus(lastResp.status) || i >= limitForStatus - 1) {
+        const canRetry = isMutation ? lastResp.status === 429 : isTransientHttpStatus(lastResp.status);
+        const limitForStatus = lastResp.status === 429 ? maxAttempts : (isMutation ? 1 : 3);
+        if (!canRetry || i >= limitForStatus - 1) {
           return lastResp;
         }
         const retryAfter = lastResp.headers?.get?.("retry-after") || null;
-        await sleepMs(this._retryDelayMs(lastResp.status, i, retryAfter));
+        await this._pacer.sleepWithSignal(this._retryDelayMs(lastResp.status, i, retryAfter), activeSignal);
       }
       return lastResp;
     };
@@ -357,7 +421,7 @@ export class MonarchClient {
     if ((resp.status === 401 || resp.status === 403) && this.token) {
       this.token = null;
       await browserAPI?.storage?.local?.remove?.("monarch_token").catch?.(() => {});
-      const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName);
+      const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName, activeSignal);
       lastProxyLog = proxyLog;
       if (tabRes?.ok) {
         const parsed = JSON.parse(tabRes.text || "{}");
@@ -366,8 +430,9 @@ export class MonarchClient {
         }
         return parsed.data;
       }
-      if (tabRes?.status === 429) {
-        throw buildMonarchHttpError(429, tabRes.statusText, [], tabRes.retryAfter);
+      if (tabRes && tabRes.status > 0 && tabRes.status !== 401 && tabRes.status !== 403) {
+        const pinpointedLines = pinpointGraphQLErrors(query, tabRes.text);
+        throw buildMonarchHttpError(tabRes.status, tabRes.statusText, pinpointedLines, tabRes.retryAfter);
       }
       schemeTried = "Cookie+CSRF-Fallback";
       resp = await doFetch(null);
@@ -425,9 +490,9 @@ export class MonarchClient {
     return data.data;
   }
 
-  async _introspectLiveSchema() {
+  async _introspectLiveSchema(signal = null) {
     try {
-      const data = await this._gql(INTROSPECT_SCHEMA_QUERY, {});
+      const data = await this._gql(INTROSPECT_SCHEMA_QUERY, {}, { signal });
       const allTxField = (data?.queryType?.fields || []).find(f => f.name === "allTransactions");
       const connFields =
         allTxField?.type?.fields ||
@@ -454,89 +519,10 @@ export class MonarchClient {
   }
 
   _buildDynamicTransactionsSpec(schema) {
-    if (!schema?.ok) return null;
-    const allTxArgs = new Set(schema.allTransactionsArgs || []);
-    const resArgs = new Set(schema.resultsArgs || []);
-    const txFields = new Set(schema.txFieldNames || []);
-    const filterFields = new Set(schema.filterInputNames || []);
-    const connFields = new Set(schema.connFieldNames || []);
-
-    const varDefs = [];
-    const allTxCallArgs = [];
-    const resCallArgs = [];
-
-    if (allTxArgs.has("filters")) {
-      varDefs.push("$filters: TransactionFilterInput");
-      allTxCallArgs.push("filters: $filters");
-    } else {
-      if (allTxArgs.has("startDate")) {
-        varDefs.push("$startDate: Date");
-        allTxCallArgs.push("startDate: $startDate");
-      }
-      if (allTxArgs.has("endDate")) {
-        varDefs.push("$endDate: Date");
-        allTxCallArgs.push("endDate: $endDate");
-      }
-    }
-
-    if (resArgs.has("offset")) {
-      varDefs.push("$offset: Int");
-      resCallArgs.push("offset: $offset");
-    } else if (allTxArgs.has("offset")) {
-      varDefs.push("$offset: Int");
-      allTxCallArgs.push("offset: $offset");
-    }
-
-    if (resArgs.has("limit")) {
-      varDefs.push("$limit: Int");
-      resCallArgs.push("limit: $limit");
-    } else if (allTxArgs.has("limit")) {
-      varDefs.push("$limit: Int");
-      allTxCallArgs.push("limit: $limit");
-    }
-
-    const wantedScalars = ["id", "amount", "date", "pending", "isSplitTransaction", "hasSplitTransactions", "notes", "plaidName"];
-    const selectedFields = wantedScalars.filter(f => txFields.size === 0 || txFields.has(f));
-    if (txFields.size === 0 || txFields.has("merchant")) selectedFields.push("merchant { id name }");
-    if (txFields.size === 0 || txFields.has("category")) selectedFields.push("category { id name }");
-    if (txFields.size === 0 || txFields.has("account")) selectedFields.push("account { id displayName }");
-    if (txFields.size === 0 || txFields.has("tags")) selectedFields.push("tags { id name }");
-
-    const allTxArgStr = allTxCallArgs.length > 0 ? `(${allTxCallArgs.join(", ")})` : "";
-    const resArgStr = resCallArgs.length > 0 ? `(${resCallArgs.join(", ")})` : "";
-    const totalCountLine = connFields.size === 0 || connFields.has("totalCount") ? "totalCount" : "";
-
-    const query = `
-      query GetTransactionsDynamic(${varDefs.join(", ")}) {
-        allTransactions${allTxArgStr} {
-          ${totalCountLine}
-          results${resArgStr} {
-            ${selectedFields.join("\n            ")}
-          }
-        }
-      }
-    `;
-
-    return {
-      query,
-      buildVariables: ({ startDate, endDate, limit, offset, search = "" }) => {
-        const vars = { limit, offset };
-        if (allTxArgs.has("filters")) {
-          const filters = {};
-          if (filterFields.size === 0 || filterFields.has("startDate")) filters.startDate = startDate;
-          if (filterFields.size === 0 || filterFields.has("endDate")) filters.endDate = endDate;
-          if (search && (filterFields.size === 0 || filterFields.has("search"))) filters.search = search;
-          vars.filters = filters;
-        } else {
-          vars.startDate = startDate;
-          vars.endDate = endDate;
-        }
-        return vars;
-      },
-    };
+    return buildDynamicTransactionsSpec(schema);
   }
 
-  async _fetchTransactionsPageWithRetry({ startDate, endDate, limit, offset, search = "" }) {
+  async _fetchTransactionsPageWithRetry({ startDate, endDate, limit, offset, search = "", signal = null }) {
     const browserAPI = globalThis.browser || globalThis.chrome;
     const cleanSearch = String(search || "");
     const variants = [
@@ -590,7 +576,7 @@ export class MonarchClient {
 
     for (const variant of variants) {
       try {
-        const data = await this._gql(variant.query, variant.variables);
+        const data = await this._gql(variant.query, variant.variables, { signal });
         this._workingTxVariant = variant.name;
         return data;
       } catch (err) {
@@ -601,11 +587,14 @@ export class MonarchClient {
           error: err?.message || String(err),
           pinpointedLines: err?.pinpointedLines || [],
         });
-        // Do not retry schema variants on auth failure or rate limit (prevents 429 retry storms)
+        // Do not retry schema variants on cancel, timeout, auth failure, rate limit, or server 5xx
         if (
+          err?.name === "AbortError" ||
+          err?.name === "TimeoutError" ||
           err?.status === 401 ||
           err?.status === 403 ||
           err?.status === 429 ||
+          (typeof err?.status === "number" && err.status >= 500) ||
           /Could not authenticate|Monarch sign-in needed/i.test(err?.message || "")
         ) {
           throw err;
@@ -614,12 +603,12 @@ export class MonarchClient {
     }
 
     // Final self-healing step: introspect Monarch's live GraphQL schema & retry with dynamically generated query
-    const liveSchemaDiag = await this._introspectLiveSchema();
+    const liveSchemaDiag = await this._introspectLiveSchema(signal);
     const dynSpec = this._buildDynamicTransactionsSpec(liveSchemaDiag);
     if (dynSpec) {
       try {
         const dynVars = dynSpec.buildVariables({ startDate, endDate, limit, offset, search: cleanSearch });
-        const data = await this._gql(dynSpec.query, dynVars);
+        const data = await this._gql(dynSpec.query, dynVars, { signal });
         this._cachedDynamicTxSpec = dynSpec;
         this._workingTxVariant = "GetTransactionsDynamic";
         return data;
@@ -651,28 +640,7 @@ export class MonarchClient {
   }
 
   _throwIfMutationErrors(payload, operationName) {
-    const errs = payload?.errors;
-    if (!errs) return;
-    const items = Array.isArray(errs) ? errs : [errs];
-    const parts = [];
-    for (const err of items) {
-      if (!err) continue;
-      if (Array.isArray(err.fieldErrors)) {
-        for (const fe of err.fieldErrors) {
-          const msgs = Array.isArray(fe?.messages) ? fe.messages.join(", ") : "";
-          if (fe?.field && msgs) parts.push(`${fe.field}: ${msgs}`);
-          else if (msgs) parts.push(msgs);
-        }
-      }
-      if (err.message) {
-        parts.push(err.message);
-      } else if (Array.isArray(err.messages) && err.messages.length > 0) {
-        const msgs = err.messages.join(", ");
-        parts.push(err.field ? `${err.field}: ${msgs}` : msgs);
-      }
-    }
-    if (parts.length === 0) return;
-    throw new Error(`${operationName} failed: ${parts.join("; ")}`);
+    throwIfMutationErrors(payload, operationName);
   }
 
   /**
@@ -714,7 +682,7 @@ export class MonarchClient {
       }
     }
 
-    return raw;
+    return null;
   }
 
   /**
@@ -732,7 +700,7 @@ export class MonarchClient {
   /**
    * Get all household tags for custom tag appender and populate tagCache.
    */
-  async loadHouseholdTags() {
+  async loadHouseholdTags({ strict = false } = {}) {
     try {
       const data = await this._gql(GET_TAGS_QUERY);
       const tags = data?.householdTransactionTags || [];
@@ -741,9 +709,21 @@ export class MonarchClient {
           this.tagCache.set(tag.name.trim().toLowerCase(), tag.id);
         }
       }
+      this._tagsLoaded = true;
       return tags;
     } catch (e) {
       logDiag("monarchClient.loadHouseholdTags", e);
+      if (
+        strict ||
+        e?.name === "AbortError" ||
+        e?.status === 401 ||
+        e?.status === 403 ||
+        e?.status === 429 ||
+        e?.code === "MONARCH_AUTH_FAILED" ||
+        e?.code === "MONARCH_RATE_LIMIT"
+      ) {
+        throw e;
+      }
       return [];
     }
   }
@@ -753,8 +733,8 @@ export class MonarchClient {
    */
   async resolveOrCreateTagId(tagNameOrId) {
     if (!tagNameOrId) return null;
-    if (this.tagCache.size === 0) {
-      await this.loadHouseholdTags();
+    if (!this._tagsLoaded || this.tagCache.size === 0) {
+      await this.loadHouseholdTags({ strict: true });
     }
 
     const raw = String(tagNameOrId).trim();
@@ -813,7 +793,7 @@ export class MonarchClient {
       }
       const data =
         first ||
-        (await this._fetchTransactionsPageWithRetry({ startDate, endDate, limit: pageSize, offset, search }));
+        (await this._fetchTransactionsPageWithRetry({ startDate, endDate, limit: pageSize, offset, search, signal }));
       first = null;
       const block = data?.allTransactions;
       const batch = block?.results || [];
@@ -840,6 +820,7 @@ export class MonarchClient {
       limit: pageSize,
       offset: 0,
       search: roots[0],
+      signal,
     });
     const probeTotal = probeData?.allTransactions?.totalCount ?? null;
     if (probeTotal !== null && fullTotal > pageSize && probeTotal >= fullTotal) {
@@ -874,97 +855,105 @@ export class MonarchClient {
     signal = null,
   } = {}) {
     const browserAPI = globalThis.browser || globalThis.chrome;
-    this._signal = signal;
     this.lastFetchTruncated = false;
-    try {
-      const end = new Date();
-      const start = new Date();
-      start.setDate(end.getDate() - daysBack);
+    const end = new Date();
+    const start = new Date();
+    start.setDate(end.getDate() - daysBack);
 
-      const startDate = start.toISOString().split("T")[0];
-      const endDate = end.toISOString().split("T")[0];
-      const pageSize = 200;
-      const maxTransactions =
-        daysBack > 1095 ? 25000 : daysBack > 365 ? 15000 : daysBack > 90 ? 6000 : MAX_TRANSACTIONS_TO_SCAN;
+    const startDate = formatLocalIsoDate(start);
+    const endDate = formatLocalIsoDate(end);
+    const pageSize = 200;
+    const maxTransactions =
+      daysBack > 1095 ? 25000 : daysBack > 365 ? 15000 : daysBack > 90 ? 6000 : MAX_TRANSACTIONS_TO_SCAN;
 
-      let ignoredSet = new Set();
-      if (ignoredTxIds instanceof Set) {
-        ignoredSet = ignoredTxIds;
-      } else if (Array.isArray(ignoredTxIds)) {
-        ignoredSet = new Set(ignoredTxIds.map(String));
-      } else {
-        try {
-          const storedIgnored = await browserAPI?.storage?.local?.get?.("ignored_tx_ids");
-          if (Array.isArray(storedIgnored?.ignored_tx_ids)) {
-            ignoredSet = new Set(storedIgnored.ignored_tx_ids.map(String));
-          }
-        } catch (e) {
-          logDiag("monarchClient.ignoredTxIds", e);
+    let ignoredSet = new Set();
+    if (ignoredTxIds instanceof Set) {
+      ignoredSet = ignoredTxIds;
+    } else if (Array.isArray(ignoredTxIds)) {
+      ignoredSet = new Set(ignoredTxIds.map(String));
+    } else {
+      try {
+        const storedIgnored = await browserAPI?.storage?.local?.get?.("ignored_tx_ids");
+        if (Array.isArray(storedIgnored?.ignored_tx_ids)) {
+          ignoredSet = new Set(storedIgnored.ignored_tx_ids.map(String));
         }
+      } catch (e) {
+        logDiag("monarchClient.ignoredTxIds", e);
       }
+    }
 
-      onProgress?.(`Monarch: querying transactions from ${startDate} to ${endDate}...`);
+    onProgress?.(`Monarch: querying transactions from ${startDate} to ${endDate}...`);
 
-      const searchRoots = computeMinimalSearchRoots(merchantPatterns);
-      const cacheKey = `${startDate}:${endDate}:${maxTransactions}:${searchRoots.join("|")}`;
-      const cachedWin = this._txWindowCache.get(cacheKey);
-      let allResults = cachedWin ? cachedWin.rows : null;
-      let truncated = cachedWin ? cachedWin.truncated : false;
+    const searchRoots = computeMinimalSearchRoots(merchantPatterns);
+    const cacheKey = `${startDate}:${endDate}:${maxTransactions}:${searchRoots.join("|")}`;
+    const cachedWin = this._txWindowCache.get(cacheKey);
+    let allResults = cachedWin ? cachedWin.rows : null;
+    let truncated = cachedWin ? cachedWin.truncated : false;
 
-      if (!allResults && daysBack > 90 && searchRoots.length > 0) {
-        try {
-          const countData = await this._fetchTransactionsPageWithRetry({ startDate, endDate, limit: 1, offset: 0 });
-          const fullTotal = countData?.allTransactions?.totalCount ?? null;
-          const pagesNeeded = fullTotal ? Math.ceil(Math.min(fullTotal, maxTransactions) / pageSize) : 0;
-          if (fullTotal && searchRoots.length < pagesNeeded) {
-            const searched = await this._fetchRetailViaServerSearch({
-              startDate,
-              endDate,
-              roots: searchRoots,
-              fullTotal,
-              pageSize,
-              maxTransactions,
-              signal,
-              onProgress,
-            });
-            if (searched) {
-              allResults = searched.rows;
-              truncated = searched.truncated;
-            }
+    if (!allResults && daysBack > 90 && searchRoots.length > 0) {
+      try {
+        const countData = await this._fetchTransactionsPageWithRetry({ startDate, endDate, limit: 1, offset: 0, signal });
+        const fullTotal = countData?.allTransactions?.totalCount ?? null;
+        const pagesNeeded = fullTotal ? Math.ceil(Math.min(fullTotal, maxTransactions) / pageSize) : 0;
+        if (fullTotal && searchRoots.length < pagesNeeded) {
+          const searched = await this._fetchRetailViaServerSearch({
+            startDate,
+            endDate,
+            roots: searchRoots,
+            fullTotal,
+            pageSize,
+            maxTransactions,
+            signal,
+            onProgress,
+          });
+          if (searched) {
+            allResults = searched.rows;
+            truncated = searched.truncated;
           }
-        } catch (e) {
-          if (e?.name === "AbortError") throw e;
-          logDiag("monarchClient.serverSearch", e);
-          allResults = null;
         }
+      } catch (e) {
+        if (
+          e?.name === "AbortError" ||
+          e?.status === 401 ||
+          e?.status === 403 ||
+          e?.status === 429 ||
+          e?.code === "MONARCH_AUTH_FAILED" ||
+          e?.code === "MONARCH_RATE_LIMIT"
+        ) {
+          throw e;
+        }
+        logDiag("monarchClient.serverSearch", e);
+        allResults = null;
       }
+    }
 
-      if (!allResults) {
-        const res = await this._fetchAllPages({
-          startDate,
-          endDate,
-          pageSize,
-          maxTransactions,
-          signal,
-          onPage: (loaded, total) => {
-            const effectiveTotal = Math.max(total || 0, loaded);
-            const pct = effectiveTotal > 0 ? Math.min(100, Math.round((loaded / effectiveTotal) * 100)) : 100;
-            onProgress?.(`Fetched ${pct}% of ${formatCompactCount(effectiveTotal)} Monarch transactions`);
-          },
-        });
-        allResults = res.rows;
-        truncated = res.truncated;
-      }
+    if (!allResults) {
+      const res = await this._fetchAllPages({
+        startDate,
+        endDate,
+        pageSize,
+        maxTransactions,
+        signal,
+        onPage: (loaded, total) => {
+          const effectiveTotal = Math.max(total || 0, loaded);
+          const pct = effectiveTotal > 0 ? Math.min(100, Math.round((loaded / effectiveTotal) * 100)) : 100;
+          onProgress?.(`Fetched ${pct}% of ${formatCompactCount(effectiveTotal)} Monarch transactions`);
+        },
+      });
+      allResults = res.rows;
+      truncated = res.truncated;
+    }
 
-      if (!cachedWin && Array.isArray(allResults)) {
-        this._txWindowCache.set(cacheKey, { rows: allResults, truncated });
-      }
-      if (truncated) {
-        this.lastFetchTruncated = true;
-        onProgress?.(`Warning: stopped at ${maxTransactions.toLocaleString()} Monarch transactions; older charges in this window were not checked.`);
-        logDiag("monarchClient.truncated", `Transaction cap ${maxTransactions} reached for ${daysBack}d lookback`);
-      }
+    if (!cachedWin && Array.isArray(allResults)) {
+      this._txWindowCache.set(cacheKey, { rows: allResults, truncated });
+    }
+    if (truncated) {
+      this.lastFetchTruncated = true;
+      onProgress?.(`Warning: stopped at ${maxTransactions.toLocaleString()} Monarch transactions; older charges in this window were not checked.`);
+      logDiag("monarchClient.truncated", `Transaction cap ${maxTransactions} reached for ${daysBack}d lookback`);
+    }
 
+    this.lastReconciledOrders = await syncReconciledLedgerFromMonarchTransactions(allResults, browserAPI);
     const normalizedPatterns = merchantPatterns.map(p => p.toLowerCase()).filter(Boolean);
 
     const untagged = [];
@@ -1004,9 +993,6 @@ export class MonarchClient {
 
     await browserAPI?.storage?.local?.remove?.("monarch_gql_diag")?.catch?.(e => logDiag("monarchClient.clearDiag", e));
     return untagged;
-    } finally {
-      this._signal = null;
-    }
   }
 
   /**
@@ -1069,7 +1055,12 @@ export class MonarchClient {
     const result = await this._mutateUpdateTransaction(input, finalCategoryId);
     this._throwIfMutationErrors(result?.updateTransaction, "updateTransaction");
 
-    await this.setTransactionTags(transactionId, finalTags);
+    try {
+      await this.setTransactionTags(transactionId, finalTags);
+    } catch (tagErr) {
+      if (tagErr && typeof tagErr === "object") tagErr.partialMutation = true;
+      throw tagErr;
+    }
 
     return result?.updateTransaction?.transaction;
   }
@@ -1128,18 +1119,22 @@ export class MonarchClient {
   async fetchUnmatchedOfficialRetailOrders({ daysBack = 60, onProgress = null, signal = null } = {}) {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - daysBack);
-    const cutoffStr = cutoff.toISOString().slice(0, 10);
+    const cutoffStr = formatLocalIsoDate(cutoff);
 
+    const reconciledLedger = this.lastReconciledOrders || (await readReconciledOrdersLedger());
     const receipts = [];
     let after = null;
-    const maxPages = 5;
+    const maxPages = computeOfficialRetailOrdersMaxPages(daysBack);
 
     for (let page = 0; page < maxPages; page++) {
       throwIfAborted(signal);
       let data;
       try {
-        data = await this._gql(OFFICIAL_RETAIL_ORDERS_QUERY, { first: 50, after });
+        data = await this._gql(OFFICIAL_RETAIL_ORDERS_QUERY, { first: 50, after }, { signal });
       } catch (err) {
+        if (err?.name === "AbortError" || err?.status === 429 || err?.code === "MONARCH_RATE_LIMIT") {
+          throw err;
+        }
         logDiag("monarchClient.fetchUnmatchedOfficialRetailOrders", err);
         return receipts;
       }
@@ -1148,20 +1143,21 @@ export class MonarchClient {
       const edges = Array.isArray(conn?.edges) ? conn.edges : [];
       if (edges.length === 0) break;
 
-      let reachedOlderThanCutoff = false;
+      let lastDatedOnPage = "";
       for (const edge of edges) {
         const node = edge?.node;
         if (!node) continue;
         const orderDate = String(node.date || "").slice(0, 10);
-        if (orderDate && orderDate < cutoffStr) {
-          reachedOlderThanCutoff = true;
-          continue;
+        if (orderDate) {
+          lastDatedOnPage = orderDate;
+          if (orderDate < cutoffStr) continue;
         }
-        if (!isOfficialRetailOrderUnmatched(node)) continue;
+        if (!isOfficialRetailOrderUnmatched(node, reconciledLedger)) continue;
         const normalized = normalizeOfficialRetailOrder(node);
         if (normalized) receipts.push(normalized);
       }
 
+      const reachedOlderThanCutoff = Boolean(lastDatedOnPage && lastDatedOnPage < cutoffStr);
       if (reachedOlderThanCutoff || !conn?.pageInfo?.hasNextPage || !conn?.pageInfo?.endCursor) {
         break;
       }

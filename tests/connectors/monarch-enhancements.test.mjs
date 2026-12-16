@@ -40,6 +40,7 @@ import {
   explainSyncFailureReason,
   createReasonTooltipTrigger,
 } from "../../extension/src/popup/reasonTooltip.js";
+import { broadcastMonarchPrefMessage } from "../../extension/src/popup/helpers.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_DIR = path.resolve(__dirname, "../../extension");
@@ -1753,4 +1754,1760 @@ test("Accounts page DOM integration appends same-line average/yr and average/mo 
     null,
     "Badge must be removed when switching to '1 month change'"
   );
+});
+
+test("Kill Goldi eliminates Monarch AI at source in monarchMainHook (Split.io flags, useAiFeatures hook, and GraphQL AI opt-in fields)", async () => {
+  const mainHookSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchMainHook.js"), "utf8");
+  const docAttrs = new Map();
+  const storageMap = new Map();
+  const winListeners = new Map();
+
+  const hookCtx = vm.createContext({
+    console,
+    Date,
+    Set,
+    Map,
+    Array,
+    Object,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    JSON,
+    Math,
+    Promise,
+    Headers,
+    Response,
+    URL,
+    setTimeout,
+    clearTimeout,
+    CustomEvent: class CustomEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    },
+    location: {
+      origin: "https://app.monarch.com",
+      pathname: "/dashboard",
+      search: "",
+      hostname: "app.monarch.com",
+    },
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    history: { pushState() {}, replaceState() {} },
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            me: {
+              id: "user-1",
+              aiAssistantOptedIn: true,
+              isAiFeaturesEnabled: true,
+              profile: {
+                id: "prof-1",
+                aiAssistantOptedIn: true,
+                aiFeaturesEnabled: true,
+                hasAiAssistantAccess: true,
+                displayName: "Chris",
+              },
+            },
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "content-encoding": "br",
+            "content-length": "9999",
+          },
+        }
+      ),
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent(evt) {
+      for (const fn of winListeners.get(evt.type) || []) fn(evt);
+    },
+    document: {
+      documentElement: {
+        setAttribute(k, v) {
+          docAttrs.set(k, String(v));
+        },
+        getAttribute(k) {
+          return docAttrs.has(k) ? docAttrs.get(k) : null;
+        },
+        removeAttribute(k) {
+          docAttrs.delete(k);
+        },
+      },
+    },
+    webpackChunkweb: [],
+  });
+  hookCtx.window = hookCtx;
+  hookCtx.globalThis = hookCtx;
+
+  vm.runInContext(mainHookSrc, hookCtx);
+
+  const wpReq = {
+    d(target, def) {
+      for (const k of Object.keys(def)) {
+        Object.defineProperty(target, k, { get: def[k], enumerable: true, configurable: true });
+      }
+    },
+  };
+
+  // Simulate Monarch's Split.io module (91125), Goldi agent wrapper (67231), and useAiFeatures hook (44100)
+  let internalHookCalls = 0;
+  const splitFactory = function (_m, exports, req) {
+    function useSplitFlag(name, defaultTreatment = "off") {
+      internalHookCalls++;
+      return {
+        isOn: true,
+        treatment: "on",
+        defaultTreatment,
+        isSplitReady: true,
+        isReadyFromCache: true,
+        hasTimedout: false,
+      };
+    }
+    function useSplitFlags(names) {
+      internalHookCalls++;
+      const flags = {};
+      const rawFlags = {};
+      const treatments = {};
+      for (const n of names) {
+        flags[n] = true;
+        rawFlags[n] = true;
+        treatments[n] = "on";
+      }
+      return {
+        flags,
+        rawFlags,
+        treatments,
+        isReady: true,
+        isReadyFromCache: true,
+        hasTimedout: false,
+      };
+    }
+    req.d(exports, { u: () => useSplitFlag, ZP: () => useSplitFlags });
+  };
+
+  const agentWrapperFactory = function (_m, exports, req) {
+    const isAgentTodayOn = () => {
+      internalHookCalls++;
+      const flagName = "feat-monarch-agent-today-web";
+      return { isOn: Boolean(flagName), isResolved: true };
+    };
+    const isGoldiName = () => {
+      internalHookCalls++;
+      const flagName = "feat-monarch-agent-goldi-name";
+      return Boolean(flagName);
+    };
+    req.d(exports, { M: () => isAgentTodayOn, B: () => isGoldiName });
+  };
+
+  const aiFeaturesFactory = function (_m, exports, req) {
+    function useAiFeatures() {
+      internalHookCalls++;
+      return {
+        isAiFeaturesEnabled: true,
+        shouldShowOptInModal: true,
+        aiAssistantOptedIn: true,
+      };
+    }
+    req.d(exports, { S: () => useAiFeatures });
+  };
+
+  hookCtx.webpackChunkweb.push([
+    ["monarch_ai_modules"],
+    {
+      91125: splitFactory,
+      67231: agentWrapperFactory,
+      44100: aiFeaturesFactory,
+    },
+  ]);
+
+  const patchedModules = hookCtx.webpackChunkweb[hookCtx.webpackChunkweb.length - 1][1];
+  const splitExports = {};
+  const agentExports = {};
+  const aiExports = {};
+  patchedModules[91125]({}, splitExports, wpReq);
+  patchedModules[67231]({}, agentExports, wpReq);
+  patchedModules[44100]({}, aiExports, wpReq);
+
+  // 1. While Kill Goldi is OFF, all AI flags and hooks preserve Monarch's native values
+  assert.equal(splitExports.u("feat-monarch-agent-today-web", "off").isOn, true);
+  assert.equal(splitExports.u("feat-mx-holdings", "off").isOn, true);
+  assert.equal(agentExports.M().isOn, true);
+  assert.equal(agentExports.B(), true);
+  assert.equal(aiExports.S().isAiFeaturesEnabled, true);
+
+  // 2. Turn Kill Goldi ON -> every AI/Goldi/Agent flag & hook returns disabled while non-AI flags & React hook call counts stay intact
+  hookCtx.dispatchEvent(new hookCtx.CustomEvent("milkweed:kill-goldi-change", { detail: { killGoldi: true } }));
+  assert.equal(storageMap.get("milkweed_kill_goldi"), "1");
+
+  for (const aiFlag of [
+    "feat-monarch-agent-today-web",
+    "feat-monarch-agent-goldi-name",
+    "feat-monarch-agent-shell-ga-web_mobile",
+    "feat-agentic-shell-web",
+    "ai-assistant-own-help-center",
+    "ai-assistant-long-term-memory",
+  ]) {
+    const res = splitExports.u(aiFlag, "off");
+    assert.equal(res.isOn, false, `${aiFlag} must be forced off`);
+    assert.equal(res.treatment, "off", `${aiFlag} treatment must be 'off'`);
+  }
+  assert.equal(
+    splitExports.u("feat-mx-holdings", "off").isOn,
+    true,
+    "Non-AI Split.io flags must remain untouched"
+  );
+
+  const multiFlags = splitExports.ZP([
+    "feat-monarch-agent-today-web",
+    "feat-agentic-shell-web",
+    "feat-mx-holdings",
+  ]);
+  assert.equal(multiFlags.flags["feat-monarch-agent-today-web"], false);
+  assert.equal(multiFlags.rawFlags["feat-monarch-agent-today-web"], false);
+  assert.equal(multiFlags.treatments["feat-monarch-agent-today-web"], "off");
+  assert.equal(multiFlags.flags["feat-agentic-shell-web"], false);
+  assert.equal(multiFlags.flags["feat-mx-holdings"], true);
+
+  assert.equal(agentExports.M().isOn, false);
+  assert.equal(agentExports.B(), false);
+
+  const hooksBefore = internalHookCalls;
+  const aiState = aiExports.S();
+  assert.equal(internalHookCalls, hooksBefore + 1, "Underlying React hook must still execute to preserve Rules of Hooks");
+  assert.equal(aiState.isAiFeaturesEnabled, false);
+  assert.equal(aiState.shouldShowOptInModal, false);
+  assert.equal(aiState.aiAssistantOptedIn, false);
+
+  // 3. Read-only GraphQL profile responses sanitize AI opt-in / enabled booleans to false and strip stale content-encoding/content-length
+  const gqlResp = await hookCtx.fetch("https://api.monarch.com/graphql", {
+    method: "POST",
+    body: JSON.stringify({
+      operationName: "Web_GetMe",
+      query: "query Web_GetMe { me { id aiAssistantOptedIn isAiFeaturesEnabled profile { id aiAssistantOptedIn aiFeaturesEnabled hasAiAssistantAccess displayName } } }",
+    }),
+  });
+  assert.equal(gqlResp.headers.get("content-encoding"), null);
+  assert.equal(gqlResp.headers.get("content-length"), null);
+  const gqlJson = await gqlResp.json();
+  assert.equal(gqlJson.data.me.aiAssistantOptedIn, false);
+  assert.equal(gqlJson.data.me.isAiFeaturesEnabled, false);
+  assert.equal(gqlJson.data.me.profile.aiAssistantOptedIn, false);
+  assert.equal(gqlJson.data.me.profile.aiFeaturesEnabled, false);
+  assert.equal(gqlJson.data.me.profile.hasAiAssistantAccess, false);
+  assert.equal(gqlJson.data.me.profile.displayName, "Chris");
+});
+
+test("monarchInjector bridges kill_goldi at document_start and accepts full-tab extension messages while rejecting web-page senders", async () => {
+  const injectorSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchInjector.js"), "utf8");
+  const docAttrs = new Map();
+  const storageMap = new Map();
+  const appendedNodes = [];
+  const dispatchedEvents = [];
+  let onMessageListener = null;
+
+  const ctx = vm.createContext({
+    console,
+    Promise,
+    String,
+    Boolean,
+    CustomEvent: class CustomEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    },
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    dispatchEvent(evt) {
+      dispatchedEvents.push(evt);
+    },
+    browser: {
+      runtime: {
+        id: "milkweed-ext-id",
+        getURL: (p = "") => `safari-web-extension://D4D4C005/${String(p).replace(/^\//, "")}`,
+        onMessage: {
+          addListener(fn) {
+            onMessageListener = fn;
+          },
+        },
+      },
+      storage: {
+        local: {
+          get(...args) {
+            if (args.length > 1) throw new TypeError("Safari 1-arg get required");
+            return Promise.resolve({ kill_goldi: true });
+          },
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+    document: {
+      head: {
+        appendChild(node) {
+          appendedNodes.push(node);
+          return node;
+        },
+      },
+      documentElement: {
+        setAttribute(k, v) {
+          docAttrs.set(k, String(v));
+        },
+        getAttribute(k) {
+          return docAttrs.has(k) ? docAttrs.get(k) : null;
+        },
+        removeAttribute(k) {
+          docAttrs.delete(k);
+        },
+        appendChild(node) {
+          appendedNodes.push(node);
+          return node;
+        },
+      },
+      getElementById(id) {
+        return appendedNodes.find((n) => n.id === id) || null;
+      },
+      createElement(tag) {
+        return {
+          tagName: String(tag).toUpperCase(),
+          id: "",
+          src: "",
+          async: true,
+          textContent: "",
+          addEventListener() {},
+          remove() {},
+        };
+      },
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInContext(injectorSrc, ctx);
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(docAttrs.get("data-milkweed-kill-goldi"), "1");
+  assert.equal(storageMap.get("milkweed_kill_goldi"), "1");
+  assert.ok(
+    appendedNodes.some((n) => n.id === "milkweed-early-kill-goldi-style"),
+    "Early document_start Kill Goldi stylesheet must be injected to prevent AI flash"
+  );
+  assert.ok(
+    dispatchedEvents.some((e) => e.type === "milkweed:kill-goldi-change" && e.detail?.killGoldi === true)
+  );
+  assert.equal(typeof onMessageListener, "function");
+
+  // Full-tab popup.html message (where sender.tab is populated with extension URL) MUST be accepted
+  onMessageListener(
+    { type: "MILKWEED_SET_KILL_GOLDI", killGoldi: false },
+    {
+      id: "milkweed-ext-id",
+      url: "safari-web-extension://D4D4C005/src/popup/popup.html",
+      tab: { id: 12, url: "safari-web-extension://D4D4C005/src/popup/popup.html" },
+    },
+    () => {}
+  );
+  assert.equal(ctx.document.documentElement.getAttribute("data-milkweed-kill-goldi"), null);
+  assert.equal(storageMap.get("milkweed_kill_goldi"), "0");
+
+  // Untrusted web-page tab sender MUST be rejected
+  onMessageListener(
+    { type: "MILKWEED_SET_KILL_GOLDI", killGoldi: true },
+    {
+      id: "milkweed-ext-id",
+      url: "https://app.monarch.com/dashboard",
+      tab: { id: 99, url: "https://app.monarch.com/dashboard" },
+    },
+    () => {}
+  );
+  assert.equal(ctx.document.documentElement.getAttribute("data-milkweed-kill-goldi"), null);
+});
+
+test("Kill Goldi sweeps all AI DOM surfaces (story-assistant portals, sparkle buttons, shell rail, cmdk handoff & placeholder, /assistant-arena), syncs on tab focus, and restores cleanly on toggle-off", async () => {
+  const enhSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchEnhancements.js"), "utf8");
+  const popupSrc = fs.readFileSync(path.join(EXT_DIR, "src/popup/popup.js"), "utf8");
+
+  // Verify popup.js invokes broadcastMonarchPrefMessage with MILKWEED_SET_KILL_GOLDI and sends to open Monarch tabs
+  assert.match(popupSrc, /broadcastMonarchPrefMessage/);
+  assert.match(popupSrc, /MILKWEED_SET_KILL_GOLDI/);
+  const sentTabMessages = [];
+  let queriedUrls = null;
+  await broadcastMonarchPrefMessage(
+    {
+      tabs: {
+        async query(q) {
+          queriedUrls = q.url;
+          return [{ id: 101 }, { id: 102 }];
+        },
+        async sendMessage(tabId, msg) {
+          sentTabMessages.push({ tabId, msg });
+        },
+      },
+    },
+    { type: "MILKWEED_SET_KILL_GOLDI", killGoldi: true }
+  );
+  assert.deepEqual(queriedUrls, ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"]);
+  assert.equal(sentTabMessages.length, 2);
+  assert.deepEqual(sentTabMessages[0], {
+    tabId: 101,
+    msg: { type: "MILKWEED_SET_KILL_GOLDI", killGoldi: true },
+  });
+
+  // Verify comprehensive CSS selectors exist in monarchEnhancements.js
+  assert.match(enhSrc, /\[data-story-assistant\]/);
+  assert.match(enhSrc, /\[data-external-id\^="assistant-"\]/);
+  assert.match(enhSrc, /\[data-is-ai="true"\]/);
+  assert.match(enhSrc, /--sparkle-entrance-delay/);
+  assert.match(enhSrc, /\/assistant-arena/);
+
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const localStore = new Map();
+  let extKillGoldi = false;
+  let runtimeMessageHandler = null;
+  let replacedUrl = null;
+
+  function makeNode(tag) {
+    const attrs = new Map();
+    const styleMap = new Map();
+    const children = [];
+    const node = {
+      nodeType: 1,
+      tagName: String(tag).toUpperCase(),
+      id: "",
+      className: "",
+      textContent: "",
+      placeholder: "",
+      parentElement: null,
+      children,
+      style: {
+        getPropertyValue: (k) => styleMap.get(k)?.value || "",
+        getPropertyPriority: (k) => styleMap.get(k)?.priority || "",
+        setProperty(k, v, priority = "") {
+          styleMap.set(k, { value: String(v), priority: String(priority || "") });
+        },
+        removeProperty(k) {
+          styleMap.delete(k);
+        },
+      },
+      _styleMap: styleMap,
+      setAttribute(k, v) {
+        const s = String(v);
+        attrs.set(k, s);
+        if (k === "id") this.id = s;
+        if (k === "class") this.className = s;
+        if (k === "placeholder") this.placeholder = s;
+      },
+      getAttribute(k) {
+        if (k === "placeholder" && !attrs.has("placeholder") && this.placeholder) return this.placeholder;
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      hasAttribute(k) {
+        return attrs.has(k);
+      },
+      removeAttribute(k) {
+        attrs.delete(k);
+        if (k === "placeholder") this.placeholder = "";
+      },
+      appendChild(c) {
+        c.parentElement = this;
+        children.push(c);
+        return c;
+      },
+      append(...ns) {
+        ns.forEach((n) => this.appendChild(n));
+      },
+    };
+    return node;
+  }
+
+  const docEl = makeNode("html");
+  const head = makeNode("head");
+  const body = makeNode("body");
+  docEl.append(head, body);
+
+  // 1. Portaled FloatingAssistant with pre-existing inline `display: flex`
+  const storyAssistant = makeNode("div");
+  storyAssistant.setAttribute("data-story-assistant", "floating");
+  storyAssistant.style.setProperty("display", "flex");
+  body.appendChild(storyAssistant);
+
+  // 2. Widget header sparkle button (dropped data-external-id="insights-button", identified via inner sparkle SVG style)
+  const sparkleBtn = makeNode("button");
+  const sparkleSvg = makeNode("svg");
+  sparkleSvg.setAttribute("style", "--sparkle-entrance-delay: 900ms");
+  sparkleBtn.appendChild(sparkleSvg);
+  body.appendChild(sparkleBtn);
+
+  // 3. Human support chat button (must NEVER be hidden by Kill Goldi)
+  const supportBtn = makeNode("button");
+  supportBtn.setAttribute("aria-label", "Open support chat");
+  body.appendChild(supportBtn);
+
+  // 4. Agentic shell side-panel + resize handle
+  const resizeHandle = makeNode("div");
+  resizeHandle.setAttribute("data-resize-handle", "true");
+  resizeHandle.setAttribute("aria-label", "Resize assistant panel");
+  const shellPanel = makeNode("div");
+  shellPanel.setAttribute("data-shell-panel", "true");
+  const innerStory = makeNode("div");
+  innerStory.setAttribute("data-story-assistant", "rail");
+  shellPanel.appendChild(innerStory);
+  body.append(resizeHandle, shellPanel);
+
+  // 5. Command palette with "Search or ask Goldi a question" input + "Toggle Goldi" cmdk item + normal item
+  const palette = makeNode("div");
+  palette.setAttribute("data-assistant-handoff-palette", "");
+  const paletteInput = makeNode("input");
+  paletteInput.setAttribute("placeholder", "Search or ask Goldi a question");
+  const toggleGoldiItem = makeNode("div");
+  toggleGoldiItem.setAttribute("cmdk-item", "");
+  toggleGoldiItem.textContent = "Toggle Goldi";
+  const gotoTxItem = makeNode("div");
+  gotoTxItem.setAttribute("cmdk-item", "");
+  gotoTxItem.textContent = "Go to Transactions";
+  palette.append(paletteInput, toggleGoldiItem, gotoTxItem);
+  body.appendChild(palette);
+
+  function walkAll(root) {
+    const list = [];
+    for (const c of root.children || []) {
+      list.push(c, ...walkAll(c));
+    }
+    return list;
+  }
+
+  function matchesSimple(el, rawSel) {
+    const sel = rawSel.trim();
+    if (!sel) return false;
+    if (sel.startsWith("#")) return el.id === sel.slice(1);
+    if (sel === '[data-mw-killed-goldi="1"]') return el.getAttribute("data-mw-killed-goldi") === "1";
+    if (sel === "[data-story-assistant]") return el.getAttribute("data-story-assistant") !== null;
+    if (sel === "[data-shell-panel]") return el.getAttribute("data-shell-panel") !== null;
+    if (sel === "[cmdk-item]") return el.getAttribute("cmdk-item") !== null;
+    if (sel.includes("--sparkle-entrance-delay")) {
+      return String(el.getAttribute("style") || "").includes("--sparkle-entrance-delay");
+    }
+    if (sel.includes("data-assistant-handoff-palette") && sel.includes("input")) {
+      return (
+        el.tagName === "INPUT" &&
+        el.parentElement?.getAttribute("data-assistant-handoff-palette") !== null
+      );
+    }
+    if (sel.includes("data-resize-handle") && sel.toLowerCase().includes("assistant")) {
+      return (
+        el.getAttribute("data-resize-handle") !== null &&
+        String(el.getAttribute("aria-label") || "").toLowerCase().includes("assistant")
+      );
+    }
+    const exactAttr = sel.match(/^([a-z0-9_-]*)\[([a-z0-9_-]+)="([^"]*)"\]$/i);
+    if (exactAttr) {
+      const [, tag, attr, val] = exactAttr;
+      if (tag && el.tagName !== tag.toUpperCase()) return false;
+      return el.getAttribute(attr) === val;
+    }
+    return false;
+  }
+
+  function queryAll(root, selectorList) {
+    const parts = String(selectorList)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return walkAll(root).filter((el) => parts.some((p) => matchesSimple(el, p)));
+  }
+
+  body.querySelectorAll = (s) => queryAll(body, s);
+  body.querySelector = (s) => queryAll(body, s)[0] || null;
+  shellPanel.querySelector = (s) => queryAll(shellPanel, s)[0] || null;
+
+  const ctx = vm.createContext({
+    console,
+    Promise,
+    Date,
+    Set,
+    Map,
+    Array,
+    Object,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    JSON,
+    Math,
+    setTimeout,
+    clearTimeout,
+    PopStateEvent: class {
+      constructor(type) {
+        this.type = type;
+      }
+    },
+    CustomEvent: class {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    },
+    requestAnimationFrame: (fn) => fn(),
+    history: {
+      pushState() {},
+      replaceState(_state, _title, url) {
+        replacedUrl = url;
+        ctx.location.pathname = url;
+      },
+    },
+    browser: {
+      runtime: {
+        id: "milkweed-ext-id",
+        getURL: (p = "") => `safari-web-extension://D4D4C005/${String(p).replace(/^\//, "")}`,
+        onMessage: {
+          addListener(fn) {
+            runtimeMessageHandler = fn;
+          },
+        },
+      },
+      storage: {
+        local: {
+          get: () => Promise.resolve({ kill_goldi: extKillGoldi, enable_evs_chart: true }),
+          set: () => Promise.resolve(),
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+    localStorage: {
+      getItem: (k) => (localStore.has(k) ? localStore.get(k) : null),
+      setItem: (k, v) => localStore.set(k, String(v)),
+      removeItem: (k) => localStore.delete(k),
+    },
+    location: { pathname: "/assistant-arena", hostname: "app.monarch.com" },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent(evt) {
+      for (const fn of winListeners.get(evt.type) || []) fn(evt);
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    matchMedia: () => ({ matches: true }),
+    document: {
+      cookie: "",
+      visibilityState: "visible",
+      head,
+      body,
+      documentElement: docEl,
+      getElementById: (id) => walkAll(docEl).find((el) => el.id === id) || null,
+      createElement: (tag) => makeNode(tag),
+      querySelector: (s) => queryAll(docEl, s)[0] || null,
+      querySelectorAll: (s) => queryAll(docEl, s),
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInContext(enhSrc, ctx);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Initially Kill Goldi is false
+  assert.equal(docEl.getAttribute("data-milkweed-kill-goldi"), null);
+  assert.equal(storyAssistant.style.getPropertyValue("display"), "flex");
+
+  // Simulate user enabling Kill Goldi in another Safari tab where storage.onChanged did NOT fire,
+  // then switching focus back to the Monarch tab -> window 'focus' re-reads storage.local and activates!
+  extKillGoldi = true;
+  for (const fn of winListeners.get("focus") || []) fn({ type: "focus" });
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(docEl.getAttribute("data-milkweed-kill-goldi"), "1");
+  assert.equal(localStore.get("milkweed_kill_goldi"), "1");
+  assert.equal(replacedUrl, "/dashboard", "/assistant-arena must redirect to /dashboard when Kill Goldi is on");
+
+  assert.equal(storyAssistant.getAttribute("data-mw-killed-goldi"), "1");
+  assert.equal(storyAssistant.style.getPropertyValue("display"), "none");
+  assert.equal(sparkleBtn.getAttribute("data-mw-killed-goldi"), "1");
+  assert.equal(resizeHandle.getAttribute("data-mw-killed-goldi"), "1");
+  assert.equal(shellPanel.getAttribute("data-mw-killed-goldi"), "1");
+  assert.equal(toggleGoldiItem.getAttribute("data-mw-killed-goldi"), "1");
+  assert.equal(gotoTxItem.getAttribute("data-mw-killed-goldi"), null, "Non-AI command palette items must remain visible");
+  assert.equal(supportBtn.getAttribute("data-mw-killed-goldi"), null, "Human support chat button must remain visible");
+  assert.equal(paletteInput.getAttribute("placeholder"), "Search or type a command...");
+
+  // Now toggle Kill Goldi OFF via direct MILKWEED_SET_KILL_GOLDI message from full-tab popup.html
+  assert.equal(typeof runtimeMessageHandler, "function");
+  runtimeMessageHandler(
+    { type: "MILKWEED_SET_KILL_GOLDI", killGoldi: false },
+    {
+      id: "milkweed-ext-id",
+      url: "safari-web-extension://D4D4C005/src/popup/popup.html",
+      tab: { id: 5, url: "safari-web-extension://D4D4C005/src/popup/popup.html" },
+    },
+    () => {}
+  );
+
+  assert.equal(docEl.getAttribute("data-milkweed-kill-goldi"), null);
+  assert.equal(localStore.get("milkweed_kill_goldi"), "0");
+  assert.equal(storyAssistant.getAttribute("data-mw-killed-goldi"), null);
+  assert.equal(
+    storyAssistant.style.getPropertyValue("display"),
+    "flex",
+    "Toggling Kill Goldi off must restore pre-existing inline display styles instead of wiping them"
+  );
+  assert.equal(
+    paletteInput.getAttribute("placeholder"),
+    "Search or ask Goldi a question",
+    "Toggling Kill Goldi off must restore original command palette placeholder"
+  );
+});
+
+test("Retail Sync (/transactions/retail-sync): deep in-page workspace, responsive matches table, one-click row & detail drawer reconciliation, and /transactions tab link", async () => {
+  const mainHookSrc = fs.readFileSync(
+    path.join(EXT_DIR, "src/content/monarchMainHook.js"),
+    "utf8"
+  );
+  const enhSrc = fs.readFileSync(
+    path.join(EXT_DIR, "src/content/monarchEnhancements.js"),
+    "utf8"
+  );
+  const retailPageSrc = fs.readFileSync(
+    path.join(EXT_DIR, "src/content/monarchRetailSyncPage.js"),
+    "utf8"
+  );
+
+  const localStore = new Map();
+  let backendLedger = {
+    "amazon::114-8888888-9999999": {
+      orderId: "114-8888888-9999999",
+      sourcePlatform: "amazon",
+      merchantName: "Amazon",
+      primaryTransactionId: "tx-monarch-8899",
+      transactionIds: ["tx-monarch-8899"],
+      amount: 54.32,
+      date: "2026-12-05",
+      syncState: "split",
+      tier: "Direct Match",
+      syncedAt: Date.now(),
+    },
+  };
+  localStore.set("milkweed_reconciled_orders", JSON.stringify(backendLedger));
+
+  const targetCandidateMatch = {
+    matchKey: "target::tgt-3115::tx-target-3115",
+    tier: "Direct Match",
+    delta: 0,
+    categoryId: "cat-home",
+    selectedCategoryId: "cat-home",
+    selectedCategoryName: "Home Supplies",
+    canItemSplit: true,
+    previewSplits: [
+      { amount: -18.5, categoryId: "cat-home", notes: "1x Paper Towels", _itemIndex: 0 },
+      { amount: -12.65, categoryId: "cat-groceries", notes: "1x Roast Coffee", _itemIndex: 1 },
+    ],
+    itemCategories: ["cat-home", "cat-groceries"],
+    defaultMergedNote: "1x Paper Towels ($17.00)\n1x Roast Coffee ($11.65)",
+    notes: "1x Paper Towels ($17.00)\n1x Roast Coffee ($11.65)",
+    order: {
+      sourcePlatform: "target",
+      merchantName: "Target",
+      orderId: "TGT-3115",
+      orderDate: "2026-12-06",
+      totalAmount: 31.15,
+      tax: 2.5,
+      orderUrl: "https://www.target.com/orders/TGT-3115",
+      items: [
+        { name: "Paper Towels", quantity: 1, unitPrice: 17.0 },
+        { name: "Roast Coffee", quantity: 1, unitPrice: 11.65 },
+      ],
+    },
+    transactions: [
+      {
+        id: "tx-target-3115",
+        date: "2026-12-06",
+        amount: -31.15,
+        isCredit: false,
+        merchant: "Target",
+        accountName: "Apple Card",
+        categoryId: "cat-shopping",
+      },
+    ],
+    updates: [
+      {
+        transactionId: "tx-target-3115",
+        categoryId: "cat-home",
+        notes: "1x Paper Towels ($17.00)\n1x Roast Coffee ($11.65)",
+      },
+    ],
+  };
+
+  const mockCategories = [
+    { id: "cat-home", name: "Home Supplies" },
+    { id: "cat-groceries", name: "Groceries" },
+    { id: "cat-shopping", name: "Shopping" },
+  ];
+
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const sentMessages = [];
+  let pushedUrl = null;
+
+  function makeNode(tag) {
+    const attrs = new Map();
+    const styleProps = new Map();
+    const listeners = new Map();
+    let ownText = "";
+    const node = {
+      nodeType: 1,
+      tagName: String(tag || "div").toUpperCase(),
+      id: "",
+      className: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      readOnly: false,
+      rows: 2,
+      colSpan: 1,
+      isConnected: true,
+      children: [],
+      parentElement: null,
+      onclick: null,
+      onkeydown: null,
+      get textContent() {
+        if (this.children.length === 0) return ownText;
+        const childTxt = this.children.map((c) => c.textContent).filter(Boolean).join(" ");
+        return [ownText, childTxt].filter(Boolean).join(" ");
+      },
+      set textContent(v) {
+        ownText = String(v ?? "");
+        this.children = [];
+      },
+      get options() {
+        return this.children.filter((c) => c.tagName === "OPTION");
+      },
+      get nextSibling() {
+        if (!this.parentElement) return null;
+        const idx = this.parentElement.children.indexOf(this);
+        return idx !== -1 && idx + 1 < this.parentElement.children.length
+          ? this.parentElement.children[idx + 1]
+          : null;
+      },
+      style: {
+        setProperty(k, v) { styleProps.set(k, String(v)); },
+        getPropertyValue(k) { return styleProps.get(k) || ""; },
+        removeProperty(k) { styleProps.delete(k); },
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === "id") this.id = String(v);
+        if (k === "class") this.className = String(v);
+        if (k === "hidden") this.hidden = true;
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) {
+        attrs.delete(k);
+        if (k === "hidden") this.hidden = false;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, extra = {}) {
+        const evt = {
+          type,
+          target: this,
+          button: 0,
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+          defaultPrevented: false,
+          stopped: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { this.stopped = true; },
+          ...extra,
+        };
+        if (type === "click" && typeof this.onclick === "function") this.onclick(evt);
+        for (const fn of listeners.get(type) || []) fn(evt);
+        return evt;
+      },
+      click(extra = {}) { return this.dispatch("click", extra); },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      appendChild(child) {
+        if (!child) return child;
+        if (child.tagName === "OPTION" && this.tagName === "SELECT" && (child.selected || !this.value)) {
+          this.value = child.value;
+        }
+        child.parentElement = this;
+        if (!this.children.includes(child)) this.children.push(child);
+        return child;
+      },
+      insertBefore(child, ref) {
+        if (!child) return child;
+        child.parentElement = this;
+        const existingIdx = this.children.indexOf(child);
+        if (existingIdx !== -1) this.children.splice(existingIdx, 1);
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx === -1) this.children.push(child);
+        else this.children.splice(idx, 0, child);
+        return child;
+      },
+      insertAdjacentElement(pos, child) {
+        if (!this.parentElement || !child) return null;
+        child.parentElement = this.parentElement;
+        const existing = this.parentElement.children.indexOf(child);
+        if (existing !== -1) this.parentElement.children.splice(existing, 1);
+        const idx = this.parentElement.children.indexOf(this);
+        if (pos === "afterend" && idx !== -1) {
+          this.parentElement.children.splice(idx + 1, 0, child);
+        } else {
+          this.parentElement.children.push(child);
+        }
+        return child;
+      },
+      replaceChildren(...ns) {
+        for (const c of [...this.children]) c.parentElement = null;
+        this.children = [];
+        ownText = "";
+        for (const n of ns) this.appendChild(n);
+      },
+      append(...ns) { ns.forEach((n) => this.appendChild(n)); },
+      remove() {
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+          this.parentElement = null;
+        }
+      },
+      closest(sel) {
+        const parts = String(sel).split(",").map((s) => s.trim()).filter(Boolean);
+        let cur = this;
+        while (cur) {
+          if (parts.some((p) => matchesSimple(cur, p))) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(s) { return queryAll(this, s)[0] || null; },
+      querySelectorAll(s) { return queryAll(this, s); },
+      get firstElementChild() { return this.children[0] || null; },
+    };
+    return node;
+  }
+
+  function walkAll(root) {
+    const list = [];
+    for (const c of root.children || []) {
+      list.push(c, ...walkAll(c));
+    }
+    return list;
+  }
+
+  function matchesSimple(el, rawSel) {
+    const sel = String(rawSel || "").trim();
+    if (!sel) return false;
+    if (sel.startsWith("#")) return el.id === sel.slice(1);
+    if (sel.startsWith(".")) return String(el.className || "").split(/\s+/).includes(sel.slice(1));
+    const exactAttr = sel.match(/^([a-z0-9_-]*)\[([a-z0-9_-]+)="([^"]*)"\]$/i);
+    if (exactAttr) {
+      const [, tag, attr, val] = exactAttr;
+      if (tag && el.tagName !== tag.toUpperCase()) return false;
+      return el.getAttribute(attr) === val;
+    }
+    const bareAttr = sel.match(/^\[([a-z0-9_-]+)\]$/i);
+    if (bareAttr) return el.hasAttribute(bareAttr[1]);
+    return el.tagName === sel.toUpperCase();
+  }
+
+  function queryAll(root, selectorList) {
+    const parts = String(selectorList)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return walkAll(root).filter((el) => parts.some((p) => matchesSimple(el, p)));
+  }
+
+  const docEl = makeNode("html");
+  const head = makeNode("head");
+  const body = makeNode("body");
+  docEl.append(head, body);
+
+  const mainEl = makeNode("main");
+  const pageHeading = makeNode("h1");
+  pageHeading.textContent = "Retail Sync";
+
+  const retailTab = makeNode("div");
+  retailTab.setAttribute("data-external-id", "retail-sync-tab");
+  const banner = makeNode("div");
+  banner.setAttribute("data-external-id", "retail-sync-banner");
+  const ordersContent = makeNode("div");
+  ordersContent.setAttribute("data-external-id", "retail-orders-content");
+
+  const rowSynced = makeNode("div");
+  rowSynced.setAttribute("data-external-id", "retail-transaction-list-item");
+  rowSynced.textContent = "Amazon · Dec 5, 2026 · $54.32 · Unmatched";
+
+  const rowUnmatched = makeNode("div");
+  rowUnmatched.setAttribute("data-external-id", "retail-transaction-list-item");
+  rowUnmatched.textContent = "Target · Dec 6, 2026 · $31.15 · Unmatched";
+
+  ordersContent.append(rowSynced, rowUnmatched);
+  retailTab.append(banner, ordersContent);
+  mainEl.append(pageHeading, retailTab);
+  body.appendChild(mainEl);
+
+  const rawGraphqlPayload = {
+    data: {
+      retailOrdersConnection: {
+        edges: [
+          {
+            node: {
+              id: "ro-1",
+              vendor: "AMAZON",
+              vendorOrderId: "114-8888888-9999999",
+              date: "2026-12-05",
+              displayStatus: "Unmatched",
+              grandTotal: 54.32,
+              retailTransactions: [],
+            },
+          },
+          {
+            node: {
+              id: "ro-2",
+              vendor: "TARGET",
+              vendorOrderId: "TGT-3115",
+              date: "2026-12-06",
+              displayStatus: "Unmatched",
+              grandTotal: 31.15,
+              retailTransactions: [],
+            },
+          },
+        ],
+      },
+    },
+  };
+
+  const ctx = vm.createContext({
+    console,
+    Promise,
+    Date,
+    Set,
+    Map,
+    Array,
+    Object,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    JSON,
+    Math,
+    URL,
+    Headers,
+    Response,
+    encodeURIComponent,
+    parseFloat,
+    setTimeout,
+    clearTimeout,
+    webpackChunkweb: [],
+    fetch: async () =>
+      new Response(JSON.stringify(rawGraphqlPayload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    PopStateEvent: class {
+      constructor(type) { this.type = type; }
+    },
+    CustomEvent: class {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    },
+    requestAnimationFrame: (fn) => fn(),
+    history: {
+      pushState(_s, _t, url) {
+        pushedUrl = url;
+        ctx.location.pathname = String(url).split("?")[0];
+      },
+      replaceState(_s, _t, url) {
+        ctx.location.pathname = String(url).split("?")[0];
+      },
+    },
+    browser: {
+      runtime: {
+        id: "milkweed-ext-id",
+        getURL: (p = "") => `safari-web-extension://D4D4C005/${String(p).replace(/^\//, "")}`,
+        sendMessage: (msg) => {
+          sentMessages.push(msg);
+          if (msg?.type === "MONARCH_RS_GET_STATE") {
+            return Promise.resolve({
+              ok: true,
+              inProgress: false,
+              monarchConnected: true,
+              settings: { lookbackDays: 60, tolerance: 0.01, splitMode: "split", customTag: "" },
+              retailers: [
+                { id: "amazon", displayName: "Amazon", authenticated: true, email: "cwm@cwmoriarty.com", lastScanCount: 19 },
+                { id: "target", displayName: "Target", authenticated: true, email: "cwm@cwmoriarty.com", lastScanCount: 12 },
+              ],
+              categories: mockCategories,
+              scanState: null,
+              reconciledOrders: backendLedger,
+              undoSummary: null,
+            });
+          }
+          if (msg?.type === "MONARCH_RS_RUN_SCAN") {
+            return Promise.resolve({
+              ok: true,
+              categories: mockCategories,
+              reconciledOrders: backendLedger,
+              undoSummary: null,
+              state: {
+                inProgress: false,
+                timestamp: Date.now(),
+                receiptCount: 31,
+                untaggedTxCount: 1,
+                counts: { direct: 1, split: 0, tip: 0, refund: 0, near: 0, orphan: 0 },
+                matches: [targetCandidateMatch],
+                nearMatches: [],
+                orphanCharges: [],
+                unmatchedReceipts: [],
+                verboseLog: ["[0.0s] Scan started", "[1.1s] Result: 1 direct"],
+              },
+            });
+          }
+          if (msg?.type === "MONARCH_RS_APPLY_MATCHES") {
+            backendLedger = {
+              ...backendLedger,
+              "target::tgt-3115": {
+                orderId: "TGT-3115",
+                sourcePlatform: "target",
+                merchantName: "Target",
+                primaryTransactionId: "tx-target-3115",
+                transactionIds: ["tx-target-3115"],
+                amount: 31.15,
+                date: "2026-12-06",
+                syncState: "split",
+                tier: "Direct Match",
+                syncedAt: Date.now(),
+              },
+            };
+            return Promise.resolve({
+              ok: true,
+              appliedCount: 1,
+              failedCount: 0,
+              results: [
+                {
+                  matchKey: targetCandidateMatch.matchKey,
+                  orderId: "TGT-3115",
+                  ok: true,
+                  syncState: "split",
+                  primaryTransactionId: "tx-target-3115",
+                },
+              ],
+              reconciledOrders: backendLedger,
+              undoSummary: { count: 1, source: "manual", timestamp: Date.now() },
+            });
+          }
+          if (msg?.type === "MONARCH_RS_UNDO_LAST") {
+            const copy = { ...backendLedger };
+            delete copy["target::tgt-3115"];
+            backendLedger = copy;
+            return Promise.resolve({
+              ok: true,
+              reverted: 1,
+              failed: 0,
+              revertedTxIds: ["tx-target-3115"],
+              reconciledOrders: backendLedger,
+              undoSummary: null,
+            });
+          }
+          return Promise.resolve({ ok: true });
+        },
+        onMessage: { addListener() {} },
+      },
+      storage: {
+        local: {
+          get: () =>
+            Promise.resolve({
+              kill_goldi: false,
+              enable_evs_chart: true,
+              milkweed_reconciled_orders: backendLedger,
+            }),
+          set: () => Promise.resolve(),
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+    localStorage: {
+      getItem: (k) => (localStore.has(k) ? localStore.get(k) : null),
+      setItem: (k, v) => localStore.set(k, String(v)),
+      removeItem: (k) => localStore.delete(k),
+    },
+    location: {
+      origin: "https://app.monarch.com",
+      hostname: "app.monarch.com",
+      pathname: "/transactions/retail-sync",
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent(evt) {
+      for (const fn of winListeners.get(evt.type) || []) fn(evt);
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    matchMedia: () => ({ matches: true }),
+    document: {
+      cookie: "",
+      visibilityState: "visible",
+      head,
+      body,
+      documentElement: docEl,
+      getElementById: (id) => walkAll(docEl).find((el) => el.id === id) || null,
+      createElement: (tag) => makeNode(tag),
+      querySelector: (s) => queryAll(docEl, s)[0] || null,
+      querySelectorAll: (s) => queryAll(docEl, s),
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInContext(mainHookSrc, ctx);
+  vm.runInContext(enhSrc, ctx);
+  vm.runInContext(retailPageSrc, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1. Verify webpack `shouldShowInlinePreview` preview hook patch keeps /transactions/retail-sync accessible
+  const exportedHooks = {};
+  const wpRequire = {
+    d(target, def) {
+      Object.keys(def).forEach((k) => {
+        Object.defineProperty(target, k, { enumerable: true, get: def[k] });
+      });
+    },
+  };
+  ctx.webpackChunkweb.push([
+    ["retail_preview_chunk"],
+    {
+      777: function (_mod, exports, req) {
+        function useRetailPreview() {
+          return { isResolved: false, shouldShowInlinePreview: true };
+        }
+        req.d(exports, { d: () => useRetailPreview });
+      },
+    },
+  ]);
+  const chunkModules = ctx.webpackChunkweb[0][1];
+  chunkModules[777]({}, exportedHooks, wpRequire);
+  assert.deepEqual(JSON.parse(JSON.stringify(exportedHooks.d())), {
+    isResolved: true,
+    shouldShowInlinePreview: false,
+  });
+
+  // 2. Verify GraphQL `retailOrdersConnection` fetch rewrites reconciled order displayStatus -> "Matched"
+  const gqlResp = await ctx.fetch("https://api.monarch.com/graphql", {
+    method: "POST",
+    body: JSON.stringify({
+      operationName: "RetailSync_GetHouseholdPaginatedRetailOrders",
+      query: "query RetailSync_GetHouseholdPaginatedRetailOrders { retailOrdersConnection { edges { node { id vendor vendorOrderId date displayStatus grandTotal } } } }",
+    }),
+  });
+  const rewritten = await gqlResp.json();
+  assert.equal(
+    rewritten.data.retailOrdersConnection.edges[0].node.displayStatus,
+    "Matched",
+    "Milkweed-reconciled order must show Matched instead of Unmatched in Monarch Retail Sync"
+  );
+  assert.equal(
+    rewritten.data.retailOrdersConnection.edges[1].node.displayStatus,
+    "Unmatched",
+    "Genuinely unmatched order must remain Unmatched"
+  );
+
+  // 3. Verify #milkweed-retail-sync-bar hydration, retailer pills, and native row links
+  assert.equal(docEl.getAttribute("data-milkweed-retail-sync-active"), "1");
+  const bar = ctx.document.getElementById("milkweed-retail-sync-bar");
+  assert.ok(bar, "Milkweed Retail Sync workspace must be mounted on /transactions/retail-sync");
+  assert.ok(sentMessages.some((m) => m.type === "MONARCH_RS_GET_STATE"), "Must hydrate state from background bridge");
+
+  const subText = bar.querySelector(".mw-rs-bar-sub")?.textContent || "";
+  assert.match(subText, /1 matched by Milkweed · 1 unmatched ready to scan/);
+
+  const storePills = bar.querySelectorAll(".mw-rs-store-pill");
+  assert.equal(storePills.length, 2, "Must render connected Amazon and Target pills with scan counts");
+  assert.match(storePills[0].textContent, /Amazon.*\(19\)/);
+
+  const syncedLink = rowSynced.querySelector('[data-milkweed-retail-row="1"]');
+  assert.ok(syncedLink);
+  assert.equal(syncedLink.tagName, "A");
+  assert.equal(syncedLink.getAttribute("href"), "/transactions?transactionId=tx-monarch-8899");
+  assert.ok(
+    String(syncedLink.getAttribute("aria-label") || "").startsWith(syncedLink.textContent),
+    "aria-label must begin with visible link text (WCAG 2.5.3 Label in Name)"
+  );
+
+  const unmatchedActionBtn = rowUnmatched.querySelector('[data-milkweed-retail-row="1"]');
+  assert.ok(unmatchedActionBtn);
+  assert.equal(unmatchedActionBtn.tagName, "BUTTON");
+  assert.equal(unmatchedActionBtn.textContent, "Scan to match");
+
+  // 4. Clicking Scan receipts runs an IN-PAGE scan (MONARCH_RS_RUN_SCAN) and renders responsive matches table
+  const scanBtn = bar.querySelector(".mw-rs-scan-btn");
+  assert.ok(scanBtn);
+  scanBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.ok(sentMessages.some((m) => m.type === "MONARCH_RS_RUN_SCAN"), "Must run in-page scan without leaving Monarch");
+  const tableRegion = bar.querySelector(".mw-rs-table-wrapper");
+  assert.ok(tableRegion, "Responsive matches table region must render after scan");
+  assert.equal(tableRegion.getAttribute("role"), "region");
+  assert.equal(tableRegion.getAttribute("tabindex"), "0");
+
+  // Expand inline Splits & note drawer on the Target match row
+  const expandSplitBtn = bar.querySelector(".mw-rs-expand-btn");
+  assert.ok(expandSplitBtn);
+  expandSplitBtn.click();
+  const inlineDrawer = bar.querySelector(".mw-rs-inline-drawer");
+  assert.ok(inlineDrawer, "Expanding Splits & note must render prorated item splits and note editor");
+  assert.equal(inlineDrawer.querySelectorAll(".mw-rs-split-pill").length, 2);
+
+  // Native Target row now offers one-click "Apply split (-$31.15)" right on the row!
+  const readyRowBtn = rowUnmatched.querySelector('[data-milkweed-retail-row="1"]');
+  assert.ok(readyRowBtn);
+  assert.equal(readyRowBtn.textContent, "Apply split (-$31.15)");
+
+  // 5. Open Monarch's right-hand order detail drawer -> verify #milkweed-retail-drawer-card mounts
+  const nativeDrawer = makeNode("aside");
+  nativeDrawer.setAttribute("data-external-id", "retail-transaction-detail-drawer");
+  const drawerHeading = makeNode("h2");
+  drawerHeading.textContent = "Target · Order TGT-3115 · $31.15";
+  const matchRowContainer = makeNode("div");
+  matchRowContainer.setAttribute("data-external-id", "match-row-container");
+  nativeDrawer.append(drawerHeading, matchRowContainer);
+  retailTab.appendChild(nativeDrawer);
+  ctx.dispatchEvent(new ctx.CustomEvent("milkweed:location-change"));
+
+  const drawerCard = ctx.document.getElementById("milkweed-retail-drawer-card");
+  assert.ok(drawerCard, "Milkweed Reconciliation card must mount inside Monarch's detail drawer");
+  assert.match(drawerCard.textContent, /Milkweed Match Ready/);
+
+  // 6. Click one-click "Apply split (-$31.15)" on the native Target row -> reconciles in-place & shows Undo
+  readyRowBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.ok(sentMessages.some((m) => m.type === "MONARCH_RS_APPLY_MATCHES"));
+  const nowSyncedTargetLink = rowUnmatched.querySelector('[data-milkweed-retail-row="1"]');
+  assert.equal(nowSyncedTargetLink.tagName, "A");
+  assert.equal(nowSyncedTargetLink.getAttribute("href"), "/transactions?transactionId=tx-target-3115");
+  assert.match(ctx.document.getElementById("milkweed-retail-drawer-card").textContent, /Reconciled by Milkweed/);
+
+  const undoBtn = bar.querySelector(".mw-rs-undo-btn");
+  assert.ok(undoBtn, "Undo last sync button must appear in-page after applying");
+  assert.match(undoBtn.textContent, /Undo last sync \(1\)/);
+
+  // Clicking Undo reverts the Target transaction in-place
+  undoBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(sentMessages.some((m) => m.type === "MONARCH_RS_UNDO_LAST"));
+
+  // 7. Clicking "Milkweed · View charge ↗" navigates SPA to /transactions?transactionId=... and injects "Retail Sync" subnav link
+  pageHeading.textContent = "Transactions";
+  const clickEvt = syncedLink.click();
+  assert.equal(clickEvt.stopped, true);
+  assert.equal(pushedUrl, "/transactions?transactionId=tx-monarch-8899");
+  assert.equal(docEl.getAttribute("data-milkweed-retail-sync-active"), null);
+  assert.equal(ctx.document.getElementById("milkweed-retail-sync-bar"), null);
+
+  const subnavWrap = ctx.document.querySelector('[data-milkweed-retail-tab-link="1"]');
+  assert.ok(subnavWrap, "/transactions must expose a Retail Sync navigation link in Safari/Firefox");
+  const rsNavLink = subnavWrap.querySelector('a[href="/transactions/retail-sync"]');
+  assert.ok(rsNavLink);
+  rsNavLink.click();
+  assert.equal(pushedUrl, "/transactions/retail-sync");
+  assert.ok(ctx.document.getElementById("milkweed-retail-sync-bar"), "Clicking Retail Sync link remounts workspace");
+});
+
+test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled Monarch orange and syncs all settings", async () => {
+  const enhSrc = fs.readFileSync(
+    path.join(EXT_DIR, "src/content/monarchEnhancements.js"),
+    "utf8"
+  );
+
+  const storageData = {
+    kill_goldi: false,
+    enable_evs_chart: true,
+    auto_sync_tier1: false,
+    lookback_days: 60,
+    tolerance: 0.01,
+    split_mode: "split",
+  };
+  const localStore = new Map();
+  const sentMessages = [];
+  const docListeners = new Map();
+  const winListeners = new Map();
+  let focusedNode = null;
+
+  function makeNode(tag) {
+    const attrs = new Map();
+    const styleProps = new Map();
+    const listeners = new Map();
+    const node = {
+      nodeType: 1,
+      tagName: String(tag || "div").toUpperCase(),
+      id: "",
+      className: "",
+      textContent: "",
+      value: "",
+      hidden: false,
+      isConnected: true,
+      children: [],
+      parentElement: null,
+      computedStyle: {},
+      style: {
+        setProperty(k, v) { styleProps.set(k, String(v)); },
+        getPropertyValue(k) { return styleProps.get(k) || ""; },
+        removeProperty(k) { styleProps.delete(k); },
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === "id") this.id = String(v);
+        if (k === "class") this.className = String(v);
+        if (k === "hidden") this.hidden = true;
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) {
+        attrs.delete(k);
+        if (k === "hidden") this.hidden = false;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, extra = {}) {
+        const evt = {
+          type,
+          target: this,
+          button: 0,
+          defaultPrevented: false,
+          stopped: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { this.stopped = true; },
+          ...extra,
+        };
+        for (const fn of listeners.get(type) || []) fn(evt);
+        return evt;
+      },
+      click(extra = {}) { return this.dispatch("click", extra); },
+      focus() { focusedNode = this; },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      appendChild(child) {
+        if (!child) return child;
+        if (child.tagName === "OPTION" && this.tagName === "SELECT" && (child.selected || !this.value)) {
+          this.value = child.value;
+        }
+        child.parentElement = this;
+        if (!this.children.includes(child)) this.children.push(child);
+        return child;
+      },
+      insertAdjacentElement(pos, child) {
+        if (!this.parentElement || !child) return null;
+        child.parentElement = this.parentElement;
+        const existing = this.parentElement.children.indexOf(child);
+        if (existing !== -1) this.parentElement.children.splice(existing, 1);
+        const idx = this.parentElement.children.indexOf(this);
+        if (pos === "afterend" && idx !== -1) {
+          this.parentElement.children.splice(idx + 1, 0, child);
+        } else {
+          this.parentElement.children.push(child);
+        }
+        return child;
+      },
+      append(...ns) { ns.forEach((n) => this.appendChild(n)); },
+      remove() {
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+          this.parentElement = null;
+        }
+      },
+      get previousElementSibling() {
+        if (!this.parentElement) return null;
+        const idx = this.parentElement.children.indexOf(this);
+        return idx > 0 ? this.parentElement.children[idx - 1] : null;
+      },
+      getBoundingClientRect() {
+        return this._rect || { left: 16, top: 680, right: 220, bottom: 716, width: 204, height: 36 };
+      },
+      closest(sel) {
+        const parts = String(sel).split(",").map((s) => s.trim()).filter(Boolean);
+        let cur = this;
+        while (cur) {
+          if (parts.some((p) => matchesSimple(cur, p))) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(s) { return queryAll(this, s)[0] || null; },
+      querySelectorAll(s) { return queryAll(this, s); },
+    };
+    return node;
+  }
+
+  function walkAll(root) {
+    const list = [];
+    for (const c of root.children || []) {
+      list.push(c, ...walkAll(c));
+    }
+    return list;
+  }
+
+  function matchesSimple(el, rawSel) {
+    const sel = String(rawSel || "").trim();
+    if (!sel) return false;
+    if (sel.startsWith("#")) return el.id === sel.slice(1);
+    if (sel.startsWith(".")) return String(el.className || "").split(/\s+/).includes(sel.slice(1));
+    const exactAttr = sel.match(/^([a-z0-9_-]*)\[([a-z0-9_-]+)="([^"]*)"\]$/i);
+    if (exactAttr) {
+      const [, tag, attr, val] = exactAttr;
+      if (tag && el.tagName !== tag.toUpperCase()) return false;
+      return el.getAttribute(attr) === val;
+    }
+    const bareAttr = sel.match(/^\[([a-z0-9_-]+)\]$/i);
+    if (bareAttr) return el.hasAttribute(bareAttr[1]);
+    return el.tagName === sel.toUpperCase();
+  }
+
+  function queryAll(root, selectorList) {
+    const parts = String(selectorList).split(",").map((s) => s.trim()).filter(Boolean);
+    return walkAll(root).filter((el) => parts.some((p) => matchesSimple(el, p)));
+  }
+
+  const docEl = makeNode("html");
+  docEl.setAttribute("data-theme", "dark");
+  const head = makeNode("head");
+  const body = makeNode("body");
+  docEl.append(head, body);
+
+  // Left navigation sidebar containing "Invite a friend" in Monarch's signature orange
+  const nav = makeNode("nav");
+  nav._rect = { left: 0, top: 0, right: 240, bottom: 800, width: 240, height: 800 };
+  const dashLink = makeNode("a");
+  dashLink.setAttribute("href", "/dashboard");
+  dashLink.textContent = "Dashboard";
+
+  const inviteFooterSlot = makeNode("div");
+  const inviteLink = makeNode("a");
+  inviteLink.setAttribute("href", "/settings/referrals");
+  inviteLink.textContent = "Invite a friend";
+  inviteLink.computedStyle = {
+    color: "rgb(255, 105, 45)",
+    backgroundColor: "rgba(0, 0, 0, 0)",
+    borderRadius: "10px",
+    padding: "9px 12px",
+    fontSize: "14px",
+    fontWeight: "500",
+    gap: "10px",
+    minHeight: "38px",
+  };
+  inviteFooterSlot.appendChild(inviteLink);
+  nav.append(dashLink, inviteFooterSlot);
+
+  // Main page content also containing a referrals link that MUST NOT be touched
+  const main = makeNode("main");
+  const mainInviteBtn = makeNode("a");
+  mainInviteBtn.setAttribute("href", "/settings/referrals");
+  mainInviteBtn.textContent = "Invite a friend";
+  main.appendChild(mainInviteBtn);
+
+  body.append(nav, main);
+
+  const ctx = vm.createContext({
+    console,
+    Promise,
+    Date,
+    Set,
+    Map,
+    Array,
+    Object,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    JSON,
+    Math,
+    innerWidth: 1280,
+    innerHeight: 820,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn) => fn(),
+    CustomEvent: class {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    },
+    PopStateEvent: class {
+      constructor(type) { this.type = type; }
+    },
+    history: { pushState() {}, replaceState() {} },
+    browser: {
+      runtime: {
+        id: "milkweed-ext-id",
+        getManifest: () => ({ version: "2.3.1" }),
+        getURL: (p = "") => `moz-extension://86e88a6c/${String(p).replace(/^\//, "")}`,
+        sendMessage: (msg) => {
+          sentMessages.push(msg);
+          return Promise.resolve({ ok: true });
+        },
+        onMessage: { addListener() {} },
+      },
+      storage: {
+        local: {
+          get: () => Promise.resolve({ ...storageData }),
+          set: (patch) => {
+            Object.assign(storageData, patch);
+            return Promise.resolve();
+          },
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+    localStorage: {
+      getItem: (k) => (localStore.has(k) ? localStore.get(k) : null),
+      setItem: (k, v) => localStore.set(k, String(v)),
+      removeItem: (k) => localStore.delete(k),
+    },
+    location: { pathname: "/dashboard", hostname: "app.monarch.com" },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent(evt) {
+      for (const fn of winListeners.get(evt.type) || []) fn(evt);
+    },
+    getComputedStyle: (el) => ({
+      ...(el?.computedStyle || {}),
+      getPropertyValue: () => "",
+    }),
+    matchMedia: () => ({ matches: true }),
+    document: {
+      cookie: "",
+      visibilityState: "visible",
+      head,
+      body,
+      documentElement: docEl,
+      getElementById: (id) => walkAll(docEl).find((el) => el.id === id) || null,
+      createElement: (tag) => makeNode(tag),
+      createElementNS: (_ns, tag) => makeNode(tag),
+      querySelector: (s) => queryAll(docEl, s)[0] || null,
+      querySelectorAll: (s) => queryAll(docEl, s),
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInContext(enhSrc, ctx);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 1. Sidebar "Invite a friend" is hidden in-place (never removed from React parent) while <main> link is untouched
+  assert.equal(inviteLink.getAttribute("data-milkweed-hidden-invite"), "1");
+  assert.equal(inviteLink.parentElement, inviteFooterSlot, "React-owned Invite link must stay attached to its parent");
+  assert.equal(mainInviteBtn.getAttribute("data-milkweed-hidden-invite"), null, "Main content links must never be hidden");
+
+  // 2. Milkweed button is inserted right after Invite link with the exact same orange color & layout metrics
+  const navHost = ctx.document.getElementById("milkweed-sidebar-nav-host");
+  assert.ok(navHost, "Milkweed sidebar nav host must be mounted");
+  assert.equal(navHost.previousElementSibling, inviteLink);
+
+  const settingsBtn = ctx.document.getElementById("milkweed-sidebar-settings-btn");
+  assert.ok(settingsBtn);
+  assert.equal(settingsBtn.style.getPropertyValue("--mw-nav-orange"), "rgb(255, 105, 45)");
+  assert.equal(settingsBtn.style.getPropertyValue("--mw-invite-fg"), "rgb(255, 105, 45)");
+  assert.equal(settingsBtn.style.getPropertyValue("--mw-invite-radius"), "10px");
+  assert.equal(settingsBtn.hasAttribute("aria-haspopup"), false, "Must omit aria-haspopup per viewport-aware-dropdowns");
+  assert.equal(settingsBtn.getAttribute("aria-expanded"), "false");
+
+  // 3. Clicking the button opens the Milkweed settings popover upward from bottom-left
+  settingsBtn.click();
+  assert.equal(settingsBtn.getAttribute("aria-expanded"), "true");
+  const popover = ctx.document.getElementById("milkweed-sidebar-settings-popover");
+  assert.ok(popover);
+  assert.notEqual(popover.getAttribute("role"), "menu", "Control group popover must not claim role='menu'");
+  assert.equal(popover.hidden, false);
+
+  // Toggle Kill Goldi & Auto-sync and change Lookback + Tolerance
+  const killSw = popover.querySelector('[data-mw-sb-switch="killGoldi"]');
+  killSw.click();
+  assert.equal(killSw.getAttribute("aria-checked"), "true");
+  assert.equal(storageData.kill_goldi, true);
+  assert.equal(docEl.getAttribute("data-milkweed-kill-goldi"), "1");
+
+  const autoSw = popover.querySelector('[data-mw-sb-switch="autoSyncTier1"]');
+  autoSw.click();
+  assert.equal(storageData.auto_sync_tier1, true);
+
+  const lookbackSel = ctx.document.getElementById("mw-sidebar-lookback");
+  lookbackSel.value = "365";
+  lookbackSel.dispatch("change");
+  assert.equal(storageData.lookback_days, 365);
+
+  const tolSel = ctx.document.getElementById("mw-sidebar-tolerance");
+  tolSel.value = "0.05";
+  tolSel.dispatch("change");
+  assert.equal(storageData.tolerance, 0.05);
+
+  // Escape closes the popover and returns focus to the bottom-left Milkweed button
+  for (const fn of docListeners.get("keydown") || []) {
+    fn({ key: "Escape", stopPropagation() {} });
+  }
+  assert.equal(settingsBtn.getAttribute("aria-expanded"), "false");
+  assert.equal(popover.hidden, true);
+  assert.equal(focusedNode, settingsBtn);
+
+  // Reopen and click Retailers ↗
+  settingsBtn.click();
+  const retailersBtn = popover.querySelector(".mw-sb-secondary-btn");
+  retailersBtn.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(sentMessages.at(-1))), {
+    type: "OPEN_MILKWEED_TAB",
+    autoScan: false,
+    initialView: "retailers",
+  });
 });

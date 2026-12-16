@@ -38,24 +38,27 @@ if (stage / "icons/icon-512.png").exists():
 
 # Promote optional_host_permissions into host_permissions for Safari so Safari's per-site
 # permission manager lists all retailers cleanly without popover-closing runtime sheet failures,
-# and register shopPayProxy.js on https://shop.com/* and https://shop.app/* for SameSite=Lax POST support.
-host_perms = list(manifest.get("host_permissions", []))
-for origin in manifest.pop("optional_host_permissions", []):
+# and register shopPayProxy.js / retailerProxy.js on exact HTTPS origins for SameSite=Lax support.
+host_perms = []
+for origin in list(manifest.get("host_permissions", [])) + list(manifest.pop("optional_host_permissions", [])):
     if origin not in host_perms:
         host_perms.append(origin)
-for extra_origin in ("*://shop.com/*", "https://shop.com/*", "*://shop.app/*", "https://shop.app/*"):
-    if extra_origin not in host_perms:
-        host_perms.append(extra_origin)
 manifest["host_permissions"] = host_perms
+
+# Remove non-runtime docs/test helper files from Safari bundle stage
+for unused in ("PRIVACY.md", "README.md", "src/utils/monarchEnhancementsLogic.js"):
+    unused_path = stage / unused
+    if unused_path.exists():
+        unused_path.unlink()
 
 cs_list = list(manifest.get("content_scripts", []))
 if not any("shopPayProxy.js" in cs.get("js", []) for cs in cs_list):
     cs_list.append({
         "matches": [
             "https://shop.com/*",
-            "https://*.shop.com/*",
+            "https://www.shop.com/*",
             "https://shop.app/*",
-            "https://*.shop.app/*",
+            "https://pay.shop.app/*",
         ],
         "js": ["src/content/shopPayProxy.js"],
         "run_at": "document_idle",
@@ -63,9 +66,9 @@ if not any("shopPayProxy.js" in cs.get("js", []) for cs in cs_list):
 if not any("retailerProxy.js" in cs.get("js", []) for cs in cs_list):
     cs_list.append({
         "matches": [
-            "https://*.target.com/*",
-            "https://*.walmart.com/*",
-            "https://*.costco.com/*",
+            "https://www.target.com/*",
+            "https://www.walmart.com/*",
+            "https://www.costco.com/*",
         ],
         "js": ["src/content/retailerProxy.js"],
         "run_at": "document_idle",

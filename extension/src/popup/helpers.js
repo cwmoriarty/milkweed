@@ -1,21 +1,10 @@
 import { MatchResult, Transaction, TransactionUpdate, MatchTier } from "../engine/models.js";
 import { formatReceiptNote, inferItemCategory } from "../engine/matcher.js";
+import { redactDiagMessage } from "../utils/diag.js";
 
 /**
  * Shared, DOM-light helpers for the Milkweed popup.
  */
-
-/**
- * Escape a value for safe insertion into HTML.
- */
-export function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
 
 /**
  * Return the URL only if it is http(s); otherwise an empty string.
@@ -56,8 +45,13 @@ export function getExtensionVersion() {
   }
 }
 
-function csvCell(value) {
-  return `"${String(value ?? "").replace(/"/g, '""')}"`;
+function csvCell(value, { allowSignedNumber = false } = {}) {
+  let str = String(value ?? "");
+  const isSafeNumber = allowSignedNumber && /^[+-]?\d+(?:\.\d+)?$/.test(str.trim());
+  if (!isSafeNumber && /^[\t\r]|^\s*[=+\-@]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
 }
 
 /**
@@ -74,7 +68,7 @@ export function buildMatchesCsv(matches = []) {
       .join("; ");
     rows.push([
       csvCell(dateStr),
-      csvCell(amtStr),
+      csvCell(amtStr, { allowSignedNumber: true }),
       csvCell(match.order.merchantName || "Retail"),
       csvCell(match.order.orderId),
       csvCell(match.tier),
@@ -86,6 +80,13 @@ export function buildMatchesCsv(matches = []) {
   return rows.join("\n");
 }
 
+const DOT_STATUS_LABELS = {
+  "dot-ready": "connected",
+  "dot-alert": "disconnected",
+  "dot-warning": "sign-in required",
+  "dot-neutral": "checking",
+};
+
 /**
  * Render a status pill with its status dot placed to the right of the label (no innerHTML).
  */
@@ -93,7 +94,16 @@ export function setStatusPill(el, label, dotClass) {
   if (!el) return;
   const dot = document.createElement("span");
   dot.className = `status-dot ${dotClass}`;
-  el.replaceChildren(document.createTextNode(`${label} `), dot);
+  dot.setAttribute("aria-hidden", "true");
+  const srStatus = DOT_STATUS_LABELS[dotClass];
+  if (srStatus) {
+    const sr = document.createElement("span");
+    sr.className = "sr-only";
+    sr.textContent = ` (${srStatus})`;
+    el.replaceChildren(document.createTextNode(`${label} `), dot, sr);
+  } else {
+    el.replaceChildren(document.createTextNode(`${label} `), dot);
+  }
 }
 
 /**
@@ -127,7 +137,20 @@ export function buildCategorySelect(availableCategories, templateRef, selectedId
       templateRef.node = tpl;
     }
     sel = templateRef.node.cloneNode(true);
-    if (selectedId) sel.value = selectedId;
+    if (selectedId) {
+      sel.value = selectedId;
+    } else {
+      const keepOpt = document.createElement("option");
+      keepOpt.value = "";
+      keepOpt.textContent = "— Keep current —";
+      keepOpt.selected = true;
+      if (typeof sel.insertBefore === "function" && sel.firstChild) {
+        sel.insertBefore(keepOpt, sel.firstChild);
+      } else {
+        sel.appendChild(keepOpt);
+      }
+      sel.value = "";
+    }
   } else {
     sel = document.createElement("select");
     const opt = document.createElement("option");
@@ -141,20 +164,40 @@ export function buildCategorySelect(availableCategories, templateRef, selectedId
   return sel;
 }
 
+function redactDiagValue(val, depth = 0) {
+  if (depth > 6 || val === null || val === undefined) return val;
+  if (typeof val === "string") return redactDiagMessage(val);
+  if (Array.isArray(val)) return val.map((item) => redactDiagValue(item, depth + 1));
+  if (typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (/(?:token|secret|password|cookie|authorization)/i.test(k) && typeof v === "string") {
+        out[k] = "[redacted]";
+      } else {
+        out[k] = redactDiagValue(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
 /**
  * Build redacted Monarch, retailer, and combined debug diagnostic payloads.
  */
 export function buildRedactedDebugReports(data = {}, lastRetailerChecks = [], userAgent = "") {
   const version = getExtensionVersion();
-  const recentErrors = Array.isArray(data.error_log) ? data.error_log.slice(-25) : [];
+  const recentErrors = Array.isArray(data.error_log)
+    ? data.error_log.slice(-25).map((e) => redactDiagValue(e))
+    : [];
   const errorsFor = (re) => recentErrors.filter(e => re.test(e.scope || ""));
   const monarchReport = {
     version,
     hasStoredToken: Boolean(data.monarch_token),
     storedTokenLen: data.monarch_token ? String(data.monarch_token).length : 0,
-    contentScriptDiag: data.monarch_sync_diag || "NOT_INJECTED_YET",
-    clientDetectDiag: data.monarch_client_diag || null,
-    lastGqlErrorDiag: data.monarch_gql_diag || null,
+    contentScriptDiag: redactDiagValue(data.monarch_sync_diag || "NOT_INJECTED_YET"),
+    clientDetectDiag: redactDiagValue(data.monarch_client_diag || null),
+    lastGqlErrorDiag: redactDiagValue(data.monarch_gql_diag || null),
     recentErrors: errorsFor(/monarch/i),
   };
   const redactedChecks = Array.isArray(lastRetailerChecks)
@@ -163,15 +206,15 @@ export function buildRedactedDebugReports(data = {}, lastRetailerChecks = [], us
         displayName: c.displayName,
         authenticated: Boolean(c.authenticated),
         hasEmail: Boolean(c.email),
-        reason: c.reason || null,
+        reason: c.reason ? redactDiagMessage(c.reason) : null,
       }))
     : [];
   const retailerReport = {
     version,
     enabledConnectors: Array.isArray(data.enabled_connectors) ? data.enabled_connectors : ["amazon"],
     connectorChecks: redactedChecks,
-    amazonDiag: data.amazon_diag || null,
-    shopAppDiag: data.shop_app_diag || null,
+    amazonDiag: redactDiagValue(data.amazon_diag || null),
+    shopAppDiag: redactDiagValue(data.shop_app_diag || null),
     recentErrors: errorsFor(/registry|amazon|target|shop|walmart|costco|connector/i),
   };
   const fullReport = {
@@ -300,4 +343,78 @@ export function buildManualLinkedMatch(ch, receipt, learnedCategoryRules = {}) {
     ],
   });
   return { tx, match };
+}
+
+/**
+ * Broadcast a Milkweed preference message directly to all open Monarch tabs
+ * so background Safari/Firefox/Chrome tabs update immediately even if storage.onChanged lags.
+ */
+export async function broadcastMonarchPrefMessage(browserAPI, payload) {
+  if (!browserAPI?.tabs?.query || !browserAPI?.tabs?.sendMessage) return;
+  const tabs = await browserAPI.tabs.query({
+    url: ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"],
+  });
+  for (const tab of tabs || []) {
+    if (!tab?.id) continue;
+    try {
+      await browserAPI.tabs.sendMessage(tab.id, payload);
+    } catch (_) {
+      // Tab may still be loading content scripts; storage.local + focus sync covers it
+    }
+  }
+}
+
+export function syncFormControlsFromStorageChanges(changes, controls = {}) {
+  if (!changes || typeof changes !== "object") return;
+  if (changes.lookback_days?.newValue !== undefined && controls.lookbackSelect) {
+    controls.lookbackSelect.value = String(changes.lookback_days.newValue);
+  }
+  if (changes.tolerance?.newValue !== undefined && controls.toleranceSelect) {
+    const num = Number(changes.tolerance.newValue);
+    if (Number.isFinite(num)) controls.toleranceSelect.value = num.toFixed(2);
+  }
+  if (changes.split_mode?.newValue && controls.splitModeSelect) {
+    controls.splitModeSelect.value = String(changes.split_mode.newValue);
+  }
+  if (changes.auto_sync_tier1 !== undefined && controls.autoSyncToggle) {
+    controls.autoSyncToggle.checked = Boolean(changes.auto_sync_tier1.newValue);
+  }
+}
+
+export async function installAutoScanTrigger({ browserAPI, onAutoScan, onNavigateView, logDiag }) {
+  const consumeIfFresh = async () => {
+    try {
+      const stored = await browserAPI?.storage?.local?.get?.([
+        "milkweed_pending_autoscan",
+        "milkweed_pending_view",
+      ]);
+      const pendingView = stored?.milkweed_pending_view;
+      if (pendingView && typeof pendingView === "object") {
+        await browserAPI?.storage?.local?.remove?.("milkweed_pending_view");
+        if (pendingView.view && Date.now() - Number(pendingView.ts || 0) < 45_000) {
+          onNavigateView?.(String(pendingView.view));
+        }
+      }
+      const ts = Number(stored?.milkweed_pending_autoscan || 0);
+      if (!ts) return false;
+      await browserAPI?.storage?.local?.remove?.("milkweed_pending_autoscan");
+      if (Date.now() - ts < 45_000) {
+        onAutoScan?.();
+        return true;
+      }
+    } catch (e) {
+      logDiag?.("popup.autoScanTrigger", e);
+    }
+    return false;
+  };
+
+  browserAPI?.runtime?.onMessage?.addListener?.((msg, sender) => {
+    if (msg?.type !== "MILKWEED_TRIGGER_AUTOSCAN") return false;
+    if (sender?.id && browserAPI?.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
+    if (sender?.tab) return false;
+    consumeIfFresh();
+    return false;
+  });
+
+  await consumeIfFresh();
 }

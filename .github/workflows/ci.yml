@@ -11,6 +11,8 @@ jobs:
   test:
     name: Run Python Tests & Validate Extension
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -57,7 +59,7 @@ jobs:
         run: |
           python3 scripts/package_stores.py
           cd extension
-          zip -r ../milkweed-extension.zip manifest.json icons/ src/ PRIVACY.md README.md
+          zip -r ../milkweed-extension.zip manifest.json icons/ src/ -x "icons/icon-512.png" "src/utils/monarchEnhancementsLogic.js" "*/.*" ".*"
           cd ..
 
       - name: Upload Artifact

@@ -21,10 +21,13 @@
   --accent-subtle: rgba(45, 106, 79, 0.11);
   --on-accent: #ffffff;
 
-  /* Status dots */
+  /* Status dots & WCAG AA semantic inks */
   --dot-green: #16a34a;
   --dot-red: #dc2626;
   --dot-amber: #d97706;
+  --ink-green: #15803d;
+  --ink-red: #b91c1c;
+  --ink-amber: #92400e;
 
   /* Scrollbars */
   --scrollbar-thumb: #c4c4cc;
@@ -61,6 +64,9 @@
     --dot-green: #22c55e;
     --dot-red: #ef4444;
     --dot-amber: #f59e0b;
+    --ink-green: #4ade80;
+    --ink-red: #f87171;
+    --ink-amber: #fbbf24;
 
     --scrollbar-thumb: #3f3f46;
   }
@@ -74,6 +80,25 @@
 
 [hidden] {
   display: none !important;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.app-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
 }
 
 :focus-visible {
@@ -123,15 +148,18 @@ body {
 
 .header-brand {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 6px;
+  cursor: pointer;
 }
 
 .header-brand-btn {
+  display: inline-flex;
+  align-items: center;
   background: transparent;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
-  padding: 4px 8px 4px 4px;
+  padding: 4px;
   margin-left: -4px;
   font-family: inherit;
   cursor: pointer;
@@ -455,7 +483,8 @@ body {
 .status-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   background-color: var(--bg-subtle);
   border-bottom: 1px solid var(--border);
 }
@@ -548,6 +577,20 @@ body {
   padding: 10px 20px;
   background-color: var(--bg-subtle);
   border-bottom: 1px solid var(--border);
+}
+
+.scan-verbose-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.scan-verbose-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 
 .scan-verbose-log {
@@ -772,7 +815,7 @@ a.charge-link:focus-visible {
 }
 
 .order-summary-refund {
-  color: var(--dot-amber);
+  color: var(--ink-amber);
   font-weight: 500;
 }
 
@@ -846,19 +889,19 @@ a.charge-link:focus-visible {
 }
 
 .type-tag.refund {
-  border-color: var(--dot-amber);
-  color: var(--dot-amber);
+  border-color: var(--ink-amber);
+  color: var(--ink-amber);
 }
 
 .type-tag.synced {
-  border-color: var(--dot-green);
-  color: var(--dot-green);
+  border-color: var(--ink-green);
+  color: var(--ink-green);
 }
 
 .type-tag.failed {
-  border-color: var(--dot-red, #dc2626);
-  color: var(--dot-red, #dc2626);
-  background-color: rgba(220, 38, 38, 0.08);
+  border-color: var(--ink-red);
+  color: var(--ink-red);
+  background-color: rgba(185, 28, 28, 0.08);
 }
 
 /* Interactive Reason Tooltip Trigger & Top-Layer Popover */
@@ -927,6 +970,25 @@ button.has-reason-tooltip:focus-visible {
 
 .reason-tooltip-popover[hidden] {
   display: none !important;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.app-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
 }
 
 .reason-tooltip-title {
@@ -1126,7 +1188,30 @@ button.has-reason-tooltip:focus-visible {
   }
 
   thead {
+    position: static;
+  }
+
+  thead th:not(.th-check) {
     display: none;
+  }
+
+  thead th.th-check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: auto;
+    padding: 8px 14px;
+  }
+
+  thead th.th-check::after {
+    content: "Select all";
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  td.order-cell {
+    min-inline-size: 0;
   }
 
   tbody tr:not(.drawer-row) {
@@ -1266,6 +1351,7 @@ button.has-reason-tooltip:focus-visible {
   font-size: 12px;
   font-weight: 500;
   color: var(--text-secondary);
+  margin: 0;
 }
 
 .subpage-summary {
@@ -1482,7 +1568,7 @@ a.merchant-badge.merchant-link:focus-visible {
   display: block;
   margin-top: 3px;
   font-size: 11.5px;
-  color: var(--dot-amber);
+  color: var(--ink-amber);
   line-height: 1.35;
 }
 

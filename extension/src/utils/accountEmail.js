@@ -30,8 +30,17 @@ const IGNORED_EMAIL_DOMAINS = new Set([
   "schema.org",
 ]);
 
+const ASSET_EXTENSIONS = new Set([
+  "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "avif",
+  "css", "js", "mjs", "cjs", "json", "woff", "woff2", "ttf", "eot",
+  "map", "mp4", "webm", "pdf", "xml", "txt",
+]);
+
+let emailCacheWriteChain = Promise.resolve();
+
 /**
- * Normalize and validate a candidate user email address, rejecting system/placeholder domains.
+ * Normalize and validate a candidate user email address, rejecting system/placeholder domains
+ * and asset filenames (e.g. `amazon-logo@2x.png`, `icon@3x.webp`).
  */
 export function normalizeAccountEmail(raw) {
   if (!raw || typeof raw !== "string") return null;
@@ -47,6 +56,9 @@ export function normalizeAccountEmail(raw) {
   const lower = cleaned.toLowerCase();
   const domain = lower.split("@")[1] || "";
   if (!domain || IGNORED_EMAIL_DOMAINS.has(domain)) return null;
+  if (/^\d+x\./i.test(domain)) return null;
+  const tld = domain.split(".").pop() || "";
+  if (!tld || ASSET_EXTENSIONS.has(tld)) return null;
   for (const blocked of IGNORED_EMAIL_DOMAINS) {
     if (domain.endsWith(`.${blocked}`)) return null;
   }
@@ -109,27 +121,33 @@ export function extractEmailFromJwt(token) {
 
 /**
  * Persist or clear a connector's last-known signed-in email in browser.storage.local.
+ * Serialized so concurrent connector checks never clobber each other.
  */
-export async function cacheConnectorEmail(connectorId, email) {
-  const browserAPI = globalThis.browser || globalThis.chrome;
-  if (!connectorId || !browserAPI?.storage?.local?.get || !browserAPI?.storage?.local?.set) {
-    return;
-  }
-  const normalized = normalizeAccountEmail(email);
-  try {
-    const data = await browserAPI.storage.local.get(STORAGE_KEY);
-    const map = { ...(data?.[STORAGE_KEY] || {}) };
-    if (normalized) {
-      if (map[connectorId] === normalized) return;
-      map[connectorId] = normalized;
-    } else {
-      if (!(connectorId in map)) return;
-      delete map[connectorId];
+export function cacheConnectorEmail(connectorId, email) {
+  const run = async () => {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!connectorId || !browserAPI?.storage?.local?.get || !browserAPI?.storage?.local?.set) {
+      return;
     }
-    await browserAPI.storage.local.set({ [STORAGE_KEY]: map });
-  } catch (e) {
-    logDiag("accountEmail.cache", e);
-  }
+    const normalized = normalizeAccountEmail(email);
+    try {
+      const data = await browserAPI.storage.local.get(STORAGE_KEY);
+      const map = { ...(data?.[STORAGE_KEY] || {}) };
+      if (normalized) {
+        if (map[connectorId] === normalized) return;
+        map[connectorId] = normalized;
+      } else {
+        if (!(connectorId in map)) return;
+        delete map[connectorId];
+      }
+      await browserAPI.storage.local.set({ [STORAGE_KEY]: map });
+    } catch (e) {
+      logDiag("accountEmail.cache", e);
+    }
+  };
+  const next = emailCacheWriteChain.then(run, run);
+  emailCacheWriteChain = next.catch(() => {});
+  return next;
 }
 
 /**

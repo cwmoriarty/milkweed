@@ -26,7 +26,7 @@ export class AmazonConnector extends BaseConnector {
         "aws"
       ],
       requiredOrigins: [
-        "*://*.amazon.com/*"
+        "https://www.amazon.com/*"
       ],
       supportsReverseLookup: false,
     });
@@ -36,6 +36,7 @@ export class AmazonConnector extends BaseConnector {
   async checkAuthStatus() {
     const isAuthed = await this.client.checkAuthStatus();
     if (!isAuthed) {
+      this.client.lastAccountEmail = null;
       await cacheConnectorEmail(this.id, null);
       return { authenticated: false };
     }
@@ -66,6 +67,7 @@ export class AmazonConnector extends BaseConnector {
       this.client.fetchRecentOrders({ lookbackDays, onProgress, signal }),
       this.client.fetchPaymentsFeed({ lookbackDays, onProgress, signal }),
     ]);
+    throwIfAborted(signal);
 
     // Capture and cache signed-in Amazon email once per session while helper/open tab is active
     try {
@@ -139,8 +141,9 @@ export class AmazonConnector extends BaseConnector {
       inWindowOrders.push({
         orderId,
         orderDate: effectiveDate,
-        totalAmount: refAmt,
+        totalAmount: null,
         refundAmount: refAmt,
+        status: "REFUND",
         items: [],
       });
     }
@@ -184,14 +187,15 @@ export class AmazonConnector extends BaseConnector {
 
     return inWindowOrders.map(o => {
         const inv = invoiceByOrderId.get(o.orderId) || null;
-        const effectiveTotal = o.totalAmount ?? inv?.totalAmount ?? null;
+        const isRefundOnlyStub = o.status === "REFUND" && o.totalAmount === null;
+        const effectiveTotal = isRefundOnlyStub ? null : (o.totalAmount ?? inv?.totalAmount ?? null);
         const effectiveItems =
           inv?.items?.length > 0 &&
           (!o.items || o.items.length === 0 || o.items.some(i => i.unitPrice === null))
             ? inv.items
             : o.items && o.items.length > 0
               ? o.items
-              : [new NormalizedItem({ name: `Amazon Order #${o.orderId}`, unitPrice: effectiveTotal })];
+              : [new NormalizedItem({ name: `Amazon Order #${o.orderId}`, unitPrice: effectiveTotal ?? o.refundAmount ?? null })];
 
         const swipes = chargesByOrderId.get(o.orderId) || [];
         const swipeTotal =
@@ -260,6 +264,7 @@ export class AmazonConnector extends BaseConnector {
           shipments,
           lineItems: effectiveItems,
           orderUrl: o.orderUrl,
+          status: isRefundOnlyStub ? "REFUND" : (o.status || "COMPLETED"),
         });
       });
   }

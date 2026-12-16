@@ -8,21 +8,25 @@ import { ConnectorRegistry } from "../connectors/registry.js";
 import { MonarchClient } from "../clients/monarchClient.js";
 import { matchDirect, buildSplitsForOrder } from "../engine/matcher.js";
 import { runReconciliationScan, getRecentAuthedPlatforms } from "../engine/scanPipeline.js";
+import { recordReconciledMatches } from "../engine/officialRetailSync.js";
 import { pushUndoEntry } from "../utils/undoStack.js";
 import { logDiag, isAbortError } from "../utils/diag.js";
+import { handleMonarchRetailSyncMessage } from "./retailSyncBridge.js";
 
 const browserAPI = globalThis.browser || globalThis.chrome;
 
 const AUTO_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const SCAN_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const MILKWEED_APP_PATH = "src/popup/popup.html";
 const MONARCH_MAIN_SCRIPT_ID = "milkweed-monarch-main-hook";
 
-async function ensureMonarchMainWorldScript() {
+async function ensureMonarchMainWorldScript({ force = false } = {}) {
   const scripting = browserAPI?.scripting;
   if (!scripting?.registerContentScripts) return;
   try {
     const existing = await scripting.getRegisteredContentScripts?.({ ids: [MONARCH_MAIN_SCRIPT_ID] });
     if (Array.isArray(existing) && existing.length > 0) {
+      if (!force) return;
       await scripting.unregisterContentScripts({ ids: [MONARCH_MAIN_SCRIPT_ID] });
     }
     await scripting.registerContentScripts([
@@ -40,7 +44,7 @@ async function ensureMonarchMainWorldScript() {
   }
 }
 
-ensureMonarchMainWorldScript();
+ensureMonarchMainWorldScript({ force: false });
 
 export async function openOrFocusMilkweedTab() {
   const api = globalThis.browser || globalThis.chrome || browserAPI;
@@ -105,9 +109,12 @@ let activeScanPromise = null;
 let activeScanAbort = null;
 let activeScanGeneration = 0;
 let activeScanStartedAt = null;
+let activeScanLastProgressAt = null;
 let activeScanLog = [];
+let autoSyncInFlight = false;
 
 browserAPI?.runtime?.onInstalled?.addListener(async (details) => {
+  ensureMonarchMainWorldScript({ force: true });
   if (details.reason === "install") {
     await browserAPI.storage.local.set({
       lookback_days: 60,
@@ -134,17 +141,152 @@ if (browserAPI?.alarms) {
   });
 }
 
-browserAPI?.runtime?.onMessage?.addListener((message, _sender, sendResponse) => {
+function isTrustedExtensionPageSender(sender) {
+  if (!sender || typeof sender !== "object") return false;
+  if (sender.id && browserAPI?.runtime?.id && sender.id !== browserAPI.runtime.id) {
+    return false;
+  }
+  const rawUrl = String(sender.url || sender.origin || sender.tab?.url || "");
+  if (rawUrl) {
+    if (/^(?:https?|file|about|data|blob|ftp):/i.test(rawUrl)) return false;
+    const extPrefix = String(browserAPI?.runtime?.getURL?.("") || "");
+    if (extPrefix && !rawUrl.toLowerCase().startsWith(extPrefix.toLowerCase())) {
+      return false;
+    }
+    return true;
+  }
+  if (sender.tab) return false;
+  return true;
+}
+
+function isTrustedMonarchContentSender(sender) {
+  if (!sender || typeof sender !== "object") return false;
+  if (sender.id && browserAPI?.runtime?.id && sender.id !== browserAPI.runtime.id) {
+    return false;
+  }
+  const rawUrl = String(sender.url || sender.tab?.url || "");
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === "https:" &&
+      (parsed.hostname === "app.monarch.com" || parsed.hostname === "app.monarchmoney.com")
+    );
+  } catch (e) {
+    logDiag("serviceWorker.monarchSender", e);
+    return false;
+  }
+}
+
+async function cancelActiveBackgroundScan() {
+  activeScanGeneration += 1;
+  activeScanAbort?.abort();
+  activeScanAbort = null;
+  activeScanPromise = null;
+  activeScanStartedAt = null;
+  activeScanLastProgressAt = null;
+  activeScanLog = [];
+  try {
+    await browserAPI?.storage?.local?.remove?.("last_scan_state");
+  } catch (e) {
+    logDiag("serviceWorker.cancelScan", e);
+  }
+  return { ok: true };
+}
+
+browserAPI?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
+  if (message?.type === "OPEN_MILKWEED_TAB") {
+    if (!isTrustedExtensionPageSender(sender) && !isTrustedMonarchContentSender(sender)) {
+      return false;
+    }
+    const runOpen = async () => {
+      const autoScan = Boolean(message.autoScan);
+      const validViews = new Set(["main", "retailers", "monarch", "settings"]);
+      const initialView =
+        typeof message.initialView === "string" && validViews.has(message.initialView)
+          ? message.initialView
+          : null;
+      if ((autoScan || initialView) && browserAPI?.storage?.local?.set) {
+        try {
+          const patch = {};
+          if (autoScan) patch.milkweed_pending_autoscan = Date.now();
+          if (initialView) patch.milkweed_pending_view = { view: initialView, ts: Date.now() };
+          await browserAPI.storage.local.set(patch);
+        } catch (e) {
+          logDiag("serviceWorker.pendingAutoScan", e);
+        }
+      }
+      await openOrFocusMilkweedTab();
+      if (autoScan || initialView) {
+        try {
+          browserAPI?.runtime
+            ?.sendMessage?.({ type: "MILKWEED_TRIGGER_AUTOSCAN", initialView })
+            ?.catch?.(() => {});
+        } catch (e) {
+          logDiag("serviceWorker.triggerAutoScan", e);
+        }
+      }
+      return { ok: true };
+    };
+    if (typeof globalThis.browser !== "undefined") {
+      return runOpen();
+    }
+    runOpen().then(res => sendResponse?.(res));
+    return true;
+  }
+
+  if (typeof message?.type === "string" && message.type.startsWith("MONARCH_RS_")) {
+    if (!isTrustedMonarchContentSender(sender) && !isTrustedExtensionPageSender(sender)) {
+      return false;
+    }
+    const runBridge = () =>
+      handleMonarchRetailSyncMessage(message, {
+        browserAPI,
+        runBackgroundScan,
+        cancelBackgroundScan: cancelActiveBackgroundScan,
+        getScanRuntimeStatus: () => ({
+          inProgress: Boolean(activeScanPromise),
+          startedAt: activeScanStartedAt,
+          lastProgressAt: activeScanLastProgressAt,
+          verboseLog: activeScanLog.slice(-60),
+        }),
+        refreshBadge: () => updateBadge(),
+      }).catch((err) => {
+        logDiag("serviceWorker.retailSyncBridge", err);
+        return {
+          ok: false,
+          error: err?.message || "Retail Sync request failed",
+          status: err?.status ?? null,
+          code: err?.code ?? null,
+          retryAfterSeconds: err?.retryAfterSeconds ?? null,
+        };
+      });
+    if (typeof globalThis.browser !== "undefined") {
+      return runBridge();
+    }
+    runBridge().then((res) => sendResponse?.(res));
+    return true;
+  }
+
+  if (!isTrustedExtensionPageSender(sender)) {
+    return false;
+  }
+
   if (message?.type === "UPDATE_BADGE") {
     const run = async () => {
-      let count = null;
       if (typeof message.count === "number") {
-        count = message.count;
-        setBadge(count, message.lookbackDays ?? null);
-      } else {
-        count = await updateBadge();
+        const clampedDays = message.lookbackDays != null
+          ? Math.max(1, Math.min(1825, Math.round(Number(message.lookbackDays) || 60)))
+          : null;
+        setBadge(message.count, clampedDays);
+        return { ok: true, count: message.count, lookbackDays: clampedDays };
       }
-      return { ok: true, count };
+      const badgeResult = await updateBadge();
+      return {
+        ok: true,
+        count: badgeResult?.count ?? null,
+        lookbackDays: badgeResult?.lookbackDays ?? null,
+      };
     };
     if (typeof globalThis.browser !== "undefined") {
       return run();
@@ -158,6 +300,7 @@ browserAPI?.runtime?.onMessage?.addListener((message, _sender, sendResponse) => 
       ok: true,
       inProgress: Boolean(activeScanPromise),
       startedAt: activeScanStartedAt,
+      lastProgressAt: activeScanLastProgressAt,
       verboseLog: activeScanLog.slice(-60),
     };
     if (typeof globalThis.browser !== "undefined") {
@@ -168,32 +311,21 @@ browserAPI?.runtime?.onMessage?.addListener((message, _sender, sendResponse) => 
   }
 
   if (message?.type === "CANCEL_SCAN") {
-    const run = async () => {
-      activeScanGeneration += 1;
-      activeScanAbort?.abort();
-      activeScanAbort = null;
-      activeScanPromise = null;
-      activeScanStartedAt = null;
-      activeScanLog = [];
-      try {
-        await browserAPI?.storage?.local?.remove?.("last_scan_state");
-      } catch (e) {
-        logDiag("serviceWorker.cancelScan", e);
-      }
-      return { ok: true };
-    };
     if (typeof globalThis.browser !== "undefined") {
-      return run();
+      return cancelActiveBackgroundScan();
     }
-    run().then(res => sendResponse?.(res));
+    cancelActiveBackgroundScan().then(res => sendResponse?.(res));
     return true;
   }
 
   if (message?.type === "RUN_SCAN") {
+    const safeLookbackDays = Math.max(1, Math.min(1825, Math.round(Number(message.lookbackDays) || 60)));
+    const rawTol = Number(message.tolerance);
+    const safeTolerance = Number.isFinite(rawTol) ? Math.max(0, Math.min(10, rawTol)) : 0.01;
     const run = () =>
       runBackgroundScan({
-        lookbackDays: message.lookbackDays,
-        tolerance: message.tolerance,
+        lookbackDays: safeLookbackDays,
+        tolerance: safeTolerance,
       })
         .then(state => ({ ok: true, state }))
         .catch(err => ({
@@ -219,8 +351,9 @@ browserAPI?.runtime?.onMessage?.addListener((message, _sender, sendResponse) => 
  */
 const MAX_SCAN_CACHE_CHARS = 1_500_000;
 
-async function saveScanStateSafely(state) {
+async function saveScanStateSafely(state, expectedGen = null) {
   if (!browserAPI?.storage?.local?.set) return;
+  if (expectedGen !== null && expectedGen !== activeScanGeneration) return;
   try {
     let toStore = state;
     const serialized = JSON.stringify(state);
@@ -228,6 +361,7 @@ async function saveScanStateSafely(state) {
       toStore = { ...state, matches: [], nearMatches: [], unmatchedReceipts: [], cacheTruncated: true };
     }
     await browserAPI.storage.local.remove?.("last_scan_state")?.catch?.(e => logDiag("serviceWorker.clearScanState", e));
+    if (expectedGen !== null && expectedGen !== activeScanGeneration) return;
     await browserAPI.storage.local.set({ last_scan_state: toStore });
   } catch (cacheErr) {
     // Non-fatal: Safari enforces tighter storage.local quotas than Chrome/Firefox.
@@ -246,24 +380,62 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
     return activeScanPromise;
   }
 
+  const safeLookback = Math.max(1, Math.min(1825, Math.round(Number(lookbackDays) || 60)));
+  const rawTol = Number(tolerance);
+  const safeTolerance = Number.isFinite(rawTol) ? Math.max(0, Math.min(10, rawTol)) : 0.01;
+
   const myGen = ++activeScanGeneration;
   const abortController = new AbortController();
   activeScanAbort = abortController;
   const startedAt = Date.now();
   activeScanStartedAt = startedAt;
+  activeScanLastProgressAt = startedAt;
   activeScanLog = [];
+  let monarchProgressTabIds = [];
+  if (browserAPI?.tabs?.query && browserAPI?.tabs?.sendMessage) {
+    Promise.resolve(
+      browserAPI.tabs.query({
+        url: ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"],
+      })
+    )
+      .then((tabs) => {
+        if (Array.isArray(tabs)) {
+          monarchProgressTabIds = tabs.map((t) => t?.id).filter((id) => typeof id === "number");
+        }
+      })
+      .catch(() => {});
+  }
+
   const appendLog = (msg) => {
     if (myGen !== activeScanGeneration) return;
-    const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+    activeScanLastProgressAt = Date.now();
+    const elapsed = ((activeScanLastProgressAt - startedAt) / 1000).toFixed(1);
     const line = `[${elapsed}s] ${msg}`;
     activeScanLog.push(line);
     if (activeScanLog.length > 60) activeScanLog = activeScanLog.slice(-60);
+    const logSnapshot = activeScanLog.slice(-60);
     try {
       browserAPI?.runtime
-        ?.sendMessage?.({ type: "SCAN_PROGRESS", message: msg, line, verboseLog: activeScanLog.slice(-60) })
+        ?.sendMessage?.({ type: "SCAN_PROGRESS", message: msg, line, verboseLog: logSnapshot })
         ?.catch?.(() => {}); // No popup open to receive progress: expected
     } catch (e) {
       logDiag("serviceWorker.progress", e);
+    }
+    if (monarchProgressTabIds.length > 0 && browserAPI?.tabs?.sendMessage) {
+      for (const tabId of monarchProgressTabIds) {
+        try {
+          browserAPI.tabs
+            .sendMessage(tabId, {
+              type: "MILKWEED_RS_SCAN_PROGRESS",
+              message: msg,
+              line,
+              verboseLog: logSnapshot,
+            })
+            ?.catch?.(() => {});
+        } catch (e) {
+          logDiag("serviceWorker.progressTab", e);
+        }
+      }
     }
   };
 
@@ -278,8 +450,11 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
   keepaliveTimer?.unref?.();
 
   activeScanPromise = (async () => {
-    appendLog(`Background scan started (lookback: ${lookbackDays}d, tolerance: ±$${Number(tolerance).toFixed(2)}).`);
-    await saveScanStateSafely({ inProgress: true, startedAt, verboseLog: activeScanLog.slice(-60) });
+    appendLog(`Background scan started (lookback: ${safeLookback}d, tolerance: ±$${safeTolerance.toFixed(2)}).`);
+    await saveScanStateSafely(
+      { inProgress: true, startedAt, lastProgressAt: activeScanLastProgressAt, verboseLog: activeScanLog.slice(-60) },
+      myGen
+    );
 
     try {
       const stored = await browserAPI?.storage?.local?.get(["monarch_token", "learned_category_rules"]);
@@ -291,29 +466,35 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
       const { state } = await runReconciliationScan({
         registry: new ConnectorRegistry(),
         monarchClient,
-        lookbackDays,
-        tolerance,
+        lookbackDays: safeLookback,
+        tolerance: safeTolerance,
         learnedRules: stored?.learned_category_rules || {},
         onProgress: appendLog,
         signal: abortController.signal,
         authedPlatforms: await getRecentAuthedPlatforms(),
-        onUntaggedCount: count => setBadge(count, lookbackDays),
+        onUntaggedCount: count => setBadge(count, safeLookback),
       });
       if (myGen !== activeScanGeneration) return { cancelled: true };
 
       const finalState = { ...state, verboseLog: activeScanLog.slice(-60) };
-      await saveScanStateSafely(finalState);
+      await saveScanStateSafely(finalState, myGen);
       return finalState;
     } catch (err) {
       if (myGen !== activeScanGeneration || isAbortError(err)) return { cancelled: true };
       logDiag("serviceWorker.runBackgroundScan", err);
-      await saveScanStateSafely({
-        inProgress: false,
-        timestamp: Date.now(),
-        error: err?.message || "Reconciliation scan failed",
-        verboseLog: activeScanLog.slice(-60),
-        matches: [],
-      });
+      await saveScanStateSafely(
+        {
+          inProgress: false,
+          timestamp: Date.now(),
+          error: err?.message || "Reconciliation scan failed",
+          errorStatus: err?.status ?? null,
+          errorCode: err?.code ?? null,
+          retryAfterSeconds: err?.retryAfterSeconds ?? null,
+          verboseLog: activeScanLog.slice(-60),
+          matches: [],
+        },
+        myGen
+      );
       throw err;
     } finally {
       clearInterval(keepaliveTimer);
@@ -321,6 +502,7 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
         activeScanPromise = null;
         activeScanAbort = null;
         activeScanStartedAt = null;
+        activeScanLastProgressAt = null;
       }
     }
   })();
@@ -330,10 +512,19 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
 
 async function restoreBadgeFromStorage() {
   try {
-    const stored = await browserAPI?.storage?.local?.get?.("last_badge_state");
+    const stored = await browserAPI?.storage?.local?.get?.(["last_badge_state", "last_scan_state"]);
     const last = stored?.last_badge_state;
     if (last && typeof last.count === "number") {
       setBadge(last.count, last.lookbackDays ?? null);
+    }
+    const scanCache = stored?.last_scan_state;
+    if (
+      scanCache &&
+      !scanCache.inProgress &&
+      scanCache.timestamp &&
+      Date.now() - Number(scanCache.timestamp) > SCAN_CACHE_TTL_MS
+    ) {
+      await browserAPI.storage.local.remove?.("last_scan_state");
     }
   } catch (e) {
     logDiag("serviceWorker.restoreBadge", e);
@@ -342,6 +533,8 @@ async function restoreBadgeFromStorage() {
 
 async function updateBadgeAndMaybeAutoSync() {
   await restoreBadgeFromStorage();
+  if (autoSyncInFlight || activeScanPromise) return;
+  autoSyncInFlight = true;
   try {
     const data = await browserAPI?.storage?.local?.get([
       "auto_sync_tier1",
@@ -363,8 +556,8 @@ async function updateBadgeAndMaybeAutoSync() {
     await monarchClient.autoDetectToken();
 
     const registry = new ConnectorRegistry();
-    const lookback = Number(data.lookback_days || 60);
-    const tolerance = Number(data.tolerance ?? 0.01);
+    const lookback = Math.max(1, Math.min(1825, Number(data.lookback_days || 60)));
+    const tolerance = Math.max(0, Math.min(10, Number(data.tolerance ?? 0.01)));
     const learnedRules = data.learned_category_rules || {};
 
     const receipts = await registry.fetchAllReceipts({ lookbackDays: lookback });
@@ -373,7 +566,16 @@ async function updateBadgeAndMaybeAutoSync() {
       return;
     }
 
-    const patterns = await registry.getActiveMerchantPatterns();
+    const basePatterns = await registry.getActiveMerchantPatterns();
+    const discoveredMerchants = Array.from(
+      new Set(
+        receipts
+          .map(r => (r?.merchantName || "").trim().toLowerCase())
+          .filter(name => name.length >= 3 && !["retail", "shop pay"].includes(name))
+      )
+    );
+    const patterns = Array.from(new Set([...basePatterns, ...discoveredMerchants]));
+
     const transactions = await monarchClient.fetchUntaggedRetailTransactions({
       daysBack: lookback,
       merchantPatterns: patterns,
@@ -383,7 +585,7 @@ async function updateBadgeAndMaybeAutoSync() {
       return;
     }
 
-    // Only auto-apply high-confidence exact (delta === 0) Tier 1 matches
+    // Only auto-apply high-confidence exact (delta <= 0.01) Tier 1 matches
     const tier1 = matchDirect(receipts, transactions, Math.min(tolerance, 0.01), 14, learnedRules);
     const highConfidence = tier1.matches.filter(m => m.delta <= 0.01);
     if (highConfidence.length === 0) {
@@ -394,6 +596,8 @@ async function updateBadgeAndMaybeAutoSync() {
     const categories = await monarchClient.loadCategoriesList();
     const shouldSplit = (data.split_mode || "split") === "split";
     const backupItems = [];
+    const reconciledAuto = [];
+    let anyFatalError = false;
 
     for (const match of highConfidence) {
       const update = match.updates[0];
@@ -402,11 +606,13 @@ async function updateBadgeAndMaybeAutoSync() {
 
       try {
         let wasSplit = false;
-        if (shouldSplit && match.order.items.length > 1 && !tx.hasSplitTransactions) {
-          const fallbackCatId = await monarchClient.resolveCategoryId(update.categoryId);
+        if (shouldSplit && match.order.items.length > 1 && !tx.isCredit && !tx.hasSplitTransactions) {
+          const fallbackCatId =
+            (await monarchClient.resolveCategoryId(update.categoryId)) || tx.categoryId || null;
           const splits = buildSplitsForOrder(match.order, tx, categories, fallbackCatId, learnedRules);
           if (splits.length > 1) {
             await monarchClient.splitTransaction({ transactionId: tx.id, splits });
+            tx.hasSplitTransactions = true;
             wasSplit = true;
             backupItems.push({
               transactionId: tx.id,
@@ -426,37 +632,66 @@ async function updateBadgeAndMaybeAutoSync() {
           }
         }
         if (!wasSplit) {
-          await monarchClient.updateTransaction({
-            transactionId: tx.id,
-            categoryId: update.categoryId,
-            notes: update.notes,
-            existingNotes: tx.notes || "",
-            syncTag: match.tier,
-            customTag: data.custom_tag || null,
-            existingTags: tx.tags,
-          });
-          backupItems.push({
-            transactionId: tx.id,
-            previousNotes: tx.notes || "",
-            previousCategoryId: tx.categoryId || null,
-            previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
-            wasSplit: false,
-          });
+          try {
+            await monarchClient.updateTransaction({
+              transactionId: tx.id,
+              categoryId: update.categoryId,
+              notes: update.notes,
+              existingNotes: tx.notes || "",
+              syncTag: match.tier,
+              customTag: data.custom_tag || null,
+              existingTags: tx.tags,
+            });
+            backupItems.push({
+              transactionId: tx.id,
+              previousNotes: tx.notes || "",
+              previousCategoryId: tx.categoryId || null,
+              previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
+              wasSplit: false,
+            });
+          } catch (updateErr) {
+            if (updateErr?.partialMutation) {
+              backupItems.push({
+                transactionId: tx.id,
+                previousNotes: tx.notes || "",
+                previousCategoryId: tx.categoryId || null,
+                previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
+                wasSplit: false,
+              });
+            }
+            throw updateErr;
+          }
         }
+        reconciledAuto.push({
+          order: match.order,
+          transactions: match.transactions,
+          tier: match.tier,
+          syncState: wasSplit ? "split" : "synced",
+        });
       } catch (e) {
         logDiag("serviceWorker.autoSyncItem", e);
+        if (e?.status === 401 || e?.status === 403 || e?.status === 429) {
+          anyFatalError = true;
+          break;
+        }
       }
     }
 
+    if (reconciledAuto.length > 0) {
+      await recordReconciledMatches(browserAPI, reconciledAuto).catch(e => logDiag("serviceWorker.autoSync.ledger", e));
+    }
     if (backupItems.length > 0) {
+      await browserAPI.storage.local.remove?.("last_scan_state")?.catch?.(e => logDiag("serviceWorker.autoSync.clearState", e));
       await pushUndoEntry({ source: "auto", items: backupItems });
-      await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
       await updateBadge();
-    } else {
+    }
+    if (!anyFatalError) {
       await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
     }
   } catch (e) {
     logDiag("serviceWorker.autoSync", e);
+  } finally {
+    autoSyncInFlight = false;
   }
 }
 
@@ -475,7 +710,7 @@ async function updateBadge() {
     });
 
     setBadge(untagged.length, daysBack);
-    return untagged.length;
+    return { count: untagged.length, lookbackDays: daysBack };
   } catch (e) {
     logDiag("serviceWorker.updateBadge", e);
     return null;

@@ -95,10 +95,18 @@ test("AmazonConnector: falls back to AMAZON_FETCH_PROXY when Safari strips SameS
     text: async () => '<form name="signIn"></form>',
   });
 
+  const recentDate = new Date(Date.now() - 5 * 86_400_000);
+  const recentDateStr = recentDate.toLocaleDateString("en-US", {
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+  });
+  const recentYear = recentDate.getFullYear();
+
   const orderHtml = `
     <div class="order-card js-order-card">
       <div class="yohtmlc-order-id"><span>Order #</span><span>112-7654321-0000001</span></div>
-      <div class="order-date-invoice-item"><span>Ordered</span><span>November 25, 2026</span></div>
+      <div class="order-date-invoice-item"><span>Ordered</span><span>${recentDateStr}</span></div>
       <div class="yohtmlc-order-total"><span class="value">$29.99</span></div>
       <div class="yohtmlc-item">
         <a class="a-link-normal" href="/dp/B009">Aeropress Go Travel Coffee Press</a>
@@ -113,7 +121,7 @@ test("AmazonConnector: falls back to AMAZON_FETCH_PROXY when Safari strips SameS
       query: async () => [{ id: 77 }],
       sendMessage: async (_tabId, msg) => {
         if (msg.type === "AMAZON_FETCH_PROXY") {
-          if (msg.url.includes("startIndex=0") && msg.url.includes("year-2026")) {
+          if (msg.url.includes("startIndex=0") && msg.url.includes(`year-${recentYear}`)) {
             return { ok: true, status: 200, redirectedToSignin: false, html: orderHtml };
           }
           return { ok: true, status: 200, redirectedToSignin: false, html: "<div></div>" };
@@ -167,7 +175,11 @@ test("v2.2.2 Amazon Safari fixes: >60KB sign-in page detection, quoted `>` in ht
               parsedOrders: [
                 {
                   orderId: "113-8888888-9999999",
-                  orderDateStr: "November 28, 2026",
+                  orderDateStr: new Date(Date.now() - 4 * 86_400_000).toLocaleDateString("en-US", {
+                    month: "long",
+                    day: "numeric",
+                    year: "numeric",
+                  }),
                   totalAmount: 36.12,
                   giftCardAmount: null,
                   tip: null,

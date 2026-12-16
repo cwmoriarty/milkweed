@@ -23,8 +23,8 @@ from milkweed.models import BankTransaction
 
 logger = logging.getLogger(__name__)
 
-MONARCH_GQL_URL = "https://api.monarchmoney.com/graphql"
-MONARCH_AUTH_URL = "https://api.monarchmoney.com/auth/login/"
+MONARCH_GQL_URL = "https://api.monarch.com/graphql"
+MONARCH_AUTH_URL = "https://api.monarch.com/auth/login/"
 
 
 class MonarchClient:
@@ -171,6 +171,7 @@ class MonarchClient:
                     pending
                     plaidName
                     notes
+                    hasSplitTransactions
                     merchant {
                         id
                         name
@@ -235,6 +236,7 @@ class MonarchClient:
                     tag_ids=tag_ids,
                     is_pending=bool(t.get("pending")),
                     original_description=t.get("plaidName"),
+                    has_split_transactions=bool(t.get("hasSplitTransactions")),
                 ))
 
             offset += len(tx_list)

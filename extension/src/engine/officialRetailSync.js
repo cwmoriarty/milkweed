@@ -1,51 +1,420 @@
 /**
- * Ingestion & normalization for unmatched orders from Monarch's official Retail Sync
- * extension (`retailOrdersConnection` on `api.monarch.com/graphql`) plus a manual
- * copy/paste table or HTML import fallback.
+ * Ingestion, normalization, and reconciliation ledger for Monarch's official Retail Sync
+ * (`retailOrdersConnection` on `api.monarch.com/graphql`, backing `/transactions/retail-sync`)
+ * plus a manual copy/paste table or HTML import fallback.
  */
 
 import { NormalizedReceipt, NormalizedItem, parseValidDate } from "./models.js";
+
+export const RECONCILED_ORDERS_STORAGE_KEY = "milkweed_reconciled_orders";
+const MAX_RECONCILED_LEDGER_ENTRIES = 2000;
+const GENERIC_SHOP_MERCHANTS = new Set(["shop pay", "shop", "shopify", "shop.com", "shop.app"]);
 
 const VENDOR_PLATFORM_MAP = {
   amazon: { sourcePlatform: "amazon", merchantName: "Amazon" },
   amazon_fresh: { sourcePlatform: "amazon", merchantName: "Amazon Fresh" },
   whole_foods: { sourcePlatform: "amazon", merchantName: "Whole Foods" },
+  whole_foods_market: { sourcePlatform: "amazon", merchantName: "Whole Foods" },
   target: { sourcePlatform: "target", merchantName: "Target" },
   target_circle: { sourcePlatform: "target", merchantName: "Target" },
   walmart: { sourcePlatform: "walmart", merchantName: "Walmart" },
   costco: { sourcePlatform: "costco", merchantName: "Costco" },
+  costco_wholesale: { sourcePlatform: "costco", merchantName: "Costco" },
   shop: { sourcePlatform: "shop_app", merchantName: "Shop Pay" },
+  shop_pay: { sourcePlatform: "shop_app", merchantName: "Shop Pay" },
   shopify: { sourcePlatform: "shop_app", merchantName: "Shop Pay" },
   shop_app: { sourcePlatform: "shop_app", merchantName: "Shop Pay" },
 };
 
 export function mapOfficialVendorToPlatform(vendor) {
-  const key = String(vendor || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  const key = String(vendor || "").trim().toLowerCase().replace(/[\s&/-]+/g, "_").replace(/_+/g, "_");
   if (VENDOR_PLATFORM_MAP[key]) return VENDOR_PLATFORM_MAP[key];
-  if (key.includes("amazon")) return VENDOR_PLATFORM_MAP.amazon;
+  if (key.includes("amazon") || key.includes("amzn") || key.includes("whole_foods")) return VENDOR_PLATFORM_MAP.amazon;
   if (key.includes("target")) return VENDOR_PLATFORM_MAP.target;
-  if (key.includes("walmart")) return VENDOR_PLATFORM_MAP.walmart;
+  if (key.includes("walmart") || key.includes("wal_mart")) return VENDOR_PLATFORM_MAP.walmart;
   if (key.includes("costco")) return VENDOR_PLATFORM_MAP.costco;
   if (key.includes("shop")) return VENDOR_PLATFORM_MAP.shop_app;
   const cleanName = String(vendor || "Retail").trim() || "Retail";
   return { sourcePlatform: key || "monarch_retail_sync", merchantName: cleanName };
 }
 
+export function normalizeOrderIdKey(orderId) {
+  return String(orderId || "").trim().toLowerCase().replace(/^#/, "");
+}
+
+export function makeReconciledLedgerKey(sourcePlatform, orderId) {
+  const oid = normalizeOrderIdKey(orderId);
+  if (!oid) return "";
+  const plat = String(sourcePlatform || "").trim().toLowerCase() || "retail";
+  return `${plat}::${oid}`;
+}
+
+export function lookupReconciledOrder(ledger, { sourcePlatform = "", vendor = "", orderId = "" } = {}) {
+  if (!ledger || typeof ledger !== "object") return null;
+  const oid = normalizeOrderIdKey(orderId);
+  if (!oid) return null;
+
+  const resolvedPlat = sourcePlatform
+    ? String(sourcePlatform).trim().toLowerCase()
+    : vendor
+      ? mapOfficialVendorToPlatform(vendor).sourcePlatform
+      : "";
+
+  if (resolvedPlat) {
+    const direct = ledger[`${resolvedPlat}::${oid}`];
+    if (direct && typeof direct === "object") return direct;
+  }
+
+  for (const entry of Object.values(ledger)) {
+    if (!entry || typeof entry !== "object") continue;
+    if (normalizeOrderIdKey(entry.orderId) !== oid) continue;
+    const entryPlat = String(entry.sourcePlatform || "").trim().toLowerCase();
+    if (
+      !resolvedPlat ||
+      resolvedPlat === "retail" ||
+      resolvedPlat === "monarch_retail_sync" ||
+      !entryPlat ||
+      entryPlat === "retail" ||
+      entryPlat === "monarch_retail_sync" ||
+      entryPlat === resolvedPlat
+    ) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function pruneReconciledLedger(ledger) {
+  if (!ledger || typeof ledger !== "object") return {};
+  const entries = Object.entries(ledger).filter(([, v]) => v && typeof v === "object" && v.orderId);
+  if (entries.length <= MAX_RECONCILED_LEDGER_ENTRIES) {
+    return Object.fromEntries(entries);
+  }
+  entries.sort((a, b) => Number(b[1]?.syncedAt || 0) - Number(a[1]?.syncedAt || 0));
+  return Object.fromEntries(entries.slice(0, MAX_RECONCILED_LEDGER_ENTRIES));
+}
+
+export function extractOrderRefsFromNote(notes, merchantHint = "") {
+  const text = String(notes || "");
+  if (!text) return [];
+  const fallbackPlat = merchantHint ? mapOfficialVendorToPlatform(merchantHint).sourcePlatform : "retail";
+  const found = [];
+  const seen = new Set();
+
+  const pushRef = (rawId, plat) => {
+    const clean = String(rawId || "").trim().replace(/^#/, "").replace(/[.,;:)\]]+$/, "");
+    if (clean.length < 4 || !/\d/.test(clean)) return;
+    if (/^(?:details|orders|history|receipt|receipts|account|summary|invoice|purchase)$/i.test(clean)) return;
+    const key = `${plat}::${clean.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push({ orderId: clean, sourcePlatform: plat });
+  };
+
+  let m;
+  const amzUrlRe = /amazon\.[a-z.]+\/[^\s"'<>]*?[?&]orderID=([A-Za-z0-9-]{5,})/gi;
+  while ((m = amzUrlRe.exec(text)) !== null) {
+    pushRef(m[1], "amazon");
+  }
+
+  const storePathRe = /https?:\/\/(?:www\.|pay\.)?(target\.com|walmart\.com|costco\.com|shop\.app|shop\.com)\/[^\s"'<>]*?\/(?:orders|receipts?)(?:\/details)?\/([A-Za-z0-9-]{4,})/gi;
+  while ((m = storePathRe.exec(text)) !== null) {
+    const host = m[1].toLowerCase();
+    const plat = host.includes("target")
+      ? "target"
+      : host.includes("walmart")
+        ? "walmart"
+        : host.includes("costco")
+          ? "costco"
+          : "shop_app";
+    pushRef(m[2], plat);
+  }
+
+  const orderHashRe = /\bOrder\s+#([A-Za-z0-9-]{4,})/gi;
+  while ((m = orderHashRe.exec(text)) !== null) {
+    pushRef(m[1], fallbackPlat);
+  }
+
+  return found;
+}
+
+export async function readReconciledOrdersLedger(browserAPI = null) {
+  const api = browserAPI || globalThis.browser || globalThis.chrome;
+  try {
+    const stored = await api?.storage?.local?.get?.(RECONCILED_ORDERS_STORAGE_KEY);
+    const raw = stored?.[RECONCILED_ORDERS_STORAGE_KEY];
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      return { ...raw };
+    }
+  } catch (_) {
+    // Storage unavailable in isolated unit tests
+  }
+  return {};
+}
+
+export async function recordReconciledMatches(browserAPI, appliedRecords = []) {
+  const api = browserAPI || globalThis.browser || globalThis.chrome;
+  if (!api?.storage?.local?.set || !Array.isArray(appliedRecords) || appliedRecords.length === 0) {
+    return {};
+  }
+  const ledger = await readReconciledOrdersLedger(api);
+  const now = Date.now();
+  let changed = false;
+
+  for (const rec of appliedRecords) {
+    const order = rec?.order;
+    const orderId = String(order?.orderId || rec?.orderId || "").trim().replace(/^#/, "");
+    if (!orderId) continue;
+    const sourcePlatform =
+      String(order?.sourcePlatform || rec?.sourcePlatform || "").trim().toLowerCase() ||
+      mapOfficialVendorToPlatform(order?.merchantName || rec?.merchantName || "").sourcePlatform;
+    const key = makeReconciledLedgerKey(sourcePlatform, orderId);
+    if (!key) continue;
+
+    const txs = Array.isArray(rec?.transactions) ? rec.transactions : [];
+    const txIds = Array.from(
+      new Set([
+        ...(Array.isArray(ledger[key]?.transactionIds) ? ledger[key].transactionIds : []),
+        ...txs.map(t => String(t?.id || "")).filter(Boolean),
+        ...(rec?.transactionId ? [String(rec.transactionId)] : []),
+      ])
+    );
+    const primaryTxId = txIds[0] || ledger[key]?.primaryTransactionId || "";
+    const txAmountSum = txs.reduce((sum, t) => {
+      const amt = Number(t?.absAmount ?? Math.abs(Number(t?.amount || 0)));
+      return sum + (Number.isFinite(amt) ? amt : 0);
+    }, 0);
+    const isRefundTier = String(rec?.tier || "").toLowerCase().includes("refund") || txs.some(t => t?.isCredit || Number(t?.amount) > 0);
+    const prevAmount = Number(ledger[key]?.amount || 0);
+    const nextAmount = isRefundTier
+      ? prevAmount
+      : Math.round(Math.max(prevAmount, txAmountSum || Number(order?.netChargedAmount ?? order?.totalAmount ?? 0)) * 100) / 100;
+
+    ledger[key] = {
+      orderId,
+      sourcePlatform,
+      merchantName: String(order?.merchantName || rec?.merchantName || ledger[key]?.merchantName || "Retail"),
+      primaryTransactionId: primaryTxId,
+      transactionIds: txIds,
+      amount: nextAmount,
+      date:
+        (order?.orderDate instanceof Date && !Number.isNaN(order.orderDate.getTime())
+          ? order.orderDate.toISOString().slice(0, 10)
+          : String(order?.orderDate || txs[0]?.date || ledger[key]?.date || "").slice(0, 10)),
+      syncState: rec?.syncState || ledger[key]?.syncState || "synced",
+      tier: rec?.tier || ledger[key]?.tier || "Direct Match",
+      hasRefund: Boolean(isRefundTier || ledger[key]?.hasRefund),
+      syncedAt: now,
+    };
+    changed = true;
+  }
+
+  const pruned = pruneReconciledLedger(ledger);
+  if (changed) {
+    await api.storage.local.set({ [RECONCILED_ORDERS_STORAGE_KEY]: pruned });
+  }
+  return pruned;
+}
+
+export async function removeReconciledTransactions(browserAPI, revertedTxIds = []) {
+  const api = browserAPI || globalThis.browser || globalThis.chrome;
+  const idSet = new Set((revertedTxIds || []).map(id => String(id || "")).filter(Boolean));
+  if (!api?.storage?.local?.set || idSet.size === 0) return {};
+
+  const ledger = await readReconciledOrdersLedger(api);
+  let changed = false;
+
+  for (const [key, entry] of Object.entries(ledger)) {
+    const txIds = Array.isArray(entry?.transactionIds) ? entry.transactionIds.map(String) : [];
+    const remaining = txIds.filter(id => !idSet.has(id));
+    if (remaining.length !== txIds.length) {
+      changed = true;
+      if (remaining.length === 0) {
+        delete ledger[key];
+      } else {
+        ledger[key] = {
+          ...entry,
+          transactionIds: remaining,
+          primaryTransactionId: remaining[0],
+        };
+      }
+    } else if (entry?.primaryTransactionId && idSet.has(String(entry.primaryTransactionId))) {
+      delete ledger[key];
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    await api.storage.local.set({ [RECONCILED_ORDERS_STORAGE_KEY]: ledger });
+  }
+  return ledger;
+}
+
+export async function syncReconciledLedgerFromMonarchTransactions(rawTransactions = [], browserAPI = null) {
+  const api = browserAPI || globalThis.browser || globalThis.chrome;
+  const ledger = await readReconciledOrdersLedger(api);
+  if (!Array.isArray(rawTransactions) || rawTransactions.length === 0) return ledger;
+
+  const untaggedIds = new Set();
+  const syncedRows = [];
+  for (const t of rawTransactions) {
+    if (!t || t.pending || !t.id) continue;
+    const tagNames = (t.tags || []).map(tag => tag?.name).filter(Boolean);
+    if (tagNames.includes("Retail Sync")) {
+      syncedRows.push(t);
+    } else if (!tagNames.includes("Retail Ignored")) {
+      untaggedIds.add(String(t.id));
+    }
+  }
+
+  let changed = false;
+
+  // Prune ledger entries whose linked Monarch transactions all lost their "Retail Sync" tag
+  for (const [key, entry] of Object.entries(ledger)) {
+    const txIds = Array.isArray(entry?.transactionIds) ? entry.transactionIds.map(String).filter(Boolean) : [];
+    if (txIds.length > 0 && txIds.every(id => untaggedIds.has(id))) {
+      delete ledger[key];
+      changed = true;
+    }
+  }
+
+  // Backfill orders from "Retail Sync"-tagged transactions' receipt notes/URLs
+  const now = Date.now();
+  for (const t of syncedRows) {
+    const merchantLabel = t.merchant?.name || t.plaidName || "Retail";
+    const refs = extractOrderRefsFromNote(t.notes, merchantLabel);
+    if (refs.length === 0) continue;
+    const isCredit = Number(t.amount || 0) > 0;
+    const absAmt = Math.abs(Number(t.amount || 0));
+
+    for (const ref of refs) {
+      const key = makeReconciledLedgerKey(ref.sourcePlatform, ref.orderId);
+      if (!key) continue;
+      const prev = ledger[key];
+      const prevIds = Array.isArray(prev?.transactionIds) ? prev.transactionIds.map(String) : [];
+      const txIdStr = String(t.id);
+      const nextIds = prevIds.includes(txIdStr) ? prevIds : [...prevIds, txIdStr];
+      const nextSyncState = Boolean(t.hasSplitTransactions || t.isSplitTransaction)
+        ? "split"
+        : (prev?.syncState || "synced");
+      const nextAmount = isCredit
+        ? Number(prev?.amount || 0)
+        : Math.round(Math.max(Number(prev?.amount || 0), absAmt) * 100) / 100;
+
+      if (
+        !prev ||
+        nextIds.length !== prevIds.length ||
+        prev.syncState !== nextSyncState ||
+        (!isCredit && nextAmount > Number(prev.amount || 0)) ||
+        (isCredit && !prev.hasRefund)
+      ) {
+        ledger[key] = {
+          orderId: ref.orderId,
+          sourcePlatform: ref.sourcePlatform,
+          merchantName: prev?.merchantName || merchantLabel,
+          primaryTransactionId: prev?.primaryTransactionId || txIdStr,
+          transactionIds: nextIds,
+          amount: nextAmount,
+          date: prev?.date || String(t.date || "").slice(0, 10),
+          syncState: nextSyncState,
+          tier: prev?.tier || "Retail Sync",
+          hasRefund: Boolean(prev?.hasRefund || isCredit),
+          syncedAt: prev?.syncedAt || now,
+        };
+        changed = true;
+      }
+    }
+  }
+
+  const pruned = pruneReconciledLedger(ledger);
+  if (changed && api?.storage?.local?.set) {
+    try {
+      await api.storage.local.set({ [RECONCILED_ORDERS_STORAGE_KEY]: pruned });
+    } catch (_) {
+      // Non-fatal quota / test fallback
+    }
+  }
+  return pruned;
+}
+
+export function isReceiptAlreadyReconciled(receipt, ledger) {
+  if (!receipt || !ledger || typeof ledger !== "object") return false;
+  const entry = lookupReconciledOrder(ledger, {
+    sourcePlatform: receipt.sourcePlatform,
+    orderId: receipt.orderId,
+  });
+  if (!entry) return false;
+  if (receipt.isRefund && !entry.hasRefund && !String(entry.tier || "").toLowerCase().includes("refund")) {
+    return false;
+  }
+  if (receipt.isRefundOnly) {
+    return Boolean(entry.hasRefund || String(entry.tier || "").toLowerCase().includes("refund"));
+  }
+  const expected =
+    receipt.netChargedAmount !== null && receipt.netChargedAmount > 0
+      ? Number(receipt.netChargedAmount)
+      : Number(receipt.totalAmount || 0);
+  const recorded = Number(entry.amount || 0);
+  if (expected > 0 && recorded > 0 && recorded + 0.5 < expected) {
+    return false;
+  }
+  return true;
+}
+
+export function computeOfficialRetailOrdersMaxPages(daysBack = 60) {
+  const days = Math.max(1, Number(daysBack) || 60);
+  if (days > 365) return 40; // up to 2,000 Retail Sync orders on 3Y / 5Y lookbacks
+  if (days > 90) return 16;  // up to 800 Retail Sync orders on 1Y lookback
+  return 6;                  // up to 300 Retail Sync orders on 30–90d lookbacks
+}
+
 /**
  * Determine whether an official Monarch RetailOrder is still unmatched and eligible
  * for Milkweed reconciliation.
  */
-export function isOfficialRetailOrderUnmatched(orderNode) {
+export function isOfficialRetailOrderUnmatched(orderNode, reconciledLedger = null) {
   if (!orderNode || typeof orderNode !== "object") return false;
-  const status = String(orderNode.displayStatus || "").trim().toLowerCase();
-  if (status.includes("unmatched")) return true;
 
   const txs = Array.isArray(orderNode.retailTransactions) ? orderNode.retailTransactions : [];
-  if (txs.length === 0) return true;
+  const nonGiftTxs = txs.filter(
+    rt => !/^(gift_card|giftcard)$/i.test(String(rt?.transactionType || ""))
+  );
+  const unlinkedRefundTxs = nonGiftTxs.filter(
+    rt =>
+      /^(refund|credit)$/i.test(String(rt?.transactionType || "")) &&
+      (!rt?.transaction?.id || rt.transactionUpdateSkipped)
+  );
 
-  // If every retailTransaction either lacks a linked Monarch transaction or was skipped, treat as unmatched.
-  const hasActiveLinkedTx = txs.some(rt => rt?.transaction?.id && !rt.transactionUpdateSkipped);
-  return !hasActiveLinkedTx;
+  // Skip orders paid 100% by gift card that produced zero bank charges/refunds
+  const grandTotal = Number(orderNode.grandTotal ?? orderNode.totalForProducts ?? 0) || 0;
+  const giftCardAmt = Math.abs(Number(orderNode.giftCardAmount ?? 0) || 0);
+  if (grandTotal > 0 && giftCardAmt >= grandTotal - 0.005 && nonGiftTxs.length === 0) {
+    return false;
+  }
+
+  const orderId = String(orderNode.vendorOrderId || orderNode.id || "").trim().replace(/^#/, "");
+  if (reconciledLedger && orderId) {
+    const reconciled = lookupReconciledOrder(reconciledLedger, {
+      vendor: orderNode.vendor,
+      orderId,
+    });
+    if (reconciled) {
+      const hasPendingRefund =
+        (unlinkedRefundTxs.length > 0 ||
+          (Array.isArray(orderNode.retailLineItems) && orderNode.retailLineItems.some(li => li?.refunded))) &&
+        !reconciled.hasRefund;
+      if (!hasPendingRefund) return false;
+    }
+  }
+
+  const status = String(orderNode.displayStatus || "").trim().toLowerCase();
+  if (status.includes("unmatched")) return true;
+  if (txs.length === 0) return true;
+  if (nonGiftTxs.length === 0) return false;
+
+  // Treat as matched only when every non-gift-card retailTransaction (purchases AND refunds) has a linked, non-skipped Monarch tx.
+  const allLinked = nonGiftTxs.every(rt => rt?.transaction?.id && !rt.transactionUpdateSkipped);
+  return !allLinked;
 }
 
 /**
@@ -71,29 +440,71 @@ export function normalizeOfficialRetailOrder(orderNode) {
   for (const li of rawItems) {
     if (!li) continue;
     const title = String(li.title || "Item").trim();
-    const quantity = Math.max(1, Number(li.quantity || 1));
-    const unitPrice = Number(li.price ?? (li.total != null ? Number(li.total) / quantity : 0)) || 0;
-    const lineTotal = Number(li.total ?? unitPrice * quantity) || 0;
+    const rawQty = Number(li.quantity ?? 1);
+    if (Number.isFinite(rawQty) && rawQty <= 0) continue;
+    const quantity = Math.max(1, Number.isFinite(rawQty) ? rawQty : 1);
+
+    const hasTotal = li.total !== null && li.total !== undefined && Number.isFinite(Number(li.total));
+    const hasPrice = li.price !== null && li.price !== undefined && Number.isFinite(Number(li.price));
+    const lineTotal = hasTotal
+      ? Number(li.total)
+      : hasPrice
+        ? Number(li.price) * quantity
+        : 0;
+
     if (li.refunded) {
       refundedTotal += Math.abs(lineTotal);
     }
-    const item = new NormalizedItem({
-      title,
-      price: Math.abs(unitPrice),
-      quantity,
-      inferredCategory: li.category?.name || null,
-    });
-    items.push(item);
+
+    // Skip negative coupon / promotional adjustment lines instead of flipping them positive via Math.abs
+    if (lineTotal < -0.0001 || (!hasTotal && hasPrice && Number(li.price) < -0.0001)) {
+      continue;
+    }
+
+    const unitPrice = hasTotal
+      ? lineTotal / quantity
+      : hasPrice
+        ? Number(li.price)
+        : 0;
+
+    items.push(
+      new NormalizedItem({
+        title,
+        price: Math.round(Math.max(0, unitPrice) * 100) / 100,
+        quantity,
+        inferredCategory: li.category?.name || null,
+      })
+    );
   }
 
-  // Extract any individual shipment/charge amounts from retailTransactions if multiple exist
+  // Extract individual debit shipment/charge amounts and detect unlinked refunds on matched purchases
   const retailTxs = Array.isArray(orderNode.retailTransactions) ? orderNode.retailTransactions : [];
-  const shipments = retailTxs
-    .filter(rt => Math.abs(Number(rt?.total ?? 0)) > 0.005)
-    .map(rt => ({
-      amount: Math.abs(Number(rt.total)),
-      date: parseValidDate(rt.date) || orderDate,
-    }));
+  const debitTxs = [];
+  const unlinkedRefundTxs = [];
+  for (const rt of retailTxs) {
+    const txType = String(rt?.transactionType || "").toUpperCase();
+    if (txType === "GIFT_CARD" || txType === "GIFTCARD") continue;
+    const amt = Math.abs(Number(rt?.total ?? 0));
+    if (txType === "REFUND" || txType === "CREDIT") {
+      if ((!rt?.transaction?.id || rt.transactionUpdateSkipped) && amt > 0.005) {
+        unlinkedRefundTxs.push({ amount: amt, date: parseValidDate(rt.date) || orderDate });
+      }
+    } else if (amt > 0.005) {
+      debitTxs.push({
+        amount: amt,
+        date: parseValidDate(rt.date) || orderDate,
+        linked: Boolean(rt?.transaction?.id && !rt.transactionUpdateSkipped),
+      });
+    }
+  }
+
+  if (refundedTotal <= 0 && unlinkedRefundTxs.length > 0) {
+    refundedTotal = Math.round(unlinkedRefundTxs.reduce((s, r) => s + r.amount, 0) * 100) / 100;
+  }
+
+  const allDebitsLinked = debitTxs.length > 0 && debitTxs.every(d => d.linked);
+  const isRefundOnly = allDebitsLinked && refundedTotal > 0;
+  const shipments = debitTxs.map(({ amount, date }) => ({ amount, date }));
 
   return new NormalizedReceipt({
     orderId,
@@ -111,6 +522,7 @@ export function normalizeOfficialRetailOrder(orderNode) {
     shipments: shipments.length > 1 ? shipments : [],
     orderUrl: typeof orderNode.orderUrl === "string" ? orderNode.orderUrl : (typeof orderNode.url === "string" ? orderNode.url : ""),
     rawRef: `monarch-retail-sync:${orderNode.id || orderId}`,
+    status: isRefundOnly ? "REFUND" : "COMPLETE",
   });
 }
 
@@ -120,16 +532,26 @@ export function normalizeOfficialRetailOrder(orderNode) {
  */
 export function mergeAndDeduplicateReceipts(directReceipts = [], officialReceipts = []) {
   const seen = new Set();
+  const directShopOrderIds = new Set();
   const merged = [];
 
   const makeKey = (r) => {
     const plat = String(r?.sourcePlatform || "").trim().toLowerCase();
-    const oid = String(r?.orderId || "").trim().toLowerCase().replace(/^#/, "");
+    const oid = normalizeOrderIdKey(r?.orderId);
+    if (plat === "shop_app") {
+      const merch = String(r?.merchantName || "").trim().toLowerCase();
+      return `${plat}::${merch}::${oid}`;
+    }
     return `${plat}::${oid}`;
   };
 
   for (const r of directReceipts || []) {
     if (!r) continue;
+    const plat = String(r?.sourcePlatform || "").trim().toLowerCase();
+    const oid = normalizeOrderIdKey(r?.orderId);
+    if (plat === "shop_app" && oid) {
+      directShopOrderIds.add(oid);
+    }
     const k = makeKey(r);
     if (!seen.has(k)) {
       seen.add(k);
@@ -139,6 +561,12 @@ export function mergeAndDeduplicateReceipts(directReceipts = [], officialReceipt
 
   for (const r of officialReceipts || []) {
     if (!r) continue;
+    const plat = String(r?.sourcePlatform || "").trim().toLowerCase();
+    const oid = normalizeOrderIdKey(r?.orderId);
+    const merch = String(r?.merchantName || "").trim().toLowerCase();
+    if (plat === "shop_app" && oid && (!merch || GENERIC_SHOP_MERCHANTS.has(merch)) && directShopOrderIds.has(oid)) {
+      continue;
+    }
     const k = makeKey(r);
     if (!seen.has(k)) {
       seen.add(k);
@@ -149,9 +577,57 @@ export function mergeAndDeduplicateReceipts(directReceipts = [], officialReceipt
   return merged;
 }
 
+function decodePasteEntities(str) {
+  return String(str || "").replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (m, ent) => {
+    const low = ent.toLowerCase();
+    if (low === "amp") return "&";
+    if (low === "lt") return "<";
+    if (low === "gt") return ">";
+    if (low === "quot") return '"';
+    if (low === "apos") return "'";
+    if (low === "nbsp") return " ";
+    if (low.startsWith("#x")) {
+      const cp = parseInt(low.slice(2), 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+    }
+    if (low.startsWith("#")) {
+      const cp = parseInt(low.slice(1), 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+    }
+    return m;
+  });
+}
+
+function splitCsvRow(line) {
+  const out = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === "," && !inQuotes) {
+      out.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+const KNOWN_PASTE_VENDOR_RE =
+  /^(?:amazon(?:\s+fresh)?|whole\s+foods(?:\s+market)?|target(?:\s*(?:&|and)\s*target\s*circle|\s+circle)?|walmart|costco(?:\s+wholesale)?|shop(?:\s+pay|\s+app)?|shopify)$/i;
+
 /**
- * Parse pasted TSV/CSV rows or HTML table exported from
- * `chrome-extension://imfcckkmcklambpijbgcebggegggkgla/options.html?tab=orders`
+ * Parse pasted TSV/CSV rows, JSON, or HTML table exported from `/transactions/retail-sync`
+ * or `chrome-extension://imfcckkmcklambpijbggegggkgla/options.html?tab=orders`
  * into `NormalizedReceipt[]`.
  */
 export function parseOfficialRetailSyncPaste(input) {
@@ -173,7 +649,9 @@ export function parseOfficialRetailSyncPaste(input) {
         .filter(n => isOfficialRetailOrderUnmatched(n))
         .map(n => normalizeOfficialRetailOrder(n))
         .filter(Boolean);
-    } catch (_) {}
+    } catch (_) {
+      // Fall through to tabular parser
+    }
   }
 
   // 2. Strip HTML tags into row lines if HTML table markup was pasted
@@ -185,7 +663,7 @@ export function parseOfficialRetailSyncPaste(input) {
       const cells = [];
       const tdMatches = tr.match(/<t[dh][\s\S]*?<\/t[dh]>/gi) || [];
       for (const td of tdMatches) {
-        cells.push(td.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
+        cells.push(decodePasteEntities(td.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()));
       }
       if (cells.length > 0) rows.push(cells.join("\t"));
     }
@@ -194,21 +672,22 @@ export function parseOfficialRetailSyncPaste(input) {
 
   const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
   const receipts = [];
+  const syntheticCounts = new Map();
 
   for (const line of lines) {
-    // Skip header lines
     if (/^(vendor|merchant|store)\b/i.test(line) && /\b(order|date|total|amount|status)\b/i.test(line)) {
       continue;
     }
 
     const cols = line.includes("\t")
       ? line.split("\t").map(c => c.trim())
-      : line.split(",").map(c => c.replace(/^"|"$/g, "").trim());
+      : splitCsvRow(line);
 
     if (cols.length < 3) continue;
+    if (cols.some(c => /^matched$/i.test(c))) continue;
 
-    // Heuristically locate vendor, orderId, date, amount, and optional item title
     let vendor = "Amazon";
+    let vendorLocked = false;
     let orderId = "";
     let dateStr = "";
     let amount = 0;
@@ -216,14 +695,26 @@ export function parseOfficialRetailSyncPaste(input) {
 
     for (const col of cols) {
       if (!col) continue;
-      if (/^(amazon|target|walmart|costco|shop|shopify|whole foods)/i.test(col) && col.length < 30) {
+      if (!vendorLocked && KNOWN_PASTE_VENDOR_RE.test(col)) {
         vendor = col;
-      } else if (/^\$?-?\d[\d,]*\.\d{2}$/.test(col)) {
+        vendorLocked = true;
+      } else if (amount <= 0 && /^-?\$?-?\d[\d,]*\.\d{2}$/.test(col)) {
         const parsedAmt = Math.abs(parseFloat(col.replace(/[$,]/g, "")));
         if (parsedAmt > 0) amount = parsedAmt;
-      } else if (/^\d{4}-\d{2}-\d{2}$/.test(col) || /^[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4}$/.test(col) || /^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(col)) {
+      } else if (
+        !dateStr &&
+        (/^\d{4}-\d{2}-\d{2}$/.test(col) ||
+          /^[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4}$/.test(col) ||
+          /^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(col))
+      ) {
         dateStr = col;
-      } else if (/^#?[A-Z0-9]{2,}-\d{4,}/i.test(col) || /^\d{3}-\d{7}-\d{7}$/.test(col) || /^#?\d{7,}$/.test(col)) {
+      } else if (
+        !orderId &&
+        (/^\d{3}-\d{7}-\d{7}$/.test(col) ||
+          /^#[A-Z0-9-]{4,}$/i.test(col) ||
+          /^[A-Z0-9]{2,}-\d{4,}[A-Z0-9-]*$/i.test(col) ||
+          /^\d{7,}$/.test(col))
+      ) {
         orderId = col.replace(/^#/, "");
       } else if (!/^(unmatched|matched|pending|credits applied|skipped)$/i.test(col) && col.length > 3 && !itemTitle) {
         itemTitle = col;
@@ -235,7 +726,14 @@ export function parseOfficialRetailSyncPaste(input) {
     if (!parsedDate) continue;
     const { sourcePlatform, merchantName } = mapOfficialVendorToPlatform(vendor);
     const isoDate = parsedDate.toISOString().slice(0, 10);
-    const finalOrderId = orderId || `imported-${sourcePlatform}-${isoDate}-${Math.round(amount * 100)}`;
+
+    let finalOrderId = orderId;
+    if (!finalOrderId) {
+      const baseId = `imported-${sourcePlatform}-${isoDate}-${Math.round(amount * 100)}`;
+      const seenCount = (syntheticCounts.get(baseId) || 0) + 1;
+      syntheticCounts.set(baseId, seenCount);
+      finalOrderId = seenCount === 1 ? baseId : `${baseId}-${seenCount}`;
+    }
 
     receipts.push(
       new NormalizedReceipt({

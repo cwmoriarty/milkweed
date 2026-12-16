@@ -204,6 +204,7 @@ test("Issue #2: retailerProxy extracts Costco localStorage/MSAL tokens only on c
       atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
       browser: {
         runtime: {
+          id: "milkweed-test",
           onMessage: {
             addListener: (fn) => { registeredListener = fn; },
           },
@@ -219,12 +220,13 @@ test("Issue #2: retailerProxy extracts Costco localStorage/MSAL tokens only on c
     clientID: "client-uuid-12345",
     "msal.idtoken.entry": JSON.stringify({ credentialType: "IdToken", secret: validJwt }),
   });
-  const sessionRes = await costcoListener({ type: "COSTCO_SESSION_SYNC" });
+  const sessionRes = await costcoListener({ type: "COSTCO_SESSION_SYNC" }, { id: "milkweed-test" });
   assert.equal(sessionRes.ok, true);
   assert.equal(sessionRes.idToken, validJwt);
   assert.equal(sessionRes.clientID, "client-uuid-12345");
+  assert.equal(costcoListener({ type: "COSTCO_SESSION_SYNC" }, { id: "other-ext" }), false);
 
   const nonCostcoListener = runProxyInHost("www.target.com", { idToken: validJwt });
-  const rejected = await nonCostcoListener({ type: "COSTCO_SESSION_SYNC" });
+  const rejected = await nonCostcoListener({ type: "COSTCO_SESSION_SYNC" }, { id: "milkweed-test" });
   assert.equal(rejected.ok, false);
 });

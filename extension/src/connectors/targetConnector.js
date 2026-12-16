@@ -106,8 +106,13 @@ export class TargetConnector extends BaseConnector {
         "target circle",
         "target store",
         "target t-",
+        "shipt",
       ],
-      requiredOrigins: ["*://*.target.com/*"],
+      requiredOrigins: [
+        "https://www.target.com/*",
+        "https://api.target.com/*",
+        "https://gsp.target.com/*",
+      ],
       supportsReverseLookup: true,
     });
     this.baseUrl = "https://www.target.com";
@@ -116,6 +121,7 @@ export class TargetConnector extends BaseConnector {
     this.preferTabProxy = false;
     this._autoProxyTabId = null;
     this._autoProxyTabPromise = null;
+    this._autoTabGen = 0;
   }
 
   /**
@@ -227,7 +233,13 @@ export class TargetConnector extends BaseConnector {
     try {
       const tabs = await browserAPI.tabs.query({ url: this.requiredOrigins });
       return (tabs || [])
-        .filter((t) => t?.id && !/\/login\b|gsp\.target\.com/i.test(String(t.url || "")))
+        .filter((t) => {
+          if (!t?.id) return false;
+          const u = String(t.url || "");
+          if (/\/login\b|gsp\.target\.com/i.test(u)) return false;
+          if (!u) return true;
+          return /^https:\/\/www\.target\.com(?:\/|$)/i.test(u);
+        })
         .sort((a, b) => {
           const aOrders = String(a.url || "").includes("/orders") ? 0 : 1;
           const bOrders = String(b.url || "").includes("/orders") ? 0 : 1;
@@ -244,20 +256,25 @@ export class TargetConnector extends BaseConnector {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.tabs?.create) return null;
 
+    const myGen = this._autoTabGen;
     this._autoProxyTabPromise = (async () => {
       const { hasMemberCookie, hasRefreshableSession } = await this._inspectTargetAuthCookies();
-      if (!hasMemberCookie && !hasRefreshableSession) return null;
+      if ((!hasMemberCookie && !hasRefreshableSession) || myGen !== this._autoTabGen) return null;
       try {
         const created = await browserAPI.tabs.create({
           url: `${this.baseUrl}/orders`,
           active: false,
         });
         if (!created?.id) return null;
+        if (myGen !== this._autoTabGen) {
+          await browserAPI.tabs.remove?.(created.id).catch(() => {});
+          return null;
+        }
         this._autoProxyTabId = created.id;
 
         if (browserAPI.tabs.get && created.status !== "complete") {
           const deadline = Date.now() + 6500;
-          while (Date.now() < deadline) {
+          while (Date.now() < deadline && myGen === this._autoTabGen) {
             await new Promise((r) => setTimeout(r, 200));
             const current = await browserAPI.tabs.get(created.id).catch((e) => {
               logDiag("targetConnector.pollAutoTab", e);
@@ -265,6 +282,10 @@ export class TargetConnector extends BaseConnector {
             });
             if (!current || current.status === "complete") break;
           }
+        }
+        if (myGen !== this._autoTabGen) {
+          await browserAPI.tabs.remove?.(created.id).catch(() => {});
+          return null;
         }
         return created;
       } catch (e) {
@@ -278,6 +299,7 @@ export class TargetConnector extends BaseConnector {
 
   async cleanupAutoProxyTab() {
     const browserAPI = globalThis.browser || globalThis.chrome;
+    this._autoTabGen += 1;
     const tabId = this._autoProxyTabId;
     this._autoProxyTabId = null;
     this._autoProxyTabPromise = null;
@@ -344,52 +366,23 @@ export class TargetConnector extends BaseConnector {
     return /\/login\b|gsp\.target\.com.*login/i.test(String(urlStr || ""));
   }
 
-  async _tryTargetTabProxy(url, baseHeaders = {}, { allowAutoTab = false } = {}) {
+  async _tryTargetTabProxy(url, baseHeaders = {}, { allowAutoTab = false, signal = null } = {}) {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.tabs?.sendMessage) return null;
 
-    let tabs = await this._queryTargetTabs();
-    if (tabs.length === 0 && allowAutoTab) {
-      const autoTab = await this._ensureAutoProxyTab();
-      if (autoTab?.id) {
-        tabs = [autoTab];
-      }
-    }
-    if (tabs.length === 0) return null;
-
-    for (const tab of tabs) {
-      if (!tab?.id) continue;
-      if (!this._cachedApiKey) {
-        await this._syncApiKeyFromTab(tab.id);
-      }
-      const headers = {
-        ...baseHeaders,
-        "x-api-key": this._cachedApiKey || baseHeaders["x-api-key"] || DEFAULT_TARGET_API_KEY,
-      };
-      try {
-        let proxyRes = await this._sendTabMessageWithEnsure(
-          tab.id,
-          {
-            type: "RETAILER_FETCH_PROXY",
-            url,
-            method: "GET",
-            credentials: "include",
-            headers,
-          },
-          "src/content/retailerProxy.js"
-        );
-        // If Target's page AUTH_INIT (`gsp.target.com` refresh_token exchange) is still finishing
-        // when the helper tab first completes load, wait briefly and retry once.
-        if (
-          proxyRes &&
-          !proxyRes.ok &&
-          (proxyRes.status === 401 || proxyRes.status === 403) &&
-          !this._isLoginRedirect(proxyRes.url)
-        ) {
-          await new Promise((r) => setTimeout(r, 850));
+    const tryTabs = async (tabList) => {
+      for (const tab of tabList) {
+        throwIfAborted(signal);
+        if (!tab?.id) continue;
+        if (!this._cachedApiKey) {
           await this._syncApiKeyFromTab(tab.id);
-          headers["x-api-key"] = this._cachedApiKey || headers["x-api-key"] || DEFAULT_TARGET_API_KEY;
-          proxyRes = await this._sendTabMessageWithEnsure(
+        }
+        const headers = {
+          ...baseHeaders,
+          "x-api-key": this._cachedApiKey || baseHeaders["x-api-key"] || DEFAULT_TARGET_API_KEY,
+        };
+        try {
+          let proxyRes = await this._sendTabMessageWithEnsure(
             tab.id,
             {
               type: "RETAILER_FETCH_PROXY",
@@ -398,29 +391,70 @@ export class TargetConnector extends BaseConnector {
               credentials: "include",
               headers,
             },
-            "src/content/retailerProxy.js"
+            "src/content/retailerProxy.js",
+            { signal }
           );
-        }
-        if (proxyRes?.ok && !this._isLoginRedirect(proxyRes.url) && typeof proxyRes.text === "string") {
-          let parsed = null;
-          try {
-            parsed = JSON.parse(proxyRes.text);
-          } catch (e) {
-            logDiag("targetConnector.proxyJsonParse", e);
+          // If Target's page AUTH_INIT (`gsp.target.com` refresh_token exchange) is still finishing
+          // when the helper tab first completes load, wait briefly and retry once.
+          if (
+            proxyRes &&
+            !proxyRes.ok &&
+            (proxyRes.status === 401 || proxyRes.status === 403) &&
+            !this._isLoginRedirect(proxyRes.url)
+          ) {
+            await new Promise((r) => setTimeout(r, 850));
+            throwIfAborted(signal);
+            await this._syncApiKeyFromTab(tab.id);
+            headers["x-api-key"] = this._cachedApiKey || headers["x-api-key"] || DEFAULT_TARGET_API_KEY;
+            proxyRes = await this._sendTabMessageWithEnsure(
+              tab.id,
+              {
+                type: "RETAILER_FETCH_PROXY",
+                url,
+                method: "GET",
+                credentials: "include",
+                headers,
+              },
+              "src/content/retailerProxy.js",
+              { signal }
+            );
           }
-          if (parsed && typeof parsed === "object") {
-            this.preferTabProxy = true;
-            return { ok: true, status: proxyRes.status || 200, url: proxyRes.url || url, data: parsed };
+          if (proxyRes?.ok && !this._isLoginRedirect(proxyRes.url) && typeof proxyRes.text === "string") {
+            let parsed = null;
+            try {
+              parsed = JSON.parse(proxyRes.text);
+            } catch (e) {
+              logDiag("targetConnector.proxyJsonParse", e);
+            }
+            if (parsed && typeof parsed === "object") {
+              this.preferTabProxy = true;
+              return { ok: true, status: proxyRes.status || 200, url: proxyRes.url || url, data: parsed };
+            }
           }
+        } catch (e) {
+          if (e?.name === "AbortError") throw e;
+          logDiag("targetConnector.tabProxy", e);
         }
-      } catch (e) {
-        logDiag("targetConnector.tabProxy", e);
+      }
+      return null;
+    };
+
+    const existingTabs = await this._queryTargetTabs();
+    const fromExisting = existingTabs.length > 0 ? await tryTabs(existingTabs) : null;
+    if (fromExisting?.ok) return fromExisting;
+
+    if (allowAutoTab) {
+      const autoTab = await this._ensureAutoProxyTab();
+      if (autoTab?.id && !existingTabs.some((t) => t.id === autoTab.id)) {
+        const fromAuto = await tryTabs([autoTab]);
+        if (fromAuto?.ok) return fromAuto;
       }
     }
     return null;
   }
 
-  async _fetchTargetApiJson(url, { allowAutoTab = false } = {}) {
+  async _fetchTargetApiJson(url, { allowAutoTab = false, signal = null } = {}) {
+    throwIfAborted(signal);
     const apiKey = await this._resolveApiKey();
     const headers = {
       Accept: "application/json",
@@ -428,13 +462,17 @@ export class TargetConnector extends BaseConnector {
     };
 
     if (this.preferTabProxy) {
-      const proxiedFirst = await this._tryTargetTabProxy(url, headers, { allowAutoTab });
+      const proxiedFirst = await this._tryTargetTabProxy(url, headers, { allowAutoTab, signal });
       if (proxiedFirst?.ok) return proxiedFirst;
     }
 
     let directStatus = 0;
     try {
-      const resp = await fetchWithTimeout(url, { credentials: "include", headers }, 20_000);
+      const resp = await fetchWithTimeout(
+        url,
+        { credentials: "include", headers, ...(signal ? { signal } : {}) },
+        20_000
+      );
       directStatus = resp?.status || 0;
       if (resp?.ok && !this._isLoginRedirect(resp.url)) {
         let data = null;
@@ -452,6 +490,7 @@ export class TargetConnector extends BaseConnector {
         }
       }
     } catch (e) {
+      if (signal?.aborted || e?.name === "AbortError") throw e;
       logDiag("targetConnector.directFetch", e);
     }
 
@@ -460,7 +499,11 @@ export class TargetConnector extends BaseConnector {
       if (refreshedKey && refreshedKey !== headers["x-api-key"]) {
         headers["x-api-key"] = refreshedKey;
         try {
-          const retryResp = await fetchWithTimeout(url, { credentials: "include", headers }, 20_000);
+          const retryResp = await fetchWithTimeout(
+            url,
+            { credentials: "include", headers, ...(signal ? { signal } : {}) },
+            20_000
+          );
           if (retryResp?.ok && !this._isLoginRedirect(retryResp.url) && typeof retryResp.json === "function") {
             const retryData = await retryResp.json().catch(() => null);
             if (retryData && typeof retryData === "object") {
@@ -468,31 +511,33 @@ export class TargetConnector extends BaseConnector {
             }
           }
         } catch (e) {
+          if (signal?.aborted || e?.name === "AbortError") throw e;
           logDiag("targetConnector.retryDirectFetch", e);
         }
       }
     }
 
     if (!this.preferTabProxy) {
-      const proxied = await this._tryTargetTabProxy(url, headers, { allowAutoTab });
+      const proxied = await this._tryTargetTabProxy(url, headers, { allowAutoTab, signal });
       if (proxied?.ok) return proxied;
     }
 
     return { ok: false, status: directStatus, url, data: null };
   }
 
-  async _fetchTargetProfileEmail({ allowAutoTab = false } = {}) {
+  async _fetchTargetProfileEmail({ allowAutoTab = false, signal = null } = {}) {
     try {
       const apiKey = await this._resolveApiKey();
       const res = await this._fetchTargetApiJson(
         `${TARGET_API_BASE}/guest_profile/v1/profile?key=${encodeURIComponent(apiKey)}`,
-        { allowAutoTab }
+        { allowAutoTab, signal }
       );
       const d = res?.data;
       return normalizeAccountEmail(
         d?.email || d?.email_address || d?.profile?.email || d?.guest_profile?.email || d?.contact?.email
       );
     } catch (e) {
+      if (signal?.aborted || e?.name === "AbortError") throw e;
       logDiag("targetConnector.fetchProfileEmail", e);
       return null;
     }
@@ -580,7 +625,7 @@ export class TargetConnector extends BaseConnector {
         const url =
           `${TARGET_API_BASE}${endpoint.path}?page_number=${page}&page_size=${pageSize}` +
           `&order_purchase_type=${encodeURIComponent(purchaseType)}${endpoint.extraParams}`;
-        const res = await this._fetchTargetApiJson(url, { allowAutoTab: true });
+        const res = await this._fetchTargetApiJson(url, { allowAutoTab: true, signal });
         if (!res.ok || !res.data) {
           if (page === 2 && succeededOnEndpoint && seenInStream.size >= 10) {
             // Degraded single-page endpoint; allow fallback to guest_order_aggregations for older pages
@@ -676,7 +721,7 @@ export class TargetConnector extends BaseConnector {
               ];
 
           for (const url of detailUrls) {
-            const res = await this._fetchTargetApiJson(url, { allowAutoTab: true });
+            const res = await this._fetchTargetApiJson(url, { allowAutoTab: true, signal });
             if (!res.ok || !res.data) continue;
             const detailObj = res.data.order || res.data.data?.order || res.data;
             const detailId = String(
@@ -776,7 +821,7 @@ export class TargetConnector extends BaseConnector {
       throwIfAborted(signal);
       const activeRes = await this._fetchTargetApiJson(
         `${TARGET_API_BASE}/post_orders/v1/orders/active?page_number=1&page_size=10`,
-        { allowAutoTab: receiptsById.size === 0 }
+        { allowAutoTab: receiptsById.size === 0, signal }
       );
       if (activeRes.ok && activeRes.data) {
         for (const rawActive of this._extractOrdersFromApiPayload(activeRes.data)) {
@@ -805,7 +850,7 @@ export class TargetConnector extends BaseConnector {
         const resp = await this._fetchWithTabProxy(
           `${this.baseUrl}/orders`,
           { headers: { Accept: "application/json, text/html" } },
-          { loginUrlSubstring: "/login" }
+          { loginUrlSubstring: "/login", signal }
         );
         if (resp?.ok && !this._isLoginRedirect(resp.url)) {
           const ct = resp.headers?.get?.("content-type") || "";
@@ -821,8 +866,16 @@ export class TargetConnector extends BaseConnector {
           }
         }
       }
+
+      if (receiptsById.size > 0 && !signal?.aborted) {
+        const cachedEmail = await getCachedConnectorEmail(this.id);
+        if (!cachedEmail) {
+          const email = await this._fetchTargetProfileEmail({ allowAutoTab: false, signal });
+          if (email) await cacheConnectorEmail(this.id, email);
+        }
+      }
     } catch (e) {
-      if (signal?.aborted) throw e;
+      if (signal?.aborted || e?.name === "AbortError") throw e;
       logDiag("targetConnector.fetchRecentReceipts", e);
       console.warn("Target orders ingestion non-fatal error:", e);
     } finally {
@@ -893,12 +946,13 @@ export class TargetConnector extends BaseConnector {
             line.original_quantity ??
             1
         ) || 1;
+      const rawLinePrice = parseMoney(line.price, null);
       const unitPrice = parseMoney(
         itemObj.unit_price ??
           itemObj.current_price ??
           itemObj.list_price ??
           line.unit_price ??
-          (line.price != null ? Number(line.price) / qty : null),
+          (rawLinePrice != null ? Math.round((rawLinePrice / qty) * 100) / 100 : null),
         null
       );
       const productId = itemObj.tcin || itemObj.dpci || line.tcin || line.dpci;
@@ -939,8 +993,10 @@ export class TargetConnector extends BaseConnector {
     }
 
     if (items.length === 1 && items[0].unitPrice === null && totalAmount > 0) {
-      items[0].unitPrice = totalAmount;
-      items[0].price = totalAmount;
+      const singleQty = Math.max(1, items[0].quantity || 1);
+      const computedUnit = Math.round((totalAmount / singleQty) * 100) / 100;
+      items[0].unitPrice = computedUnit;
+      items[0].price = computedUnit;
     }
 
     const payments = Array.isArray(o.payment_transactions)
@@ -962,7 +1018,8 @@ export class TargetConnector extends BaseConnector {
       );
 
     const isGiftOrRewardTender = (p) => /gift|circle\s*reward|reward|ebt/i.test(paymentLabel(p));
-    const cardPayment = payments.find((p) => p && !isGiftOrRewardTender(p)) || payments[0];
+    const cardPayments = payments.filter((p) => p && !isGiftOrRewardTender(p));
+    const cardPayment = cardPayments[0] || null;
     const giftCardPaymentSum = payments
       .filter((p) => p && isGiftOrRewardTender(p))
       .reduce((acc, p) => acc + (parseMoney(p?.amount, 0) || 0), 0);
@@ -984,12 +1041,31 @@ export class TargetConnector extends BaseConnector {
         null
       ) || null;
 
-    const cardPaidAmount = cardPayment ? parseMoney(cardPayment.amount, null) : null;
+    const cardPaidAmounts = cardPayments
+      .map((p) => parseMoney(p?.amount, null))
+      .filter((a) => a !== null && a > 0);
+    const cardPaidSum =
+      cardPaidAmounts.length > 0
+        ? Math.round(cardPaidAmounts.reduce((acc, a) => acc + a, 0) * 100) / 100
+        : null;
+    const shipments =
+      cardPayments.length > 1
+        ? cardPayments
+            .map((p) => {
+              const amt = parseMoney(p?.amount, null);
+              if (!(amt > 0)) return null;
+              return {
+                amount: amt,
+                date: p?.transaction_date || p?.created_at || null,
+              };
+            })
+            .filter(Boolean)
+        : [];
     const netChargedAmount =
       o.net_amount != null
         ? parseMoney(o.net_amount, null)
-        : cardPaidAmount !== null && cardPaidAmount > 0 && cardPaidAmount < totalAmount - 0.01
-        ? cardPaidAmount
+        : cardPaidSum !== null && cardPaidSum > 0 && cardPaidSum < totalAmount - 0.01
+        ? cardPaidSum
         : giftCardAmount && totalAmount > giftCardAmount
         ? Math.round((totalAmount - giftCardAmount) * 100) / 100
         : null;
@@ -1027,6 +1103,7 @@ export class TargetConnector extends BaseConnector {
       netChargedAmount,
       paymentMethod: cardLast4 ? { cardBrand, last4: cardLast4 } : null,
       lineItems: items,
+      shipments,
       rawRef: isStore
         ? `https://www.target.com/orders/stores/${orderId}`
         : `https://www.target.com/orders/${orderId}`,

@@ -4,8 +4,41 @@
  */
 
 export function extractOperationName(query) {
-  const m = String(query || "").match(/(?:query|mutation)\s+([A-Za-z0-9_]+)/);
+  const m = String(query || "").match(/(?:query|mutation|subscription)\s+([A-Za-z0-9_]+)/);
   return m ? m[1] : null;
+}
+
+export function isMutationOperation(query) {
+  const stripped = String(query || "")
+    .replace(/#[^\n]*/g, "")
+    .replace(/"""[\s\S]*?"""|"(?:\\.|[^"\\])*"/g, '""')
+    .trim();
+  if (!stripped) return false;
+  return /^(?:mutation|subscription)\b/i.test(stripped) || /\b(?:mutation|subscription)\s+[A-Za-z0-9_]*\s*[({]/i.test(stripped);
+}
+
+export function formatLocalIsoDate(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function parseRetryAfterSeconds(retryAfterHeader, fallbackSec = 5, maxSec = 300) {
+  if (retryAfterHeader != null && retryAfterHeader !== "") {
+    const raw = String(retryAfterHeader).trim();
+    const numeric = Number.parseFloat(raw);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      return Math.min(maxSec, Math.max(1, Math.ceil(numeric)));
+    }
+    const parsedDate = Date.parse(raw);
+    if (!Number.isNaN(parsedDate)) {
+      const deltaSec = Math.ceil((parsedDate - Date.now()) / 1000);
+      if (deltaSec > 0) return Math.min(maxSec, Math.max(1, deltaSec));
+    }
+  }
+  return Math.min(maxSec, Math.max(1, Math.ceil(fallbackSec || 5)));
 }
 
 export function pinpointGraphQLErrors(query, responseText) {
@@ -94,4 +127,112 @@ export function mergeReceiptNoteWithExisting(existingNotes = "", receiptNote = "
     return incoming;
   }
   return `${existing}\n---\n${incoming}`;
+}
+
+export function throwIfMutationErrors(payload, operationName) {
+  const errs = payload?.errors;
+  if (!errs) return;
+  const items = Array.isArray(errs) ? errs : [errs];
+  const parts = [];
+  for (const err of items) {
+    if (!err) continue;
+    if (Array.isArray(err.fieldErrors)) {
+      for (const fe of err.fieldErrors) {
+        const msgs = Array.isArray(fe?.messages) ? fe.messages.join(", ") : "";
+        if (fe?.field && msgs) parts.push(`${fe.field}: ${msgs}`);
+        else if (msgs) parts.push(msgs);
+      }
+    }
+    if (err.message) {
+      parts.push(err.message);
+    } else if (Array.isArray(err.messages) && err.messages.length > 0) {
+      const msgs = err.messages.join(", ");
+      parts.push(err.field ? `${err.field}: ${msgs}` : msgs);
+    }
+  }
+  if (parts.length === 0) return;
+  throw new Error(`${operationName} failed: ${parts.join("; ")}`);
+}
+
+export function buildDynamicTransactionsSpec(schema) {
+  if (!schema?.ok) return null;
+  const allTxArgs = new Set(schema.allTransactionsArgs || []);
+  const resArgs = new Set(schema.resultsArgs || []);
+  const txFields = new Set(schema.txFieldNames || []);
+  const filterFields = new Set(schema.filterInputNames || []);
+  const connFields = new Set(schema.connFieldNames || []);
+
+  const varDefs = [];
+  const allTxCallArgs = [];
+  const resCallArgs = [];
+
+  if (allTxArgs.has("filters")) {
+    varDefs.push("$filters: TransactionFilterInput");
+    allTxCallArgs.push("filters: $filters");
+  } else {
+    if (allTxArgs.has("startDate")) {
+      varDefs.push("$startDate: Date");
+      allTxCallArgs.push("startDate: $startDate");
+    }
+    if (allTxArgs.has("endDate")) {
+      varDefs.push("$endDate: Date");
+      allTxCallArgs.push("endDate: $endDate");
+    }
+  }
+
+  if (resArgs.has("offset")) {
+    varDefs.push("$offset: Int");
+    resCallArgs.push("offset: $offset");
+  } else if (allTxArgs.has("offset")) {
+    varDefs.push("$offset: Int");
+    allTxCallArgs.push("offset: $offset");
+  }
+
+  if (resArgs.has("limit")) {
+    varDefs.push("$limit: Int");
+    resCallArgs.push("limit: $limit");
+  } else if (allTxArgs.has("limit")) {
+    varDefs.push("$limit: Int");
+    allTxCallArgs.push("limit: $limit");
+  }
+
+  const wantedScalars = ["id", "amount", "date", "pending", "isSplitTransaction", "hasSplitTransactions", "notes", "plaidName"];
+  const selectedFields = wantedScalars.filter(f => txFields.size === 0 || txFields.has(f));
+  if (txFields.size === 0 || txFields.has("merchant")) selectedFields.push("merchant { id name }");
+  if (txFields.size === 0 || txFields.has("category")) selectedFields.push("category { id name }");
+  if (txFields.size === 0 || txFields.has("account")) selectedFields.push("account { id displayName }");
+  if (txFields.size === 0 || txFields.has("tags")) selectedFields.push("tags { id name }");
+
+  const allTxArgStr = allTxCallArgs.length > 0 ? `(${allTxCallArgs.join(", ")})` : "";
+  const resArgStr = resCallArgs.length > 0 ? `(${resCallArgs.join(", ")})` : "";
+  const totalCountLine = connFields.size === 0 || connFields.has("totalCount") ? "totalCount" : "";
+
+  const query = `
+      query GetTransactionsDynamic(${varDefs.join(", ")}) {
+        allTransactions${allTxArgStr} {
+          ${totalCountLine}
+          results${resArgStr} {
+            ${selectedFields.join("\n            ")}
+          }
+        }
+      }
+    `;
+
+  return {
+    query,
+    buildVariables: ({ startDate, endDate, limit, offset, search = "" }) => {
+      const vars = { limit, offset };
+      if (allTxArgs.has("filters")) {
+        const filters = {};
+        if (filterFields.size === 0 || filterFields.has("startDate")) filters.startDate = startDate;
+        if (filterFields.size === 0 || filterFields.has("endDate")) filters.endDate = endDate;
+        if (search && (filterFields.size === 0 || filterFields.has("search"))) filters.search = search;
+        vars.filters = filters;
+      } else {
+        vars.startDate = startDate;
+        vars.endDate = endDate;
+      }
+      return vars;
+    },
+  };
 }

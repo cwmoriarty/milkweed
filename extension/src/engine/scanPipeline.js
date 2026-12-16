@@ -13,10 +13,16 @@ import {
   matchDeliveryTips,
   matchRefunds,
   findClosestCandidates,
+  isOrderMatched,
 } from "./matcher.js";
 import { throwIfAborted, logDiag } from "../utils/diag.js";
 import { NormalizedReceipt } from "./models.js";
-import { mergeAndDeduplicateReceipts } from "./officialRetailSync.js";
+import {
+  isReceiptAlreadyReconciled,
+  lookupReconciledOrder,
+  mergeAndDeduplicateReceipts,
+  readReconciledOrdersLedger,
+} from "./officialRetailSync.js";
 
 const AUTH_STATE_MAX_AGE_MS = 30 * 60 * 1000;
 
@@ -76,7 +82,10 @@ export async function runReconciliationScan({
   onUntaggedCount = null,
 } = {}) {
   throwIfAborted(signal);
-  const directReceipts = await registry.fetchAllReceipts({ lookbackDays, onProgress, signal });
+  // Fetch receipts with a +28d settlement buffer so orders placed just before the lookback window
+  // whose Discover/Amex charges settled inside the window can still match cleanly.
+  const receiptLookbackDays = Math.min(1825, lookbackDays + 28);
+  const directReceipts = await registry.fetchAllReceipts({ lookbackDays: receiptLookbackDays, onProgress, signal });
   throwIfAborted(signal);
 
   // Also ingest unmatched orders from Monarch's official Retail Sync extension + any pasted imports
@@ -84,11 +93,12 @@ export async function runReconciliationScan({
   if (typeof monarchClient?.fetchUnmatchedOfficialRetailOrders === "function") {
     try {
       officialReceipts = await monarchClient.fetchUnmatchedOfficialRetailOrders({
-        daysBack: lookbackDays,
+        daysBack: receiptLookbackDays,
         onProgress,
         signal,
       });
     } catch (e) {
+      if (e?.name === "AbortError") throw e;
       logDiag("scanPipeline.officialRetailOrders", e);
     }
   }
@@ -124,12 +134,28 @@ export async function runReconciliationScan({
 
   onUntaggedCount?.(transactions.length);
   onProgress?.(`Monarch: ${transactions.length} untagged retail charge(s) match active merchant patterns.`);
+
+  const reconciledLedger =
+    monarchClient?.lastReconciledOrders || (await readReconciledOrdersLedger(globalThis.browser || globalThis.chrome));
+  const activeReceipts = [];
+  for (const r of receipts) {
+    if (isReceiptAlreadyReconciled(r, reconciledLedger)) continue;
+    const prevEntry = lookupReconciledOrder(reconciledLedger, {
+      sourcePlatform: r?.sourcePlatform,
+      orderId: r?.orderId,
+    });
+    if (prevEntry && r?.isRefund && !r?.isRefundOnly && !prevEntry.hasRefund) {
+      r.status = "REFUND";
+    }
+    activeReceipts.push(r);
+  }
+
   onProgress?.("Matcher: running Tier 1–4 reconciliation + closest near-match analysis...");
 
-  const tier1 = matchDirect(receipts, transactions, tolerance, 14, learnedRules);
-  const tier2 = matchSplitShipments(receipts, transactions, tier1.matchedOrderIds, tier1.matchedTxIds, tolerance, 28, learnedRules);
-  const tierTip = matchDeliveryTips(receipts, transactions, tier2.matchedOrderIds, tier2.matchedTxIds, tolerance, tier1.tipConsumedOrderIds, learnedRules);
-  const tierRefund = matchRefunds(receipts, transactions, tierTip.matchedOrderIds, tierTip.matchedTxIds, tolerance, learnedRules);
+  const tier1 = matchDirect(activeReceipts, transactions, tolerance, 14, learnedRules);
+  const tier2 = matchSplitShipments(activeReceipts, transactions, tier1.matchedOrderIds, tier1.matchedTxIds, tolerance, 28, learnedRules);
+  const tierTip = matchDeliveryTips(activeReceipts, transactions, tier2.matchedOrderIds, tier2.matchedTxIds, tolerance, tier1.tipConsumedOrderIds, learnedRules);
+  const tierRefund = matchRefunds(activeReceipts, transactions, tierTip.matchedOrderIds, tierTip.matchedTxIds, tolerance, learnedRules);
   const matches = [...tier1.matches, ...tier2.matches, ...tierTip.matches, ...tierRefund.matches];
 
   // A platform counts as signed in if the popup confirmed it recently or it returned any receipts.
@@ -148,7 +174,7 @@ export async function runReconciliationScan({
   }
 
   const closest = findClosestCandidates(
-    receipts,
+    activeReceipts,
     transactions,
     tierRefund.matchedOrderIds,
     tierRefund.matchedTxIds,
@@ -157,7 +183,7 @@ export async function runReconciliationScan({
     authed,
     { tolerance, enabledPlatforms }
   );
-  const unmatchedReceipts = receipts.filter(r => !tierRefund.matchedOrderIds.has(r.orderId)).slice(0, 150);
+  const unmatchedReceipts = activeReceipts.filter(r => !isOrderMatched(tierRefund.matchedOrderIds, r)).slice(0, 150);
 
   onProgress?.(
     `Result: ${tier1.matches.length} direct, ${tier2.matches.length} split, ${tierTip.matches.length} tip, ${tierRefund.matches.length} refund, ${closest.nearMatches.length} near-match, ${closest.orphanCharges.length} unmatched${closest.truncatedCount > 0 ? ` (+${closest.truncatedCount} not listed)` : ""}.`

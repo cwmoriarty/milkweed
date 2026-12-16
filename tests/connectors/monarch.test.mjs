@@ -505,6 +505,8 @@ test("MonarchClient & monarchRecovery: auto-injects monarchTokenSync.js, formats
   const pillStates = [];
   let retriedArgs = null;
 
+  let fakeNow = Date.now();
+  let totalSleptMs = 0;
   const ctrl = createStatusBannerController({
     browserAPI: mockApiSignedIn,
     monarchClient: mockClientOk,
@@ -515,6 +517,11 @@ test("MonarchClient & monarchRecovery: auto-injects monarchTokenSync.js, formats
     setStatusPill: (_el, label, dot) => pillStates.push({ label, dot }),
     onEnsureMetadata: async () => {},
     onRecheckSessions: async () => {},
+    nowFn: () => fakeNow,
+    sleepFn: async (ms) => {
+      totalSleptMs += ms;
+      fakeNow += ms;
+    },
   });
 
   const shown = ctrl.showRecovery({

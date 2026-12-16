@@ -13,7 +13,7 @@ import getpass
 import os
 import sys
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Optional
 
 from tabulate import tabulate
 
@@ -24,20 +24,22 @@ from milkweed.state_store import ReconciliationStateStore
 from milkweed.engine import ReconciliationEngine
 
 
-def render_comparison_table(matches: List[MatchResult]) -> str:
+def render_comparison_table(matches: List[MatchResult], category_id_to_name: Optional[dict] = None) -> str:
     """Format matched transactions and orders into a structured comparison table."""
     headers = [
         "Bank Date", "Bank Amt", "Account", "Order ID", "Order Date",
         "Order Amt", "Delta", "Match Tier", "Category"
     ]
     rows = []
+    cat_lookup = category_id_to_name or {}
 
     for m in matches:
         order = m.order
         tx_dates = ", ".join(t.date.strftime("%Y-%m-%d") for t in m.transactions)
         tx_amts = ", ".join(f"${t.abs_amount:.2f}" for t in m.transactions)
         accounts = ", ".join(t.account_name or "Card" for t in m.transactions)
-        cat_name = m.updates[0].category_id if m.updates else "N/A"
+        raw_cat = m.updates[0].category_id if m.updates else None
+        cat_name = cat_lookup.get(raw_cat, raw_cat) if raw_cat else "Shopping"
 
         delta_str = f"${m.delta:.2f}" if m.delta > 0 else "$0.00"
 
@@ -47,7 +49,7 @@ def render_comparison_table(matches: List[MatchResult]) -> str:
             accounts,
             order.order_id,
             order.order_date.strftime("%Y-%m-%d"),
-            f"${order.total_amount:.2f}",
+            f"${order.effective_charge_amount:.2f}",
             delta_str,
             m.tier.value.replace("TIER_", ""),
             cat_name or "Shopping",
@@ -90,7 +92,7 @@ def main() -> None:
     token = args.monarch_token or os.environ.get("MONARCH_TOKEN")
     monarch_client = MonarchClient(token=token)
 
-    if not token and not is_dry_run:
+    if not token and (not is_dry_run or args.monarch_email or sys.stdin.isatty()):
         email = args.monarch_email or input("Monarch Money email: ").strip()
         password = getpass.getpass("Monarch Money password: ").strip()
         print("🔐 Authenticating with Monarch Money...")
@@ -126,7 +128,13 @@ def main() -> None:
     print(f"   • Unmatched Retail Transactions: {len(unmatched_txs)}")
 
     if matches:
-        print("\n" + render_comparison_table(matches))
+        cat_map: Dict[str, str] = {}
+        if monarch_client.token:
+            try:
+                cat_map = {c["id"]: c["name"] for c in monarch_client.get_categories() if c.get("id") and c.get("name")}
+            except Exception:
+                pass
+        print("\n" + render_comparison_table(matches, category_id_to_name=cat_map))
         if is_dry_run:
             print("\n💡 To commit these updates to Monarch Money, run with --execute.")
         else:

@@ -94,16 +94,56 @@ export class BaseConnector {
   }
 
   /**
-   * Send a message to an open retailer tab, dynamically injecting `retailerProxy.js`
-   * via `scripting.executeScript` on Chrome/Firefox if the content script is not yet loaded.
+   * Send a message to an open retailer tab with timeout and abort guards, dynamically injecting
+   * `retailerProxy.js` via `scripting.executeScript` on Chrome/Firefox if not yet loaded.
    */
-  async _sendTabMessageWithEnsure(tabId, message, scriptFile = "src/content/retailerProxy.js") {
+  async _sendTabMessageWithEnsure(
+    tabId,
+    message,
+    scriptFile = "src/content/retailerProxy.js",
+    { signal = null, timeoutMs = 25_000 } = {}
+  ) {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.tabs?.sendMessage || !tabId) return null;
+
+    const sendTimed = () =>
+      new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+          return;
+        }
+        let settled = false;
+        const done = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (signal) signal.removeEventListener?.("abort", onAbort);
+          fn(val);
+        };
+        const onAbort = () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          done(reject, err);
+        };
+        const timer = setTimeout(() => {
+          const err = new Error("Retailer tab proxy timed out");
+          err.name = "TimeoutError";
+          done(reject, err);
+        }, timeoutMs);
+        if (signal) signal.addEventListener?.("abort", onAbort, { once: true });
+        Promise.resolve(browserAPI.tabs.sendMessage(tabId, message)).then(
+          res => done(resolve, res),
+          err => done(reject, err)
+        );
+      });
+
     try {
-      const res = await browserAPI.tabs.sendMessage(tabId, message);
+      const res = await sendTimed();
       if (res !== undefined) return res;
     } catch (firstErr) {
+      if (firstErr?.name === "AbortError") throw firstErr;
       if (!browserAPI?.scripting?.executeScript) {
         logDiag("baseConnector:sendMessage", firstErr);
         return null;
@@ -115,8 +155,9 @@ export class BaseConnector {
           target: { tabId },
           files: [scriptFile],
         });
-        return await browserAPI.tabs.sendMessage(tabId, message);
+        return await sendTimed();
       } catch (injectErr) {
+        if (injectErr?.name === "AbortError") throw injectErr;
         logDiag("baseConnector:injectProxy", injectErr);
       }
     }
@@ -125,53 +166,131 @@ export class BaseConnector {
 
   /**
    * Perform an authenticated retailer fetch with automatic fallback to an open retailer tab
-   * via `RETAILER_FETCH_PROXY` when Safari strips `SameSite=Lax` cookies on extension `fetch()`.
+   * via `RETAILER_FETCH_PROXY` when Safari strips `SameSite=Lax` cookies or returns guest/captcha HTML.
    */
-  async _fetchWithTabProxy(url, options = {}, { tabUrlPatterns = null, loginUrlSubstring = null } = {}) {
+  async _fetchWithTabProxy(
+    url,
+    options = {},
+    {
+      tabUrlPatterns = null,
+      loginUrlSubstring = null,
+      isBlockedUrl = null,
+      validateResponse = null,
+      preferTabProxy = false,
+      preferredTabId = null,
+      signal = null,
+      timeoutMs = 20_000,
+    } = {}
+  ) {
     const browserAPI = globalThis.browser || globalThis.chrome;
-    const isLoginRedirect = (candidateUrl) =>
-      Boolean(loginUrlSubstring && String(candidateUrl || "").includes(loginUrlSubstring));
+    const isBlocked = (candidateUrl) => {
+      if (typeof isBlockedUrl === "function" && isBlockedUrl(candidateUrl)) return true;
+      return Boolean(loginUrlSubstring && String(candidateUrl || "").includes(loginUrlSubstring));
+    };
 
-    let lastDirectResp = null;
-    try {
-      const resp = await fetchWithTimeout(url, { credentials: "include", ...options }, 20_000);
-      lastDirectResp = resp;
-      if (resp.ok && !isLoginRedirect(resp.url)) {
-        return resp;
+    const tryTabProxy = async () => {
+      if (!browserAPI?.tabs?.sendMessage) return null;
+      const candidateTabs = [];
+      if (preferredTabId != null) {
+        candidateTabs.push({ id: preferredTabId });
       }
-    } catch (e) { logDiag("baseConnector:110", e); }
+      const queryPatterns = tabUrlPatterns || this.requiredOrigins;
+      if (browserAPI?.tabs?.query && Array.isArray(queryPatterns) && queryPatterns.length > 0) {
+        try {
+          const queried = await browserAPI.tabs.query({ url: queryPatterns });
+          for (const t of queried || []) {
+            if (t?.id && !candidateTabs.some(existing => existing.id === t.id)) {
+              candidateTabs.push(t);
+            }
+          }
+        } catch (e) { logDiag("baseConnector:141", e); }
+      }
 
-    const queryPatterns = tabUrlPatterns || this.requiredOrigins;
-    if (browserAPI?.tabs?.query && browserAPI?.tabs?.sendMessage && Array.isArray(queryPatterns) && queryPatterns.length > 0) {
-      try {
-        const tabs = await browserAPI.tabs.query({ url: queryPatterns });
-        for (const tab of tabs || []) {
-          if (!tab?.id) continue;
-          try {
-            const proxyRes = await this._sendTabMessageWithEnsure(tab.id, {
+      for (const tab of candidateTabs) {
+        if (!tab?.id || isBlocked(tab.url)) continue;
+        try {
+          const proxyRes = await this._sendTabMessageWithEnsure(
+            tab.id,
+            {
               type: "RETAILER_FETCH_PROXY",
               url,
               method: options.method || "GET",
               credentials: options.credentials || undefined,
               headers: options.headers || undefined,
               body: options.body || undefined,
-            });
-            if (proxyRes?.ok && !isLoginRedirect(proxyRes.url) && typeof proxyRes.text === "string") {
-              return {
-                ok: true,
-                status: proxyRes.status || 200,
-                url: proxyRes.url || url,
-                viaTabProxy: true,
-                headers: {
-                  get: (h) => (String(h || "").toLowerCase() === "content-type" ? (proxyRes.contentType || "") : null),
-                },
-                text: async () => proxyRes.text,
-                json: async () => JSON.parse(proxyRes.text),
-              };
+            },
+            "src/content/retailerProxy.js",
+            { signal, timeoutMs: Math.max(timeoutMs, 25_000) }
+          );
+          if (proxyRes?.ok && !isBlocked(proxyRes.url) && typeof proxyRes.text === "string") {
+            const wrapped = {
+              ok: true,
+              status: proxyRes.status || 200,
+              url: proxyRes.url || url,
+              viaTabProxy: true,
+              headers: {
+                get: (h) => (String(h || "").toLowerCase() === "content-type" ? (proxyRes.contentType || "") : null),
+              },
+              text: async () => proxyRes.text,
+              json: async () => JSON.parse(proxyRes.text),
+            };
+            if (typeof validateResponse !== "function" || (await validateResponse(wrapped, proxyRes.text))) {
+              return wrapped;
             }
-          } catch (e) { logDiag("baseConnector:139", e); }
+          }
+        } catch (e) {
+          if (e?.name === "AbortError") throw e;
+          logDiag("baseConnector:139", e);
         }
-      } catch (e) { logDiag("baseConnector:141", e); }
+      }
+      return null;
+    };
+
+    if (preferTabProxy) {
+      const proxiedFirst = await tryTabProxy();
+      if (proxiedFirst) return proxiedFirst;
+    }
+
+    let lastDirectResp = null;
+    try {
+      const fetchOpts = { credentials: "include", ...options };
+      if (signal && !fetchOpts.signal) fetchOpts.signal = signal;
+      const resp = await fetchWithTimeout(url, fetchOpts, timeoutMs);
+      lastDirectResp = resp;
+      if (resp.ok && !isBlocked(resp.url)) {
+        if (typeof validateResponse !== "function") {
+          return resp;
+        }
+        let text = "";
+        let parsedJson = null;
+        if (typeof resp.text === "function") {
+          text = await resp.text();
+        } else if (typeof resp.json === "function") {
+          parsedJson = await resp.json();
+          text = JSON.stringify(parsedJson);
+        }
+        const wrappedDirect = {
+          ok: true,
+          status: resp.status,
+          url: resp.url || url,
+          viaTabProxy: false,
+          headers: resp.headers,
+          text: async () => text,
+          json: async () => (parsedJson !== null ? parsedJson : JSON.parse(text)),
+        };
+        lastDirectResp = wrappedDirect;
+        if (await validateResponse(wrappedDirect, text)) {
+          return wrappedDirect;
+        }
+      }
+    } catch (e) {
+      if (e?.name === "AbortError" && signal?.aborted) throw e;
+      logDiag("baseConnector:110", e);
+    }
+
+    if (!preferTabProxy) {
+      const proxied = await tryTabProxy();
+      if (proxied) return proxied;
     }
 
     return (

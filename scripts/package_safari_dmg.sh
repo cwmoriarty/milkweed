@@ -17,7 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/build/safari"
 DIST_DIR="${REPO_ROOT}/dist"
-VERSION="$(python3 -c 'import json; print(json.load(open("'"${REPO_ROOT}/extension/manifest.json"'"))["version"])')"
+VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "${REPO_ROOT}/extension/manifest.json")"
 VERSIONED_DMG="${DIST_DIR}/Milkweed-Safari-v${VERSION}.dmg"
 VERSIONED_ZIP="${DIST_DIR}/Milkweed-Safari-v${VERSION}.zip"
 
@@ -93,11 +93,13 @@ codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
 
 # 5. Assemble & sign DMG (with /Applications drag-and-drop link)
 mkdir -p "${DIST_DIR}"
-API_KEY_FILE="/tmp/milkweed-asc-key.p8"
-DMG_STAGING="/tmp/milkweed-dmg-stage"
-trap 'rm -f "${API_KEY_FILE}"; rm -rf "${DMG_STAGING}"' EXIT
+umask 077
+SAFE_TMP="$(mktemp -d)"
+API_KEY_FILE="${SAFE_TMP}/milkweed-asc-key.p8"
+DMG_STAGING="${SAFE_TMP}/dmg-stage"
+trap 'rm -rf "${SAFE_TMP}"' EXIT
 
-rm -rf "${DMG_STAGING}" "${VERSIONED_DMG}" "${VERSIONED_ZIP}" "${DIST_DIR}/Milkweed-Safari.dmg" "${DIST_DIR}/Milkweed-Safari.zip"
+rm -rf "${VERSIONED_DMG}" "${VERSIONED_ZIP}" "${DIST_DIR}/Milkweed-Safari.dmg" "${DIST_DIR}/Milkweed-Safari.zip"
 mkdir -p "${DMG_STAGING}"
 cp -R "${APP_BUNDLE}" "${DMG_STAGING}/Milkweed.app"
 ln -s /Applications "${DMG_STAGING}/Applications"
@@ -125,11 +127,13 @@ elif [[ -n "${APP_STORE_CONNECT_KEY_PATH:-}" && -n "${APP_STORE_CONNECT_KEY_ID:-
     --wait
 elif [[ -n "${APP_STORE_CONNECT_API_KEY_P8:-}" && -n "${APP_STORE_CONNECT_KEY_ID:-}" && -n "${APP_STORE_CONNECT_ISSUER_ID:-}" ]]; then
   printf "%b" "${APP_STORE_CONNECT_API_KEY_P8}" > "${API_KEY_FILE}"
+  chmod 600 "${API_KEY_FILE}"
   xcrun notarytool submit "${VERSIONED_DMG}" \
     --key "${API_KEY_FILE}" \
     --key-id "${APP_STORE_CONNECT_KEY_ID}" \
     --issuer "${APP_STORE_CONNECT_ISSUER_ID}" \
     --wait
+  rm -f "${API_KEY_FILE}"
 else
   echo "Error: Set NOTARY_PROFILE or APP_STORE_CONNECT_KEY_PATH / KEY_ID / ISSUER_ID to notarize." >&2
   exit 1

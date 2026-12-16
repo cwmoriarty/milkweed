@@ -12,14 +12,24 @@ const VOID_TAGS = new Set([
 
 function decodeEntities(str) {
   if (!str) return "";
-  return str
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)));
+  return String(str).replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (match, ent) => {
+    const low = ent.toLowerCase();
+    if (low === "amp") return "&";
+    if (low === "lt") return "<";
+    if (low === "gt") return ">";
+    if (low === "quot") return '"';
+    if (low === "apos") return "'";
+    if (low === "nbsp") return " ";
+    if (low.startsWith("#x")) {
+      const cp = parseInt(low.slice(2), 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    if (low.startsWith("#")) {
+      const cp = parseInt(low.slice(1), 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    return match;
+  });
 }
 
 function parseAttributes(attrString) {
@@ -58,12 +68,39 @@ class LiteNode {
     return cls.split(/\s+/).filter(Boolean);
   }
 
+  get body() {
+    return this._bodyOverride !== undefined ? this._bodyOverride : (this.querySelector("body") || this);
+  }
+
+  set body(val) {
+    this._bodyOverride = val;
+  }
+
+  get parentElement() {
+    if (this._parentElementOverride !== undefined) return this._parentElementOverride;
+    return this.parent && this.parent.tagName !== "#document" ? this.parent : null;
+  }
+
+  set parentElement(val) {
+    this._parentElementOverride = val;
+  }
+
+  get previousElementSibling() {
+    const siblings = this.parent?.children;
+    if (!Array.isArray(siblings)) return null;
+    const idx = siblings.indexOf(this);
+    for (let i = idx - 1; i >= 0; i--) {
+      if (siblings[i] && typeof siblings[i] !== "string") return siblings[i];
+    }
+    return null;
+  }
+
   get textContent() {
     let out = this._rawText;
     for (const child of this.children) {
       if (typeof child === "string") {
         out += child;
-      } else {
+      } else if (child.tagName !== "script" && child.tagName !== "style") {
         out += child.textContent;
       }
     }
@@ -179,17 +216,17 @@ export function parseLightweightHtml(html) {
   const root = new LiteNode("#document");
   if (!html) return root;
 
-  // Strip HTML comments; allow `>` inside quoted attribute values (`data-a-state='{"k":"a>b"}'`)
-  const cleaned = String(html).replace(/<!--[\s\S]*?-->/g, "");
-  const tokenRe = /<script\b((?:"[^"]*"|'[^']*'|[^>"'])*)>([\s\S]*?)<\/script>|<style\b((?:"[^"]*"|'[^']*'|[^>"'])*)>([\s\S]*?)<\/style>|<\/([a-zA-Z0-9:-]+)\s*>|<([a-zA-Z0-9:-]+)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>/gi;
+  // Tokenize <script>/<style> BEFORE HTML comments so `<!--` inside JS/JSON strings never deletes subsequent tags like __NEXT_DATA__
+  const src = String(html);
+  const tokenRe = /<script\b((?:"[^"]*"|'[^']*'|[^>"'])*)>([\s\S]*?)<\/script>|<style\b((?:"[^"]*"|'[^']*'|[^>"'])*)>([\s\S]*?)<\/style>|<!--[\s\S]*?-->|<\/([a-zA-Z0-9:-]+)\s*>|<([a-zA-Z0-9:-]+)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>/gi;
 
   let stack = [root];
   let lastIndex = 0;
   let m;
 
-  while ((m = tokenRe.exec(cleaned)) !== null) {
+  while ((m = tokenRe.exec(src)) !== null) {
     if (m.index > lastIndex) {
-      const text = decodeEntities(cleaned.slice(lastIndex, m.index));
+      const text = decodeEntities(src.slice(lastIndex, m.index));
       if (text) stack[stack.length - 1].children.push(text);
     }
     lastIndex = tokenRe.lastIndex;
@@ -224,10 +261,11 @@ export function parseLightweightHtml(html) {
         stack.push(node);
       }
     }
+    // Otherwise HTML comment token matched — skipped cleanly without disturbing script payloads
   }
 
-  if (lastIndex < cleaned.length) {
-    const tail = decodeEntities(cleaned.slice(lastIndex));
+  if (lastIndex < src.length) {
+    const tail = decodeEntities(src.slice(lastIndex));
     if (tail) stack[stack.length - 1].children.push(tail);
   }
 

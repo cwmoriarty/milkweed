@@ -10,14 +10,26 @@ EXT_DIR = ROOT / "extension"
 DIST_DIR = ROOT / "dist"
 
 
+EXCLUDED_REL_PATHS = {
+    "manifest.json",
+    "PRIVACY.md",
+    "README.md",
+    "icons/icon-512.png",
+    "src/utils/monarchEnhancementsLogic.js",
+}
+
+
 def iter_extension_files():
     for path in sorted(EXT_DIR.rglob("*")):
-        if path.is_dir() or path.name.startswith("."):
+        if path.is_dir():
             continue
         rel = path.relative_to(EXT_DIR)
-        if rel == pathlib.Path("manifest.json"):
+        if any(part.startswith(".") for part in rel.parts):
             continue
-        yield path, rel.as_posix()
+        rel_posix = rel.as_posix()
+        if rel_posix in EXCLUDED_REL_PATHS:
+            continue
+        yield path, rel_posix
 
 
 def build_chrome_manifest(base: dict) -> dict:

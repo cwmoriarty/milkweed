@@ -21,7 +21,9 @@ export function populateMatchDrawer(drawerTr, match, index, ctx) {
     match.transactions.length === 1 &&
     match.tier !== "Split Shipment" &&
     match.tier !== "Delivery Tip" &&
+    match.tier !== "Refund Match" &&
     primaryTx &&
+    !primaryTx.isCredit &&
     !primaryTx.hasSplitTransactions;
 
   if (canItemSplit && !Array.isArray(match.itemCategories)) {
@@ -42,6 +44,12 @@ export function populateMatchDrawer(drawerTr, match, index, ctx) {
         match.itemCategories
       )
     : [];
+  const showItemSplits = canItemSplit && previewSplits.length > 1;
+  const splitByItemIndex = new Map();
+  previewSplits.forEach((sp, sIdx) => {
+    const key = typeof sp._itemIndex === "number" ? sp._itemIndex : sIdx;
+    splitByItemIndex.set(key, sp);
+  });
 
   const td = document.createElement("td");
   td.colSpan = 5;
@@ -70,8 +78,8 @@ export function populateMatchDrawer(drawerTr, match, index, ctx) {
       priceSpan.textContent = priceStr;
       rightSpan.appendChild(priceSpan);
 
-      if (canItemSplit) {
-        const splitObj = previewSplits[itemIdx];
+      if (showItemSplits) {
+        const splitObj = splitByItemIndex.get(itemIdx);
         if (splitObj) {
           const splitPill = document.createElement("span");
           splitPill.className = "item-split-pill";
@@ -141,17 +149,21 @@ export function populateMatchDrawer(drawerTr, match, index, ctx) {
       : baseReceiptNote;
   const notePreviewValue = match.customNotes !== null ? match.customNotes : defaultMergedNote;
 
+  const isMultiShipment = Array.isArray(match.updates) && match.updates.length > 1;
   const noteSec = document.createElement("div");
   noteSec.className = "drawer-note-section";
   const noteLabel = document.createElement("label");
   noteLabel.className = "drawer-note-label";
   noteLabel.htmlFor = `note-input-${index}`;
-  noteLabel.textContent = "Monarch note (editable — preserves existing notes):";
+  noteLabel.textContent = isMultiShipment
+    ? "Monarch note (read-only for multi-shipment matches):"
+    : "Monarch note (editable — preserves existing notes):";
   const noteTextarea = document.createElement("textarea");
   noteTextarea.id = `note-input-${index}`;
   noteTextarea.className = "drawer-note-input";
   noteTextarea.rows = 3;
   noteTextarea.dataset.matchIndex = String(index);
+  noteTextarea.readOnly = isMultiShipment;
   noteTextarea.value = notePreviewValue;
   noteSec.append(noteLabel, noteTextarea);
 
@@ -316,10 +328,20 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
     else if (match.tier === "Manual Match") tierTagClass = "type-tag synced";
 
     const fallbackCatId = match.transactions[0]?.categoryId || null;
-    const matchedCat = findMatchingCategory(availableCategories, match.categoryId, fallbackCatId);
+    const preferredCatTarget =
+      match.selectedCategoryId === ""
+        ? null
+        : match.selectedCategoryId || match.categoryId;
+    const matchedCat =
+      preferredCatTarget === null
+        ? null
+        : findMatchingCategory(availableCategories, preferredCatTarget, fallbackCatId);
     if (matchedCat) {
       match.selectedCategoryId = matchedCat.id;
       match.selectedCategoryName = matchedCat.name;
+    } else if (availableCategories.length > 0 && match.selectedCategoryId === undefined) {
+      match.selectedCategoryId = null;
+      match.selectedCategoryName = "";
     }
 
     const order = match.order;
@@ -333,6 +355,9 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
     tr.dataset.index = String(index);
     tr.dataset.search = `${merchantName} ${order.orderId} ${orderDateIso} ${grandTotal ?? ""} ${match.transactions.map(t => t.absAmount).join(" ")} ${order.items.map(i => i.name || i.title).join(" ")} ${matchedCat?.name || match.categoryId}`.toLowerCase();
 
+    const isSyncedRow = match.syncState === "synced" || match.syncState === "split";
+    const isFailedRow = match.syncState === "failed";
+
     // Col 1: Checkbox
     const tdCheck = document.createElement("td");
     tdCheck.className = "th-check";
@@ -341,7 +366,12 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
     cb.className = "match-checkbox";
     cb.dataset.index = String(index);
     cb.dataset.near = isNear ? "1" : "0";
-    cb.checked = !isNear;
+    if (isSyncedRow) {
+      cb.checked = false;
+      cb.disabled = true;
+    } else {
+      cb.checked = typeof match.checked === "boolean" ? match.checked : !isNear;
+    }
     cb.setAttribute("aria-label", `Select match for ${merchantName} order`);
     tdCheck.appendChild(cb);
 
@@ -487,10 +517,26 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       tdOrder.appendChild(nearSpan);
     }
 
-    // Col 4: Match type (Near Match renders an interactive tooltip trigger explaining why exact matching failed)
+    // Col 4: Match type (Synced/Split/Failed states preserved across re-renders; Near Match renders tooltip trigger)
     const tdStatus = document.createElement("td");
     tdStatus.id = `status-cell-${index}`;
-    if (isNear) {
+    if (isSyncedRow && match.transactions[0]) {
+      const badgeSpan = document.createElement("span");
+      badgeSpan.className = "type-tag synced";
+      badgeSpan.textContent = match.syncState === "split" ? "Split" : "Synced";
+      const txUrl = `https://app.monarch.com/transactions?transactionId=${encodeURIComponent(match.transactions[0].id)}`;
+      const viewLink = createExtLink(txUrl, "View ↗", "view-link", "Open in Monarch");
+      tdStatus.append(badgeSpan, document.createTextNode(" "), viewLink);
+    } else if (isFailedRow) {
+      const failBtn = createReasonTooltipTrigger({
+        label: "Failed",
+        className: "type-tag failed",
+        tooltipTitle: "Why sync to Monarch failed",
+        tooltipBody: match.syncError || "Sync to Monarch failed.",
+        ariaLabel: `Failed — why sync failed for order ${order.orderId}`,
+      });
+      tdStatus.appendChild(failBtn);
+    } else if (isNear) {
       const nearDetail =
         match.failureDetails ||
         match.reason ||

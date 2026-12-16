@@ -35,7 +35,7 @@ const CATEGORY_RULES = [
     category: "Auto Maintenance",
     keywords: [
       "wiper", "wiper blade", "motor oil", "synthetic oil", "oil filter",
-      "cabin air filter", "engine air filter", "filter", "spark plug", "car mount",
+      "cabin air filter", "engine air filter", "spark plug", "car mount",
       "dash cam", "headlight", "tire", "tire inflator", "jumper cables", "windshield",
       "car wash", "microfiber"
     ],
@@ -44,7 +44,7 @@ const CATEGORY_RULES = [
     category: "Subscriptions",
     keywords: [
       "subscription", "prime membership", "kindle unlimited", "audible membership",
-      "paramount+", "starz", "max", "mgm+", "icloud", "membership fee"
+      "paramount+", "starz", "hbo max", "max subscription", "mgm+", "icloud", "membership fee"
     ],
   },
   {
@@ -177,7 +177,7 @@ function escapeRegex(str) {
 
 const COMPILED_RULES = CATEGORY_RULES.map(rule => ({
   category: rule.category,
-  patterns: rule.keywords.map(kw => new RegExp(`\\b${escapeRegex(kw)}\\b`, "i")),
+  patterns: rule.keywords.map(kw => new RegExp(`(?<![a-z0-9])${escapeRegex(kw)}(?![a-z0-9])`, "i")),
 }));
 
 /**

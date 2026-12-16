@@ -11,8 +11,11 @@
  */
 
 (function initAmazonSameSiteProxy() {
+  if (globalThis.__milkweedAmazonProxyLoaded) return;
+  globalThis.__milkweedAmazonProxyLoaded = true;
   const browserAPI = globalThis.browser || globalThis.chrome;
   if (!browserAPI?.runtime?.onMessage) return;
+  if (globalThis.location?.origin && globalThis.location.origin !== "https://www.amazon.com") return;
 
   const ORDER_ID_RE = /\b(\d{3}-\d{7}-\d{7}|D\d{2}-\d{7}-\d{7})\b/;
   const ORDER_ID_GLOBAL_RE = /\b(\d{3}-\d{7}-\d{7}|D\d{2}-\d{7}-\d{7})\b/g;
@@ -134,9 +137,10 @@
   }
 
   function extractOrderTotalFromCard(card, cardText) {
+    const TOTAL_LABEL_RE = "\\b(?:Grand\\s+Total|Order\\s+Total|Total(?!\\s+before\\s+tax))\\b";
     const headerText = extractHeaderText(card);
     if (headerText) {
-      const headerLabeled = parseLabeledMoney(headerText, "(?:Total|Order Total|Grand Total)");
+      const headerLabeled = parseLabeledMoney(headerText, TOTAL_LABEL_RE);
       if (headerLabeled !== null) return headerLabeled;
     }
 
@@ -145,7 +149,7 @@
     );
     for (const el of totalNodes || []) {
       const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
-      const labeled = parseLabeledMoney(txt, "(?:Total|Order Total|Grand Total)");
+      const labeled = parseLabeledMoney(txt, TOTAL_LABEL_RE);
       if (labeled !== null) return labeled;
     }
 
@@ -157,7 +161,7 @@
       if (m) return parseFloat(m[1].replace(/,/g, ""));
     }
 
-    return parseLabeledMoney(cardText, "(?:Total|Order Total|Grand Total)");
+    return parseLabeledMoney(cardText, TOTAL_LABEL_RE);
   }
 
   function extractOrdersFromDom(doc) {
@@ -172,7 +176,10 @@
       ".order-card, .js-order-card, [data-component='orderCard'], #orderCard, .order, .a-box-group"
     );
     for (const el of knownCards) {
-      if (ORDER_ID_RE.test(el.textContent || "")) {
+      const txt = el.textContent || "";
+      const allIds = txt.match(ORDER_ID_GLOBAL_RE) || [];
+      const uniqueIds = new Set(allIds);
+      if (uniqueIds.size === 1) {
         seenEls.add(el);
         candidateCards.push(el);
       }
@@ -275,7 +282,7 @@
         const parentEl = link.parentElement || link.parent;
         const itemContainer =
           (typeof link.closest === "function"
-            ? link.closest(".yohtmlc-item, .a-fixed-left-grid, [data-component='purchasedItems']")
+            ? link.closest(".yohtmlc-item, .a-fixed-left-grid")
             : null) ||
           parentEl?.parentElement ||
           parentEl?.parent ||
@@ -408,14 +415,16 @@
     const entries = [];
     const seen = new Set();
 
-    // Strategy 1: classic & modern transaction rows
+    // Strategy 1: classic & modern transaction rows (never match page-level .pmts-portal-component wrapper)
     const rows = doc.querySelectorAll(
-      ".apx-transaction-line-item-container, [data-testid='transaction-row'], .transactions-line-item, .pmts-portal-component"
+      ".apx-transaction-line-item-container, [data-testid='transaction-row'], .transactions-line-item"
     );
     for (const row of rows) {
       const text = (row.textContent || "").replace(/\s+/g, " ").trim();
-      const idMatch = text.match(ORDER_ID_RE);
-      if (!idMatch) continue;
+      const allIds = text.match(ORDER_ID_GLOBAL_RE) || [];
+      const uniqueIds = new Set(allIds);
+      if (uniqueIds.size !== 1) continue;
+      const idMatch = [allIds[0], allIds[0]];
       const amtMatch =
         text.match(/([+-])\s*\$([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})/) ||
         text.match(/\$([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})/);
@@ -486,20 +495,40 @@
 
     try {
       for (let page = 0; page < maxPages; page++) {
-        // Wait for transactions to hydrate on this page
+        // Wait for transactions to hydrate on this page; on page > 0 wait for at least one NEW key
         let pageEntries = [];
         const pollDeadline = Date.now() + 5500;
         while (Date.now() < pollDeadline) {
           await new Promise((r) => setTimeout(r, 250));
-          const iframeDoc = iframe.contentDocument;
+          let iframeDoc = null;
+          let iframeHref = "";
+          try {
+            iframeDoc = iframe.contentDocument;
+            iframeHref = String(iframe.contentWindow?.location?.href || "");
+          } catch (_) {
+            continue;
+          }
           if (!iframeDoc) continue;
-          if (isSigninDoc(String(iframe.contentWindow?.location?.href || ""), iframeDoc, "")) {
+          if (isSigninDoc(iframeHref, iframeDoc, "")) {
             return { ok: false, redirectedToSignin: true, entries: [] };
           }
-          pageEntries = extractPaymentsFromDom(iframeDoc);
-          if (pageEntries.length > 0) {
+          const currentEntries = extractPaymentsFromDom(iframeDoc);
+          const hasFresh =
+            page === 0
+              ? currentEntries.length > 0
+              : currentEntries.some(
+                  (item) =>
+                    !collected.has(
+                      `${item.orderId}|${item.amount}|${item.isRefund}|${item.dateStr || ""}|${item.last4 || ""}`
+                    )
+                );
+          if (hasFresh) {
             await new Promise((r) => setTimeout(r, 150));
-            pageEntries = extractPaymentsFromDom(iframeDoc);
+            try {
+              pageEntries = extractPaymentsFromDom(iframe.contentDocument) || currentEntries;
+            } catch (_) {
+              pageEntries = currentEntries;
+            }
             break;
           }
         }
@@ -509,7 +538,12 @@
         if (cutoffMs > 0 && oldestMs < cutoffMs) break;
 
         // Advance via Next button or infinite-scroll trigger
-        const iframeDoc = iframe.contentDocument;
+        let iframeDoc = null;
+        try {
+          iframeDoc = iframe.contentDocument;
+        } catch (_) {
+          break;
+        }
         if (!iframeDoc) break;
         const nextBtn =
           iframeDoc.querySelector(
@@ -545,6 +579,9 @@
 
   function compactCleanHtml(doc) {
     if (!doc?.body) return "";
+    if (typeof doc.body.cloneNode !== "function") {
+      return String(doc.body.textContent || "");
+    }
     const clone = doc.body.cloneNode(true);
     for (const junk of clone.querySelectorAll("script, style, svg, noscript, iframe, header, nav, footer")) {
       junk.remove?.();
@@ -552,15 +589,64 @@
     return clone.innerHTML || "";
   }
 
+  const ALLOWED_AMAZON_PATH_PREFIXES = [
+    "/your-orders/",
+    "/gp/your-account/order-history",
+    "/gp/your-account/order-details",
+    "/gp/css/summary/print.html",
+    "/gp/digital/",
+    "/cpe/yourpayments/",
+    "/gp/cpc/homepage",
+  ];
+
+  function isAllowedAmazonTargetUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== "https:" || u.hostname !== "www.amazon.com") return false;
+      return ALLOWED_AMAZON_PATH_PREFIXES.some((prefix) => u.pathname.startsWith(prefix));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function extractSafeAmazonEmail(doc) {
+    const visibleText = String(doc?.body?.textContent || "");
+    const matches = visibleText.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi) || [];
+    for (const addr of matches) {
+      const lower = addr.toLowerCase();
+      const domain = lower.split("@")[1] || "";
+      if (/^\d+x\./i.test(domain)) continue;
+      const tld = domain.split(".").pop() || "";
+      if (/^(?:png|jpg|jpeg|gif|webp|svg|ico|avif|css|js|mjs|json|woff2?|ttf|eot|map|mp4|pdf)$/i.test(tld)) continue;
+      if (/@(?:[\w.-]+\.)?(?:amazon\.com|amazonsupport\.com|media-amazon\.com|ssl-images-amazon\.com|kindle\.com|example\.com|w3\.org|schema\.org)$/i.test(lower)) continue;
+      if (/^(?:noreply|no-reply|donotreply)@/.test(lower)) continue;
+      return lower;
+    }
+    return null;
+  }
+
+  function isTrustedExtensionSender(sender) {
+    if (!sender || typeof sender !== "object") return false;
+    if (sender.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
+    const rawUrl = String(sender.url || sender.origin || sender.tab?.url || "");
+    if (rawUrl) {
+      if (/^(?:https?|file|about|data|blob|ftp):/i.test(rawUrl)) return false;
+      const extBase = String(browserAPI.runtime?.getURL?.("") || "");
+      if (extBase && !rawUrl.toLowerCase().startsWith(extBase.toLowerCase())) return false;
+      return true;
+    }
+    if (sender.tab) return false;
+    return true;
+  }
+
   browserAPI.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (sender?.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
-    if (sender?.tab) return false;
+    if (!isTrustedExtensionSender(sender)) return false;
 
     if (message?.type === "AMAZON_PAYMENTS_HYDRATE") {
       const p = hydratePaymentsViaIframe({
         maxPages: Number(message.maxPages) || 12,
         cutoffMs: Number(message.cutoffMs) || 0,
-      });
+      }).catch((err) => ({ ok: false, entries: [], error: err?.message || String(err) }));
       if (typeof globalThis.browser !== "undefined") return p;
       p.then((res) => sendResponse?.(res));
       return true;
@@ -571,9 +657,11 @@
     }
 
     const runFetch = async () => {
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 20_000) : null;
       try {
         const targetUrl = String(message.url || "");
-        if (!targetUrl.startsWith("https://www.amazon.com/")) {
+        if (!isAllowedAmazonTargetUrl(targetUrl)) {
           return { ok: false, status: 400, error: "Invalid Amazon URL" };
         }
 
@@ -581,10 +669,14 @@
         if (method !== "GET" && method !== "POST") {
           return { ok: false, status: 405, error: "Invalid method" };
         }
+        if (method === "POST" && !targetUrl.includes("/cpe/yourpayments/")) {
+          return { ok: false, status: 405, error: "POST only allowed on payments feed" };
+        }
 
         const fetchOpts = {
           method,
           credentials: "include",
+          signal: controller?.signal,
         };
         if (message.headers && typeof message.headers === "object") {
           fetchOpts.headers = message.headers;
@@ -594,6 +686,9 @@
         }
 
         const resp = await fetch(targetUrl, fetchOpts);
+        if (resp.url && !resp.url.startsWith("https://www.amazon.com/")) {
+          return { ok: false, status: resp.status, finalUrl: resp.url, redirectedToSignin: isSigninUrl(resp.url), html: "", parsedOrders: [] };
+        }
         const rawHtml = await resp.text();
         const doc = new DOMParser().parseFromString(rawHtml, "text/html");
         const redirectedToSignin = isSigninDoc(resp.url, doc, rawHtml);
@@ -621,25 +716,29 @@
           explicitZeroOrders = parsedOrders.length === 0 && hasExplicitZeroOrders(doc);
 
           const isFirstPage = !targetUrl.includes("startIndex=") || targetUrl.includes("startIndex=0");
-          const onOrdersTab =
-            globalThis.location?.pathname?.includes("/your-orders") ||
-            globalThis.location?.pathname?.includes("/order-history");
+          const livePath = String(globalThis.location?.pathname || "");
+          const liveSearch = String(globalThis.location?.search || "");
+          const isUnfilteredLiveOrdersList =
+            (livePath === "/your-orders/orders" || livePath === "/gp/your-account/order-history") &&
+            !/[?&](?:search|orderID|orderId|archived|opt=digital|orderFilter=digital|digitalOrders=1)=?/i.test(liveSearch) &&
+            (!liveSearch.includes("startIndex=") || /[?&]startIndex=0(?:&|$)/.test(liveSearch));
+          const onOrdersTab = isUnfilteredLiveOrdersList;
           const yearOf = (u) => {
             const m = String(u || "").match(/(?:timeFilter|orderFilter)=year-(\d{4})/);
             return m ? Number(m[1]) : null;
           };
           const requestedYear = yearOf(targetUrl);
-          const liveYear = yearOf(globalThis.location?.search);
-          const currentYear = new Date().getFullYear();
+          const liveYear = yearOf(liveSearch);
           const isDigitalOnly =
             targetUrl.includes("orderFilter=digital") ||
             targetUrl.includes("opt=digital") ||
             targetUrl.includes("digitalOrders=1");
+          const hasOtherLiveTimeFilter =
+            liveYear === null && /[?&](?:timeFilter|orderFilter)=(?!year-)/i.test(liveSearch);
           const sameYear =
             !isDigitalOnly &&
-            (requestedYear === liveYear ||
-              (requestedYear === null && liveYear === null) ||
-              (liveYear === null && requestedYear === currentYear));
+            !hasOtherLiveTimeFilter &&
+            (requestedYear === liveYear || (requestedYear === null && liveYear === null));
 
           if (parsedOrders.length === 0 && !explicitZeroOrders && isFirstPage && onOrdersTab && sameYear) {
             const liveOrders = extractOrdersFromDom(globalThis.document);
@@ -682,9 +781,7 @@
 
         const cleanHtml = paymentsJsonSnippet + compactCleanHtml(doc);
         const rawOrderIdHits = (rawHtml.match(ORDER_ID_GLOBAL_RE) || []).length;
-        const emailMatch = (rawHtml.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi) || []).find(
-          (addr) => !/@(?:[\w.-]+\.)?(?:amazon\.com|amazonsupport\.com|media-amazon\.com|ssl-images-amazon\.com|kindle\.com|example\.com|w3\.org|schema\.org)$/i.test(addr)
-        ) || null;
+        const accountEmail = targetUrl.includes("/gp/cpc/homepage") ? extractSafeAmazonEmail(doc) : null;
 
         return {
           ok: resp.ok,
@@ -695,7 +792,7 @@
           hydratedViaIframe,
           explicitZeroOrders,
           rawOrderIdHits,
-          accountEmail: emailMatch ? emailMatch.toLowerCase() : null,
+          accountEmail,
           parsedOrders,
           html: cleanHtml,
         };
@@ -703,8 +800,10 @@
         return {
           ok: false,
           status: 0,
-          error: err?.message || String(err),
+          error: err?.name === "AbortError" ? "Amazon proxy fetch timed out" : (err?.message || String(err)),
         };
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
       }
     };
 

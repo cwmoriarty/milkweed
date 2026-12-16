@@ -280,7 +280,7 @@ function parseCostcoDate(rawValue, transactionBarcode = "") {
 }
 
 const COSTCO_AUTH_COOKIE_RE =
-  /^(WC_PERSISTENT|WC_AUTHENTICATION_|WC_USERACTIVITY_|C_WCS_|CS_USER|Logon|costcoAuth|userToken|idToken|jwt_token)/i;
+  /^(WC_AUTHENTICATION_|WC_USERACTIVITY_|C_WCS_|CS_USER|Logon|costcoAuth|userToken|idToken|jwt_token)/i;
 
 export class CostcoConnector extends BaseConnector {
   constructor() {
@@ -294,7 +294,11 @@ export class CostcoConnector extends BaseConnector {
         "costco gas",
         "costco whse",
       ],
-      requiredOrigins: ["*://*.costco.com/*"],
+      requiredOrigins: [
+        "https://www.costco.com/*",
+        "https://ecom-api.costco.com/*",
+        "https://signin.costco.com/*",
+      ],
       supportsReverseLookup: false,
     });
     this.baseUrl = "https://www.costco.com";
@@ -302,6 +306,7 @@ export class CostcoConnector extends BaseConnector {
     this.preferTabProxy = false;
     this._autoProxyTabId = null;
     this._autoProxyTabPromise = null;
+    this._autoTabGen = 0;
     this._lastAuthDiag = null;
   }
 
@@ -326,10 +331,11 @@ export class CostcoConnector extends BaseConnector {
   async _inspectCostcoCookies() {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.cookies?.getAll) {
-      return { hasSessionCookie: false, idToken: null, clientID: null };
+      return { hasSessionCookie: false, hasAutoTabCandidateCookie: false, idToken: null, clientID: null };
     }
 
     let hasSessionCookie = false;
+    let hasAutoTabCandidateCookie = false;
     let idToken = null;
     let clientID = null;
 
@@ -341,8 +347,21 @@ export class CostcoConnector extends BaseConnector {
           const val = String(c?.value || "").trim();
           if (!name || !val) continue;
 
-          if (COSTCO_AUTH_COOKIE_RE.test(name) && val.length >= 6 && val !== "GUEST" && val !== "-1002") {
-            hasSessionCookie = true;
+          const isAnonymousWcsCookie =
+            /^WC_(?:AUTHENTICATION|USERACTIVITY)_-1002$/i.test(name) ||
+            /^C_WCS_CLIENT_ID$/i.test(name);
+          if (
+            !isAnonymousWcsCookie &&
+            val.length >= 6 &&
+            val !== "GUEST" &&
+            val !== "-1002"
+          ) {
+            if (COSTCO_AUTH_COOKIE_RE.test(name)) {
+              hasSessionCookie = true;
+              hasAutoTabCandidateCookie = true;
+            } else if (/^WC_PERSISTENT$/i.test(name)) {
+              hasAutoTabCandidateCookie = true;
+            }
           }
           if (
             !idToken &&
@@ -361,7 +380,7 @@ export class CostcoConnector extends BaseConnector {
       }
     }
 
-    return { hasSessionCookie, idToken, clientID };
+    return { hasSessionCookie, hasAutoTabCandidateCookie, idToken, clientID };
   }
 
   async _ensureAutoProxyTab() {
@@ -369,20 +388,25 @@ export class CostcoConnector extends BaseConnector {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.tabs?.create) return null;
 
+    const myGen = this._autoTabGen;
     this._autoProxyTabPromise = (async () => {
-      const { hasSessionCookie } = await this._inspectCostcoCookies();
-      if (!hasSessionCookie) return null;
+      const { hasSessionCookie, hasAutoTabCandidateCookie } = await this._inspectCostcoCookies();
+      if ((!hasSessionCookie && !hasAutoTabCandidateCookie) || myGen !== this._autoTabGen) return null;
       try {
         const created = await browserAPI.tabs.create({
           url: this.ordersUrl,
           active: false,
         });
         if (!created?.id) return null;
+        if (myGen !== this._autoTabGen) {
+          await browserAPI.tabs.remove?.(created.id).catch(() => {});
+          return null;
+        }
         this._autoProxyTabId = created.id;
 
         if (browserAPI.tabs.get) {
           const deadline = Date.now() + 9500;
-          while (Date.now() < deadline) {
+          while (Date.now() < deadline && myGen === this._autoTabGen) {
             const current = await browserAPI.tabs.get(created.id).catch((e) => {
               logDiag("costcoConnector:pollAutoTab", e);
               return null;
@@ -391,9 +415,17 @@ export class CostcoConnector extends BaseConnector {
             const curUrl = String(current.url || "");
             const onSigninBounce = /signin\.costco\.com|signin-ui\.costco\.com|\/LogonForm/i.test(curUrl);
             if (!onSigninBounce && current.status === "complete") {
+              if (myGen !== this._autoTabGen) {
+                await browserAPI.tabs.remove?.(created.id).catch(() => {});
+                return null;
+              }
               return current;
             }
             await new Promise((r) => setTimeout(r, 200));
+          }
+          if (myGen !== this._autoTabGen) {
+            await browserAPI.tabs.remove?.(created.id).catch(() => {});
+            return null;
           }
           const finalTab = await browserAPI.tabs.get(created.id).catch(() => created);
           return finalTab || created;
@@ -410,6 +442,7 @@ export class CostcoConnector extends BaseConnector {
 
   async cleanupAutoProxyTab() {
     const browserAPI = globalThis.browser || globalThis.chrome;
+    this._autoTabGen += 1;
     const tabId = this._autoProxyTabId;
     this._autoProxyTabId = null;
     this._autoProxyTabPromise = null;
@@ -587,10 +620,12 @@ export class CostcoConnector extends BaseConnector {
         }
       }
     } catch (e) {
+      if (signal?.aborted || e?.name === "AbortError") throw e;
       logDiag("costcoConnector:directGql", e);
     }
 
     if (!this.preferTabProxy) {
+      throwIfAborted(signal);
       const proxied = await this._tryTabGraphqlProxy(headers, bodyStr);
       if (proxied) return proxied;
     }
@@ -767,8 +802,10 @@ export class CostcoConnector extends BaseConnector {
       );
 
     if (items.length === 1 && items[0].unitPrice === null && receiptTotal > 0) {
-      items[0].unitPrice = receiptTotal;
-      items[0].price = receiptTotal;
+      const singleQty = Math.max(1, items[0].quantity || 1);
+      const computedUnit = round2(receiptTotal / singleQty);
+      items[0].unitPrice = computedUnit;
+      items[0].price = computedUnit;
     }
 
     return items;
@@ -872,6 +909,7 @@ export class CostcoConnector extends BaseConnector {
             : null,
           lineItems: items.length > 0 ? items : [new NormalizedItem({ name: "Costco Warehouse Purchase" })],
           rawRef: this.ordersUrl,
+          status: isRefundReceipt ? "REFUND" : "COMPLETED",
         })
       );
     }
@@ -901,9 +939,9 @@ export class CostcoConnector extends BaseConnector {
       { startDate: fmtIsoDate(startDateObj), endDate: fmtIsoDate(endDateObj) },
     ];
     const maxFloor = new Date(endDateObj);
+    maxFloor.setDate(1);
     maxFloor.setFullYear(endDateObj.getFullYear() - 3);
     maxFloor.setMonth(maxFloor.getMonth() - 1);
-    maxFloor.setDate(1);
     if (startDateObj < maxFloor) {
       candidates.push({ startDate: fmtIsoDate(maxFloor), endDate: fmtIsoDate(endDateObj) });
     }

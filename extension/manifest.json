@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Milkweed",
-  "version": "2.3.1",
+  "version": "2.4.0",
   "description": "Reconcile Amazon, Target, Shop Pay, Walmart, and Costco receipts with Monarch Money.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -29,20 +29,24 @@
     "scripting"
   ],
   "host_permissions": [
-    "*://*.amazon.com/*",
-    "*://*.monarch.com/*",
+    "https://www.amazon.com/*",
+    "https://app.monarch.com/*",
     "https://api.monarch.com/*",
-    "*://*.monarchmoney.com/*",
+    "https://app.monarchmoney.com/*",
     "https://api.monarchmoney.com/*"
   ],
   "optional_host_permissions": [
-    "*://*.target.com/*",
-    "*://shop.com/*",
-    "*://*.shop.com/*",
-    "*://shop.app/*",
-    "*://*.shop.app/*",
-    "*://*.walmart.com/*",
-    "*://*.costco.com/*"
+    "https://www.target.com/*",
+    "https://api.target.com/*",
+    "https://gsp.target.com/*",
+    "https://shop.com/*",
+    "https://www.shop.com/*",
+    "https://shop.app/*",
+    "https://pay.shop.app/*",
+    "https://www.walmart.com/*",
+    "https://www.costco.com/*",
+    "https://ecom-api.costco.com/*",
+    "https://signin.costco.com/*"
   ],
   "background": {
     "service_worker": "src/background/serviceWorker.js",
@@ -66,7 +70,8 @@
       ],
       "js": [
         "src/content/monarchTokenSync.js",
-        "src/content/monarchEnhancements.js"
+        "src/content/monarchEnhancements.js",
+        "src/content/monarchRetailSyncPage.js"
       ],
       "run_at": "document_idle"
     },

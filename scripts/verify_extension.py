@@ -119,20 +119,44 @@ def verify():
     else:
         errors.append(f"App HTML not found: {popup_rel}")
     if not action.get("default_popup") and sw_rel:
-        sw_text = open(os.path.join(EXTENSION_DIR, sw_rel), "r", encoding="utf-8").read()
-        if "action?.onClicked" not in sw_text and "action.onClicked" not in sw_text:
-            errors.append("manifest.json omits action.default_popup but serviceWorker.js does not register action.onClicked")
+        sw_full = os.path.join(EXTENSION_DIR, sw_rel)
+        if os.path.isfile(sw_full):
+            with open(sw_full, "r", encoding="utf-8") as sw_fh:
+                sw_text = sw_fh.read()
+            if "action?.onClicked" not in sw_text and "action.onClicked" not in sw_text:
+                errors.append("manifest.json omits action.default_popup but serviceWorker.js does not register action.onClicked")
+
+    # 5b. Check options_ui & web_accessible_resources
+    options_page = manifest.get("options_ui", {}).get("page")
+    if options_page:
+        opt_full = os.path.join(EXTENSION_DIR, options_page)
+        if os.path.isfile(opt_full):
+            print(f"✓ Options UI page: {options_page}")
+        else:
+            errors.append(f"options_ui.page file not found: {options_page}")
+
+    for war in manifest.get("web_accessible_resources", []):
+        for res_rel in war.get("resources", []):
+            res_full = os.path.join(EXTENSION_DIR, res_rel)
+            if os.path.isfile(res_full):
+                print(f"✓ Web Accessible Resource: {res_rel}")
+            else:
+                errors.append(f"web_accessible_resources file not found: {res_rel}")
 
     # 6. Check Host Permissions & Optional Host Permissions
     host_perms = manifest.get("host_permissions", [])
     print(f"✓ Host Permissions: {len(host_perms)} origins authorized")
     for hp in host_perms:
         print(f"  • {hp}")
+        if not hp.startswith("https://") or hp.startswith("https://*."):
+            errors.append(f"Overbroad or non-HTTPS host_permission: {hp}")
 
     opt_perms = manifest.get("optional_host_permissions", [])
     print(f"✓ Optional Host Permissions: {len(opt_perms)} retailer origins declared")
     for op in opt_perms:
         print(f"  • {op}")
+        if not op.startswith("https://") or op.startswith("https://*."):
+            errors.append(f"Overbroad or non-HTTPS optional_host_permission: {op}")
 
     # 7. Check Connectors
     connectors_dir = os.path.join(EXTENSION_DIR, "src", "connectors")

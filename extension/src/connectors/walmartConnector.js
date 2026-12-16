@@ -61,13 +61,14 @@ export class WalmartConnector extends BaseConnector {
         "walmart grocery"
       ],
       requiredOrigins: [
-        "*://*.walmart.com/*"
+        "https://www.walmart.com/*"
       ],
       supportsReverseLookup: true,
     });
     this.baseUrl = "https://www.walmart.com";
     this._autoProxyTabId = null;
     this._autoProxyTabPromise = null;
+    this._autoTabGen = 0;
   }
 
   async _ensureAutoProxyTab() {
@@ -75,20 +76,25 @@ export class WalmartConnector extends BaseConnector {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.tabs?.create) return null;
 
+    const myGen = this._autoTabGen;
     this._autoProxyTabPromise = (async () => {
       const { hasRegisteredCookie } = await this._inspectWalmartAuthCookies();
-      if (!hasRegisteredCookie) return null;
+      if (!hasRegisteredCookie || myGen !== this._autoTabGen) return null;
       try {
         const created = await browserAPI.tabs.create({
           url: `${this.baseUrl}/orders`,
           active: false,
         });
         if (!created?.id) return null;
+        if (myGen !== this._autoTabGen) {
+          await browserAPI.tabs.remove?.(created.id).catch(() => {});
+          return null;
+        }
         this._autoProxyTabId = created.id;
 
         if (browserAPI.tabs.get && created.status !== "complete") {
           const deadline = Date.now() + 6500;
-          while (Date.now() < deadline) {
+          while (Date.now() < deadline && myGen === this._autoTabGen) {
             await new Promise((r) => setTimeout(r, 200));
             const current = await browserAPI.tabs.get(created.id).catch((e) => {
               logDiag("walmartConnector.pollAutoTab", e);
@@ -96,6 +102,10 @@ export class WalmartConnector extends BaseConnector {
             });
             if (!current || current.status === "complete") break;
           }
+        }
+        if (myGen !== this._autoTabGen) {
+          await browserAPI.tabs.remove?.(created.id).catch(() => {});
+          return null;
         }
         return created;
       } catch (e) {
@@ -109,6 +119,7 @@ export class WalmartConnector extends BaseConnector {
 
   async cleanupAutoProxyTab() {
     const browserAPI = globalThis.browser || globalThis.chrome;
+    this._autoTabGen += 1;
     const tabId = this._autoProxyTabId;
     this._autoProxyTabId = null;
     this._autoProxyTabPromise = null;
@@ -220,6 +231,7 @@ export class WalmartConnector extends BaseConnector {
     return Boolean(
       Array.isArray(data.orders) ||
         Array.isArray(data.orderList) ||
+        Array.isArray(data.data?.orderHistoryV2?.orders) ||
         Array.isArray(data.data?.orderHistory?.orders) ||
         Array.isArray(data.data?.purchaseHistory?.orders)
     );
@@ -239,6 +251,7 @@ export class WalmartConnector extends BaseConnector {
       const pageProps = parsed?.props?.pageProps;
       const initialData = pageProps?.initialData;
       const hasOrderArray =
+        Array.isArray(initialData?.data?.orderHistoryV2?.orders) ||
         Array.isArray(initialData?.orderHistory?.orders) ||
         Array.isArray(initialData?.data?.orderHistory?.orders) ||
         Array.isArray(initialData?.data?.purchaseHistory?.orders) ||
@@ -408,6 +421,20 @@ export class WalmartConnector extends BaseConnector {
 
     try {
       throwIfAborted(signal);
+      const isBlockedUrl = (u) => this._isLoginOrBlockedUrl(u);
+      const validateOrdersResp = (wrapped, text) => {
+        const ct = String(wrapped.headers?.get?.("content-type") || "").toLowerCase();
+        const trimmed = String(text || "").trim();
+        if (ct.includes("application/json") || trimmed.startsWith("{")) {
+          try {
+            return this._hasAuthenticatedDataPayload(JSON.parse(trimmed));
+          } catch (_) {
+            return false;
+          }
+        }
+        return this._hasAuthenticatedOrdersHtml(text);
+      };
+
       // 1. Try Walmart Orchestra PurchaseHistory GraphQL / REST endpoint
       const resp = await this._fetchWithTabProxy(
         `${this.baseUrl}/orchestra/cph/graphql/PurchaseHistory`,
@@ -425,7 +452,7 @@ export class WalmartConnector extends BaseConnector {
             variables: { limit: orderLimit },
           }),
         },
-        { loginUrlSubstring: "/account/login" }
+        { loginUrlSubstring: "/account/login", isBlockedUrl, validateResponse: validateOrdersResp, signal }
       );
 
       if (resp.ok && !this._isLoginOrBlockedUrl(resp.url)) {
@@ -444,7 +471,7 @@ export class WalmartConnector extends BaseConnector {
         const fallbackResp = await this._fetchWithTabProxy(
           `${this.baseUrl}/orders`,
           { headers: { "Accept": "application/json, text/html" } },
-          { loginUrlSubstring: "/account/login" }
+          { loginUrlSubstring: "/account/login", isBlockedUrl, validateResponse: validateOrdersResp, signal }
         );
         if (fallbackResp.ok && !this._isLoginOrBlockedUrl(fallbackResp.url)) {
           const ct = fallbackResp.headers?.get?.("content-type") || "";
@@ -467,7 +494,14 @@ export class WalmartConnector extends BaseConnector {
           const tabResp = await this._fetchWithTabProxy(
             `${this.baseUrl}/orders`,
             { headers: { "Accept": "application/json, text/html" } },
-            { loginUrlSubstring: "/account/login" }
+            {
+              loginUrlSubstring: "/account/login",
+              isBlockedUrl,
+              validateResponse: validateOrdersResp,
+              preferTabProxy: true,
+              preferredTabId: autoTab.id,
+              signal,
+            }
           );
           if (tabResp.ok && !this._isLoginOrBlockedUrl(tabResp.url)) {
             const ct = tabResp.headers?.get?.("content-type") || "";
@@ -487,10 +521,19 @@ export class WalmartConnector extends BaseConnector {
         const rawLines = o.items || o.orderLines || o.groups?.flatMap?.(g => g.items || []) || [];
         const items = rawLines.map(li => {
           const relUrl = li.productUrl || li.canonicalUrl || li.productInfo?.canonicalUrl;
+          const qty = Math.max(1, Number(li.quantity) || 1);
+          const directUnit = parseMoney(li.unitPrice ?? li.price, null);
+          const rawLineTotal = parseMoney(li.linePrice ?? li.priceInfo?.linePrice?.value, null);
+          const unitPrice =
+            directUnit !== null
+              ? directUnit
+              : rawLineTotal !== null
+                ? Math.round((rawLineTotal / qty) * 100) / 100
+                : null;
           return new NormalizedItem({
             name: li.productName || li.productInfo?.name || li.name || li.description || "Walmart Item",
-            quantity: li.quantity || 1,
-            unitPrice: parseMoney(li.price ?? li.unitPrice ?? li.linePrice ?? li.priceInfo?.linePrice?.value, 0),
+            quantity: qty,
+            unitPrice,
             itemUrl: relUrl ? (relUrl.startsWith("http") ? relUrl : `${this.baseUrl}${relUrl}`) : undefined,
           });
         });
@@ -527,6 +570,7 @@ export class WalmartConnector extends BaseConnector {
         }));
       }
     } catch (e) {
+      if (signal?.aborted || e?.name === "AbortError") throw e;
       console.warn("Walmart ingestion non-fatal error:", e);
     } finally {
       await this.cleanupAutoProxyTab();

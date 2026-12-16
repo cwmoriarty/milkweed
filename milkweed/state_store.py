@@ -103,7 +103,14 @@ class ReconciliationStateStore:
                     status = OrderMatchStatus.FULLY_MATCHED.value
 
                 items_json = json.dumps([
-                    {"title": i.title, "price": i.price, "quantity": i.quantity, "asin": i.asin}
+                    {
+                        "title": i.title,
+                        "price": i.price,
+                        "quantity": i.quantity,
+                        "asin": i.asin,
+                        "category_hint": i.category_hint,
+                        "item_url": i.item_url,
+                    }
                     for i in o.items
                 ])
                 packages_json = json.dumps([
@@ -111,7 +118,19 @@ class ReconciliationStateStore:
                         "package_id": p.package_id,
                         "subtotal": p.subtotal,
                         "tracking": p.tracking_number,
-                        "items": [{"title": i.title, "price": i.price, "quantity": i.quantity} for i in p.items],
+                        "ship_date": p.ship_date.isoformat() if p.ship_date else None,
+                        "matched_transaction_id": p.matched_transaction_id,
+                        "items": [
+                            {
+                                "title": i.title,
+                                "price": i.price,
+                                "quantity": i.quantity,
+                                "asin": i.asin,
+                                "category_hint": i.category_hint,
+                                "item_url": i.item_url,
+                            }
+                            for i in p.items
+                        ],
                     }
                     for p in o.packages
                 ])
@@ -120,6 +139,10 @@ class ReconciliationStateStore:
                 raw_payload["merchant_name"] = o.merchant_name
                 if o.order_url_override:
                     raw_payload["order_url_override"] = o.order_url_override
+                for field_name in ("gift_card_amount", "net_charged_amount", "tip_amount", "refund_amount", "payment_method"):
+                    val = getattr(o, field_name, None)
+                    if val is not None:
+                        raw_payload[field_name] = val
 
                 conn.execute("""
                 INSERT INTO sync_orders (
@@ -223,11 +246,14 @@ class ReconciliationStateStore:
                 packages = []
                 for p in packages_data:
                     pkg_items = [OrderItem(**i) for i in p.get("items", [])]
+                    ship_date_raw = p.get("ship_date")
                     packages.append(ShipmentPackage(
                         package_id=p["package_id"],
                         items=pkg_items,
                         subtotal=p.get("subtotal", 0.0),
                         tracking_number=p.get("tracking"),
+                        ship_date=datetime.date.fromisoformat(ship_date_raw) if ship_date_raw else None,
+                        matched_transaction_id=p.get("matched_transaction_id"),
                     ))
 
                 raw_payload = json.loads(r["raw_json"] or "{}")
@@ -235,6 +261,11 @@ class ReconciliationStateStore:
                     order_id=r["order_id"],
                     order_date=datetime.date.fromisoformat(r["order_date"]),
                     total_amount=r["total_amount"],
+                    refund_amount=raw_payload.get("refund_amount"),
+                    gift_card_amount=raw_payload.get("gift_card_amount"),
+                    net_charged_amount=raw_payload.get("net_charged_amount"),
+                    tip_amount=raw_payload.get("tip_amount"),
+                    payment_method=raw_payload.get("payment_method"),
                     order_type=OrderType(r["order_type"]),
                     status=OrderMatchStatus(r["status"]),
                     items=items,

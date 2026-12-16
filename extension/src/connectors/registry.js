@@ -17,6 +17,7 @@ function getBrowserAPI() {
 export class ConnectorRegistry {
   constructor() {
     this.connectors = new Map();
+    this.connectorTimeoutMs = null;
 
     // Register 90% coverage heavy-hitting retail platforms
     this.register(new AmazonConnector());
@@ -105,13 +106,43 @@ export class ConnectorRegistry {
   async fetchAllReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
     const active = await this.getActiveConnectors();
     onProgress?.(`Active retail connectors (${active.length}): ${active.map(c => c.displayName).join(", ") || "none"}`);
+    const timeoutMs =
+      typeof this.connectorTimeoutMs === "number" && this.connectorTimeoutMs > 0
+        ? this.connectorTimeoutMs
+        : lookbackDays > 365
+          ? 180_000
+          : 90_000;
+
     const results = await Promise.allSettled(
       active.map(async c => {
         onProgress?.(`${c.displayName}: starting receipt fetch (${lookbackDays}d lookback)...`);
         throwIfAborted(signal);
-        const list = await c.fetchRecentReceipts({ lookbackDays, onProgress, signal });
-        onProgress?.(`${c.displayName}: finished (${Array.isArray(list) ? list.length : 0} receipt(s) in window).`);
-        return list;
+        const childAbort = new AbortController();
+        const onParentAbort = () => childAbort.abort();
+        signal?.addEventListener?.("abort", onParentAbort, { once: true });
+        let timer = null;
+        try {
+          const fetchPromise = c.fetchRecentReceipts({
+            lookbackDays,
+            onProgress,
+            signal: signal || childAbort.signal,
+          });
+          const timeoutPromise = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              childAbort.abort();
+              const err = new Error(`timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s`);
+              err.name = "ConnectorTimeoutError";
+              reject(err);
+            }, timeoutMs);
+            timer?.unref?.();
+          });
+          const list = await Promise.race([fetchPromise, timeoutPromise]);
+          onProgress?.(`${c.displayName}: finished (${Array.isArray(list) ? list.length : 0} receipt(s) in window).`);
+          return list;
+        } finally {
+          if (timer) clearTimeout(timer);
+          signal?.removeEventListener?.("abort", onParentAbort);
+        }
       })
     );
 
@@ -121,13 +152,17 @@ export class ConnectorRegistry {
       const connector = active[index];
       if (res.status === "fulfilled" && Array.isArray(res.value)) {
         allReceipts.push(...res.value);
-        scanCounts[connector.id] = { count: res.value.length, scannedAt: Date.now() };
+        if (!signal?.aborted) {
+          scanCounts[connector.id] = { count: res.value.length, scannedAt: Date.now() };
+        }
       } else if (!isAbortError(res.reason)) {
         onProgress?.(`${connector.displayName}: error — ${res.reason?.message || res.reason}`);
         logDiag(`registry.${connector.id}`, res.reason);
         console.warn(`Connector ${connector.id} failed:`, res.reason);
       }
     });
+
+    throwIfAborted(signal);
 
     try {
       const api = getBrowserAPI();

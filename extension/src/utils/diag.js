@@ -33,6 +33,22 @@ function scheduleFlush() {
 }
 
 /**
+ * Scrub secrets, bearer tokens, JWTs, API keys, and email addresses from diagnostic strings.
+ */
+export function redactDiagMessage(value) {
+  let str = String(value ?? "");
+  if (!str) return "";
+  str = str.replace(/\b(Bearer|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]");
+  str = str.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted-jwt]");
+  str = str.replace(
+    /([?&](?:token|key|api_?key|access_token|id_token|refresh_token|secret|auth|password|session)=)[^&\s"'<>]+/gi,
+    "$1[redacted]"
+  );
+  str = str.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[redacted-email]");
+  return str;
+}
+
+/**
  * Record a caught error.
  * @param {string} scope - Short origin label, e.g. "monarchClient.autoDetectToken"
  * @param {unknown} err - Caught error or message
@@ -43,7 +59,7 @@ export function logDiag(scope, err) {
     pending.push({
       at: new Date().toISOString(),
       scope: String(scope || "unknown"),
-      message: String(err?.message || err || "unknown error").slice(0, 300),
+      message: redactDiagMessage(err?.message || err || "unknown error").slice(0, 300),
     });
     if (pending.length > MAX_ENTRIES) pending.splice(0, pending.length - MAX_ENTRIES);
     scheduleFlush();

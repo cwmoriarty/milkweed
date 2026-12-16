@@ -33,10 +33,8 @@ from milkweed.models import (
 logger = logging.getLogger(__name__)
 
 AMAZON_BASE = "https://www.amazon.com"
-PAYMENTS_FEED_URL = f"{AMAZON_BASE}/cpe/yourpayments/transactions"
 ORDER_HISTORY_URL = f"{AMAZON_BASE}/gp/your-account/order-history"
-ORDER_DETAILS_URL = f"{AMAZON_BASE}/gp/your-account/order-details"
-PRINT_INVOICE_URL = f"{AMAZON_BASE}/gp/css/summary/print.html"
+ORDER_DETAILS_URL = f"{AMAZON_BASE}/your-orders/order-details"
 DEFAULT_COOKIE_PATH = Path.home() / ".milkweed" / "cookies.json"
 
 
@@ -170,15 +168,16 @@ class AmazonClient:
             if "Whole Foods Market" in card_text or "Amazon Fresh" in card_text:
                 return None
 
-            # Extract Order Date
-            order_date = datetime.date.today()
-            date_elem = card.select_one(".order-date-invoice-item, span.a-color-secondary")
+            # Extract Order Date (skip undated cards instead of stamping today)
+            order_date: Optional[datetime.date] = None
             for span in card.select("span"):
                 text = span.get_text().strip()
                 parsed = self._try_parse_date(text)
                 if parsed:
                     order_date = parsed
                     break
+            if order_date is None:
+                return None
 
             # Extract Total Amount
             total_amount = 0.0
@@ -186,13 +185,15 @@ class AmazonClient:
             if price_match:
                 total_amount = float(price_match.group(1).replace(",", ""))
 
-            # Extract Items
+            # Extract Items (filter out empty thumbnail anchor links before counting)
             items: List[OrderItem] = []
+            seen_titles: set[str] = set()
             item_links = card.select('a[href*="/dp/"], a[href*="/gp/product/"]')
             for il in item_links:
                 title = il.get_text().strip()
-                if not title or len(title) < 3:
+                if not title or len(title) < 3 or title in seen_titles:
                     continue
+                seen_titles.add(title)
                 asin = None
                 m_asin = re.search(r"/(?:dp|product)/([A-Z0-9]{10})", il.get("href", ""))
                 if m_asin:
@@ -200,10 +201,12 @@ class AmazonClient:
 
                 items.append(OrderItem(
                     title=title,
-                    price=total_amount if len(item_links) == 1 else 0.0,
+                    price=0.0,
                     quantity=1,
                     asin=asin,
                 ))
+            if len(items) == 1:
+                items[0].price = total_amount
 
             return AmazonOrder(
                 order_id=order_id,
@@ -276,7 +279,7 @@ class AmazonClient:
                 order_link = card.select_one('a[href*="orderID="]')
                 if not order_link:
                     continue
-                m = re.search(r"orderID=(D0[0-9]-[0-9]+-[0-9]+|[0-9]{3}-[0-9]{7}-[0-9]{7})", order_link["href"])
+                m = re.search(r"orderID=(D[0-9]{2}-[0-9]+-[0-9]+|[0-9]{3}-[0-9]{7}-[0-9]{7})", order_link["href"])
                 if not m:
                     continue
                 order_id = m.group(1)
@@ -285,14 +288,14 @@ class AmazonClient:
                 price_match = re.search(r"\$([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})", card_text)
                 total = float(price_match.group(1).replace(",", "")) if price_match else 0.0
 
-                order_date = datetime.date.today()
+                order_date: Optional[datetime.date] = None
                 for s in card.select("span"):
                     parsed = self._try_parse_date(s.get_text().strip())
                     if parsed:
                         order_date = parsed
                         break
 
-                if order_date < earliest_date:
+                if order_date is None or order_date < earliest_date:
                     continue
 
                 # Determine digital title & order type
