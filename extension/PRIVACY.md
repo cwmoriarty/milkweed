@@ -16,12 +16,12 @@ Milkweed ("the Extension") reconciles retail purchase receipts with your own Mon
     - Costco: `https://www.costco.com/*`, `https://ecom-api.costco.com/*`, `https://signin.costco.com/*`
   - Optional Transaction Map tiles & place lookup (disabled by default in Chrome and Firefox until granted; managed through Safari's per-site extension settings in Safari):
     - OpenStreetMap Nominatim (`https://nominatim.openstreetmap.org/*`) — sends only deduplicated merchant/city place search terms when you run Location Search on the Map tab (never account numbers, amounts, dates, or session tokens); results are cached locally on your device.
-    - Street map tiles (`https://tile.openstreetmap.org/*`) — loads OpenStreetMap tile images through the extension background worker.
+    - Map tiles (`https://server.arcgisonline.com/*` and `https://tile.openstreetmap.org/*`) — loads ArcGIS World Imagery, ArcGIS World Street Map, or OpenStreetMap tile images through the extension background worker when Map permissions are granted.
 - **No External Servers or Relays**: Your financial records, purchase history, and session tokens never pass through any developer-operated server, proxy, or external AI service.
 
 ## 2. Local Storage and Authentication
 - **Extension Storage (`storage.local`)**: Stored strictly on your device:
-  - Settings and preferences (lookback window, cent tolerance, enabled connectors, learned category rules, UI toggles).
+  - Settings and preferences (lookback window, cent tolerance, days tolerance, enabled connectors, learned category rules, UI toggles).
   - Your Monarch API token (detected from your signed-in Monarch tab or entered manually) so background scans and the Milkweed tab can authenticate directly with Monarch's API; cleared when you sign out of Monarch.
   - Optional display cache of the signed-in email address and last-scan receipt count per enabled retailer (cleared when a retailer session signs out and excluded from exported debug reports).
   - Temporary scan previews (expired after 30 minutes) and pre-sync rollback snapshots for 1-Click Undo.

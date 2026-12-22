@@ -120,6 +120,7 @@ browserAPI?.runtime?.onInstalled?.addListener(async (details) => {
     await browserAPI.storage.local.set({
       lookback_days: 60,
       tolerance: 0.01,
+      tolerance_days: 14,
       enabled_connectors: ["amazon", "target", "shop_app", "walmart", "costco"],
       auto_sync_tier1: false,
     });
@@ -349,10 +350,13 @@ browserAPI?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
     const safeLookbackDays = Math.max(1, Math.min(1825, Math.round(Number(message.lookbackDays) || 60)));
     const rawTol = Number(message.tolerance);
     const safeTolerance = Number.isFinite(rawTol) ? Math.max(0, Math.min(10, rawTol)) : 0.01;
+    const rawDays = Number(message.toleranceDays);
+    const safeToleranceDays = Number.isFinite(rawDays) ? Math.max(0, Math.min(60, Math.round(rawDays))) : 14;
     const run = () =>
       runBackgroundScan({
         lookbackDays: safeLookbackDays,
         tolerance: safeTolerance,
+        toleranceDays: safeToleranceDays,
       })
         .then(state => ({ ok: true, state }))
         .catch(err => ({
@@ -406,7 +410,7 @@ async function saveScanStateSafely(state, expectedGen = null) {
   }
 }
 
-export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } = {}) {
+export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, toleranceDays = 14 } = {}) {
   if (activeScanPromise) {
     return activeScanPromise;
   }
@@ -414,6 +418,8 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
   const safeLookback = Math.max(1, Math.min(1825, Math.round(Number(lookbackDays) || 60)));
   const rawTol = Number(tolerance);
   const safeTolerance = Number.isFinite(rawTol) ? Math.max(0, Math.min(10, rawTol)) : 0.01;
+  const rawDays = Number(toleranceDays);
+  const safeToleranceDays = Number.isFinite(rawDays) ? Math.max(0, Math.min(60, Math.round(rawDays))) : 14;
 
   const myGen = ++activeScanGeneration;
   const abortController = new AbortController();
@@ -480,7 +486,7 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
   keepaliveTimer?.unref?.();
 
   activeScanPromise = (async () => {
-    appendLog(`Background scan started (lookback: ${safeLookback}d, tolerance: ±$${safeTolerance.toFixed(2)}).`);
+    appendLog(`Background scan started (lookback: ${safeLookback}d, tolerance: ±$${safeTolerance.toFixed(2)}, days: ±${safeToleranceDays}d).`);
     await saveScanStateSafely(
       { inProgress: true, startedAt, lastProgressAt: activeScanLastProgressAt, verboseLog: activeScanLog.slice() },
       myGen
@@ -498,6 +504,7 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
         monarchClient,
         lookbackDays: safeLookback,
         tolerance: safeTolerance,
+        toleranceDays: safeToleranceDays,
         learnedRules: stored?.learned_category_rules || {},
         onProgress: appendLog,
         signal: abortController.signal,
@@ -571,6 +578,7 @@ async function updateBadgeAndMaybeAutoSync() {
       "last_auto_sync_at",
       "lookback_days",
       "tolerance",
+      "tolerance_days",
       "split_mode",
       "custom_tag",
       "learned_category_rules",
@@ -588,6 +596,8 @@ async function updateBadgeAndMaybeAutoSync() {
     const registry = new ConnectorRegistry();
     const lookback = Math.max(1, Math.min(1825, Number(data.lookback_days || 60)));
     const tolerance = Math.max(0, Math.min(10, Number(data.tolerance ?? 0.01)));
+    const rawDays = Number(data.tolerance_days);
+    const autoWindowDays = Number.isFinite(rawDays) ? Math.max(0, Math.min(14, Math.round(rawDays))) : 14;
     const learnedRules = data.learned_category_rules || {};
 
     const receipts = await registry.fetchAllReceipts({ lookbackDays: lookback });
@@ -616,7 +626,7 @@ async function updateBadgeAndMaybeAutoSync() {
     }
 
     // Only auto-apply high-confidence exact (delta <= 0.01) Tier 1 matches
-    const tier1 = matchDirect(receipts, transactions, Math.min(tolerance, 0.01), 14, learnedRules);
+    const tier1 = matchDirect(receipts, transactions, Math.min(tolerance, 0.01), autoWindowDays, learnedRules);
     const highConfidence = tier1.matches.filter(m => m.delta <= 0.01);
     if (highConfidence.length === 0) {
       await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });

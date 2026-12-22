@@ -409,6 +409,7 @@ export function matchDirect(orders, transactions, tolerance = 0.01, windowDays =
           candidates.push({
             tx,
             delta,
+            signedDelta: Math.round((tx.absAmount - tgt.amount) * 100) / 100,
             dayDiff,
             preOrderPenalty,
             exactCardMatch,
@@ -428,7 +429,7 @@ export function matchDirect(orders, transactions, tolerance = 0.01, windowDays =
           a.preOrderPenalty - b.preOrderPenalty ||
           a.dayDiff - b.dayDiff
       );
-      const { tx, delta, tgt } = candidates[0];
+      const { tx, delta, signedDelta, dayDiff, tgt } = candidates[0];
 
       const key = getOrderMatchKey(order);
       matchedOrderIds.add(key);
@@ -448,12 +449,26 @@ export function matchDirect(orders, transactions, tolerance = 0.01, windowDays =
         : null;
       const note = formatReceiptNote(order, order.items, null, null, extraHeader);
 
+      const hasCentDiff = delta >= 0.005;
+      const diffSign = signedDelta >= 0 ? "+" : "-";
+      const dayLabel = dayDiff === 0 ? "same day" : `${dayDiff}d apart`;
+      const varianceReason = hasCentDiff
+        ? `Bank charged $${tx.absAmount.toFixed(2)} vs receipt $${tgt.amount.toFixed(2)} (${diffSign}$${Math.abs(signedDelta).toFixed(2)}, ${dayLabel}). Matched within your tolerance — cents can differ from tax/FX rounding or promo adjustments, or if two separate small purchases happened to be close in price. Check item before applying.`
+        : "";
+      const autoCheckRisky = delta >= 0.02 || (hasCentDiff && dayDiff > 7);
+
       matches.push(
         new MatchResult({
           order,
           transactions: [tx],
           tier: MatchTier.DIRECT_MATCH,
           delta,
+          signedDelta,
+          dayDiff,
+          matchedAmount: tgt.amount,
+          reason: varianceReason,
+          failureDetails: varianceReason,
+          checked: autoCheckRisky ? false : null,
           notes: note,
           categoryId: category,
           updates: [
@@ -909,7 +924,7 @@ const RETAILER_ORDERS_URLS = {
   amazon: { label: "Amazon Orders", url: "https://www.amazon.com/your-orders/orders", domain: "amazon.com" },
   target: { label: "Target Orders", url: "https://www.target.com/orders", domain: "target.com" },
   walmart: { label: "Walmart Orders", url: "https://www.walmart.com/orders", domain: "walmart.com" },
-  costco: { label: "Costco Orders", url: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases", domain: "costco.com" },
+  costco: { label: "Costco Orders", url: "https://www.costco.com/myaccount/#/app/4900eb1f-0c10-4bd9-99c3-c59e6c1ecebf/ordersandpurchases", domain: "costco.com" },
   shop_app: { label: "Shop Pay Orders", url: "https://shop.com/orders", domain: "shop.com" },
 };
 
@@ -1259,7 +1274,7 @@ export function findClosestCandidates(
         tags: Array.isArray(tx.tags) ? [...tx.tags] : [],
         hasSplitTransactions: Boolean(tx.hasSplitTransactions),
         platform: diag.platform || null,
-        monarchUrl: `https://app.monarch.com/transactions?transactionId=${encodeURIComponent(tx.id)}`,
+        monarchUrl: `https://app.monarch.com/transactions/${encodeURIComponent(tx.id)}`,
         storeLabel: diag.storeMeta?.label || null,
         storeUrl: diag.storeMeta?.url || null,
         reason: diag.reason,

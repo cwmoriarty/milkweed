@@ -222,7 +222,7 @@
     target: "https://www.target.com/orders",
     shop_app: "https://shop.com/orders",
     walmart: "https://www.walmart.com/orders",
-    costco: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases",
+    costco: "https://www.costco.com/myaccount/#/app/4900eb1f-0c10-4bd9-99c3-c59e6c1ecebf/ordersandpurchases",
   };
   const DEFAULT_CONNECTOR_LOGOUT_URLS = {
     amazon: "https://www.amazon.com/gp/flex/sign-out.html?path=%2Fgp%2Fyourstore%2Fhome&signIn=1&useRedirectOnSuccess=1&action=sign-out",

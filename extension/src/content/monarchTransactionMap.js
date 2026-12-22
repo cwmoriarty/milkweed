@@ -2151,13 +2151,13 @@
 
     const link = document.createElement("a");
     link.className = "mw-map-tx-link";
-    link.setAttribute("href", `/transactions?transactionId=${encodeURIComponent(tx.id)}`);
+    link.setAttribute("href", `/transactions/${encodeURIComponent(tx.id)}`);
     link.textContent = tx.merchant;
     link.setAttribute("aria-label", `${tx.merchant} ${formatMoney(tx.amount)} on ${tx.date}`);
     link.addEventListener("click", (e) => {
       if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button !== undefined && e.button !== 0)) return;
       e.preventDefault();
-      navigateSpa(`/transactions?transactionId=${encodeURIComponent(tx.id)}`);
+      navigateSpa(`/transactions/${encodeURIComponent(tx.id)}`);
     });
 
     const rightWrap = document.createElement("span");

@@ -230,3 +230,65 @@ test("Issue #2: retailerProxy extracts Costco localStorage/MSAL tokens only on c
   const rejected = await nonCostcoListener({ type: "COSTCO_SESSION_SYNC" }, { id: "milkweed-test" });
   assert.equal(rejected.ok, false);
 });
+
+test("Warehouse modal receipt parser extracts items, multi-qty, coupons, taxes, and normalizes cleanly", () => {
+  const proxyCode = fs.readFileSync(path.join(extSrcDir, "content/retailerProxy.js"), "utf8");
+  const sandbox = {
+    location: { hostname: "www.costco.com", href: "https://www.costco.com/myaccount/" },
+    browser: { runtime: { id: "milkweed-test", onMessage: { addListener: () => {} } } },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(proxyCode, sandbox);
+
+  const rawModalText = [
+    "DANVERS #301",
+    "180 COMMONWEALTH AVE",
+    "DANVERS, MA 01923",
+    "21030100300932610101018",
+    "E 33666 BEEF RIBEYE 59.00 N",
+    "390142 /33666 6.50-",
+    "2 @ 7.49 E 57554 BLUEBERRIES 14.98 N",
+    "E 1901573 BATH MAT 13.99 Y",
+    "SUBTOTAL 81.47",
+    "TAX 0.87",
+    "**** TOTAL 82.34",
+    "10/10/2026 10:18 301 3 93 45",
+    "VISA 82.34",
+  ].join("\n");
+
+  const parsed = sandbox.__milkweedRetailerProxyHelpers.parseCostcoWarehouseReceiptText(rawModalText);
+  assert.equal(parsed.transactionBarcode, "21030100300932610101018");
+  assert.equal(parsed.warehouseName, "DANVERS");
+  assert.equal(parsed.date, "10/10/2026");
+  assert.equal(parsed.subTotal, 81.47);
+  assert.equal(parsed.taxes, 0.87);
+  assert.equal(parsed.orderTotal, 82.34);
+  assert.equal(parsed.tenderArray[0].tenderDescription, "VISA");
+
+  const conn = new CostcoConnector();
+  const [normalized] = conn._normalizeRawOrders([
+    {
+      orderNumber: parsed.transactionBarcode,
+      transactionBarcode: parsed.transactionBarcode,
+      receiptType: "In-Warehouse",
+      orderPlacedDate: parsed.date,
+      orderTotal: parsed.orderTotal,
+      subTotal: parsed.subTotal,
+      taxes: parsed.taxes,
+      itemArray: parsed.itemArray,
+      tenderArray: parsed.tenderArray,
+    },
+  ]);
+
+  assert.equal(normalized.orderId, "21030100300932610101018");
+  assert.equal(normalized.totalAmount, 82.34);
+  assert.equal(normalized.subtotal, 81.47);
+  assert.equal(normalized.tax, 0.87);
+  assert.equal(normalized.lineItems.length, 3);
+  assert.equal(normalized.lineItems[0].name, "BEEF RIBEYE");
+  assert.equal(normalized.lineItems[0].unitPrice, 52.5);
+  assert.equal(normalized.lineItems[1].name, "BLUEBERRIES");
+  assert.equal(normalized.lineItems[1].quantity, 2);
+  assert.equal(normalized.lineItems[2].name, "BATH MAT");
+  assert.equal(normalized.lineItems[2].unitPrice, 13.99);
+});

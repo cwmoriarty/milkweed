@@ -560,7 +560,7 @@ test("retailSyncBridge handles in-page MONARCH_RS_* scan, split preview, manual 
     assert.equal(initRes.allConnectors.length, 5);
     assert.equal(initRes.allConnectors.find((c) => c.id === "amazon")?.enabled, true);
     assert.equal(initRes.allConnectors.find((c) => c.id === "amazon")?.signinUrl, "https://www.amazon.com/your-orders/orders");
-    assert.equal(initRes.allConnectors.find((c) => c.id === "costco")?.signinUrl, "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases");
+    assert.equal(initRes.allConnectors.find((c) => c.id === "costco")?.signinUrl, "https://www.costco.com/myaccount/#/app/4900eb1f-0c10-4bd9-99c3-c59e6c1ecebf/ordersandpurchases");
     assert.equal(initRes.allConnectors.find((c) => c.id === "target")?.enabled, false);
     assert.equal(initRes.categories.length, 3);
     assert.equal(initRes.retailers[0].lastScanCount, 14);

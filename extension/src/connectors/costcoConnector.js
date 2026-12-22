@@ -21,7 +21,7 @@ import {
 const COSTCO_GQL_URL = "https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql";
 const COSTCO_WEB_CLIENT_IDENTIFIER = "481b1aec-aa3b-454b-b81b-48187e28f205";
 const COSTCO_DEFAULT_WCS_CLIENT_ID = "4900eb1f-0c10-4bd9-99c3-c59e6c1ecebf";
-const COSTCO_ORDERS_PAGE_URL = "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases";
+const COSTCO_ORDERS_PAGE_URL = `https://www.costco.com/myaccount/#/app/${COSTCO_DEFAULT_WCS_CLIENT_ID}/ordersandpurchases`;
 const COSTCO_DEFAULT_ECOM_WAREHOUSE = "847";
 
 // Gateway-whitelisted query for full itemized In-Warehouse merchandise receipts
@@ -442,7 +442,7 @@ export class CostcoConnector extends BaseConnector {
             });
             if (!current) break;
             const curUrl = String(current.url || "");
-            const onSigninBounce = /signin\.costco\.com|signin-ui\.costco\.com|\/LogonForm/i.test(curUrl);
+            const onSigninBounce = /signin\.costco\.com|signin-ui\.costco\.com|\/LogonForm|\/OAuthLogonCmd/i.test(curUrl);
             if (!onSigninBounce && current.status === "complete") {
               if (myGen !== this._autoTabGen) {
                 await browserAPI.tabs.remove?.(created.id).catch(() => {});
@@ -541,7 +541,7 @@ export class CostcoConnector extends BaseConnector {
             ? await browserAPI.tabs.get(autoTab.id).catch(() => autoTab)
             : autoTab;
           const liveUrl = String(liveTab?.url || "");
-          if (/signin\.costco\.com|signin-ui\.costco\.com|\/LogonForm/i.test(liveUrl)) {
+          if (/signin\.costco\.com|signin-ui\.costco\.com|\/LogonForm|\/OAuthLogonCmd/i.test(liveUrl)) {
             sawSigninRedirect = true;
             await new Promise((r) => setTimeout(r, 250));
             continue;
@@ -731,6 +731,7 @@ export class CostcoConnector extends BaseConnector {
       if (resolvedEmail) {
         await cacheConnectorEmail(this.id, resolvedEmail);
       }
+      let warehouseGqlBlocked = false;
       if (creds.idToken) {
         return {
           authenticated: true,
@@ -1013,19 +1014,36 @@ export class CostcoConnector extends BaseConnector {
     return out;
   }
 
-  async _scrapeOpenTabOrders(signal = null, onProgress = null) {
-    const tabs = await this._queryCostcoTabs();
-    if (this._autoProxyTabId != null && !tabs.some((t) => t.id === this._autoProxyTabId)) {
+  async _scrapeOpenTabOrders(
+    signal = null,
+    onProgress = null,
+    { lookbackDays = 60, allowAutoTab = false } = {}
+  ) {
+    let tabs = await this._queryCostcoTabs();
+    const hasOrdersTab = tabs.some((t) => /myaccount.*ordersandpurchases/i.test(String(t?.url || "")));
+    if (allowAutoTab && (!tabs.length || !hasOrdersTab)) {
+      const autoTab = await this._ensureAutoProxyTab();
+      if (autoTab?.id) {
+        tabs = await this._queryCostcoTabs();
+        if (!tabs.some((t) => t.id === autoTab.id)) {
+          tabs.unshift(autoTab);
+        }
+      }
+    } else if (this._autoProxyTabId != null && !tabs.some((t) => t.id === this._autoProxyTabId)) {
       tabs.push({ id: this._autoProxyTabId, url: this.ordersUrl });
     }
     const collected = [];
     for (const tab of tabs) {
       throwIfAborted(signal);
       try {
-        const res = await this._sendTabMessageWithEnsure(tab.id, { type: "COSTCO_DOM_SCRAPE" });
+        const res = await this._sendTabMessageWithEnsure(tab.id, {
+          type: "COSTCO_DOM_SCRAPE",
+          lookbackDays,
+          waitForHydration: true,
+        });
         if (res?.diag) {
           onProgress?.(
-            `Costco (DOM tab #${tab.id}): cards=${res.diag.candidateCards ?? 0}, extracted=${res.orders?.length || 0}.`
+            `Costco (DOM tab #${tab.id}): quarters=${res.diag.quartersScanned ?? 1}, cards=${res.diag.candidateCards ?? 0}, warehouseCards=${res.diag.warehouseCards ?? 0}, receiptsParsed=${res.diag.warehouseModalsParsed ?? 0}, extracted=${res.orders?.length || 0}.`
           );
         }
         if (res?.ok && Array.isArray(res.orders) && res.orders.length > 0) {
@@ -1233,6 +1251,7 @@ export class CostcoConnector extends BaseConnector {
         return [];
       }
 
+      let warehouseGqlBlocked = false;
       if (creds.idToken) {
         let headers = this._buildGraphqlHeaders(creds);
 
@@ -1247,6 +1266,10 @@ export class CostcoConnector extends BaseConnector {
             headers = this._buildGraphqlHeaders(creds);
             preloadedDirectWhList = await this._queryListReceiptsRange(headers, start, end, signal);
           }
+        }
+
+        if (testFirstList === null && this._lastGqlDiag?.status === 401) {
+          warehouseGqlBlocked = true;
         }
 
         // 1. Warehouse + Gas Station receipts:
@@ -1469,9 +1492,12 @@ export class CostcoConnector extends BaseConnector {
         }
       }
 
-      // 3. Zero-404 fallback: scrape visible orders from an already-open or helper Costco Orders & Purchases tab
-      if (receiptsById.size === 0) {
-        const domReceipts = await this._scrapeOpenTabOrders(signal, onProgress);
+      // 3. Zero-404 / Kasada-401 fallback: scrape Online + Warehouse ("View Receipt" modal) in orders tab
+      if (receiptsById.size === 0 || (warehouseGqlBlocked && counts.warehouse === 0)) {
+        const domReceipts = await this._scrapeOpenTabOrders(signal, onProgress, {
+          lookbackDays,
+          allowAutoTab: true,
+        });
         addReceipts(domReceipts, "dom");
       }
     } catch (e) {

@@ -427,6 +427,10 @@ export function syncFormControlsFromStorageChanges(changes, controls = {}) {
     const num = Number(changes.tolerance.newValue);
     if (Number.isFinite(num)) controls.toleranceSelect.value = num.toFixed(2);
   }
+  if (changes.tolerance_days?.newValue !== undefined && controls.toleranceDaysSelect) {
+    const days = Math.round(Number(changes.tolerance_days.newValue));
+    if (Number.isFinite(days)) controls.toleranceDaysSelect.value = String(days);
+  }
   if (changes.split_mode?.newValue && controls.splitModeSelect) {
     controls.splitModeSelect.value = String(changes.split_mode.newValue);
   }
@@ -503,7 +507,7 @@ export const RETAILER_SIGNIN_URLS = Object.freeze({
   target: "https://www.target.com/orders",
   shop_app: "https://shop.com/orders",
   walmart: "https://www.walmart.com/orders",
-  costco: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases",
+  costco: "https://www.costco.com/myaccount/#/app/4900eb1f-0c10-4bd9-99c3-c59e6c1ecebf/ordersandpurchases",
 });
 
 export const RETAILER_LOGOUT_URLS = Object.freeze({

@@ -75,6 +75,7 @@ export async function runReconciliationScan({
   monarchClient,
   lookbackDays = 60,
   tolerance = 0.01,
+  toleranceDays = 14,
   learnedRules = {},
   onProgress = null,
   signal = null,
@@ -82,11 +83,12 @@ export async function runReconciliationScan({
   onUntaggedCount = null,
 } = {}) {
   throwIfAborted(signal);
-  // Fetch receipts with a +28d settlement buffer so orders placed just before the lookback window
-  // whose Discover/Amex charges settled inside the window can still match cleanly.
-  const receiptLookbackDays = Math.min(1855, lookbackDays + 28);
+  const safeWindowDays = Math.max(0, Math.min(60, Number.isFinite(Number(toleranceDays)) ? Math.round(Number(toleranceDays)) : 14));
+  // Fetch receipts with a +28d settlement buffer (or +safeWindowDays+14d) so orders placed just before the lookback window
+  // whose charges settled inside the window can still match cleanly.
+  const receiptLookbackDays = Math.min(1855, lookbackDays + Math.max(28, safeWindowDays + 14));
   onProgress?.(
-    `Pipeline: config — monarchWindow=${lookbackDays}d, receiptWindow=${receiptLookbackDays}d, tolerance=±$${Number(tolerance).toFixed(2)}.`
+    `Pipeline: config — monarchWindow=${lookbackDays}d, receiptWindow=${receiptLookbackDays}d, tolerance=±$${Number(tolerance).toFixed(2)}, days=±${safeWindowDays}d.`
   );
   const directReceipts = await registry.fetchAllReceipts({ lookbackDays: receiptLookbackDays, onProgress, signal });
   throwIfAborted(signal);
@@ -166,8 +168,8 @@ export async function runReconciliationScan({
   onProgress?.("Matcher: running Tier 1–4 reconciliation + closest near-match analysis...");
   const matchT0 = Date.now();
 
-  const tier1 = matchDirect(activeReceipts, transactions, tolerance, 14, learnedRules);
-  const tier2 = matchSplitShipments(activeReceipts, transactions, tier1.matchedOrderIds, tier1.matchedTxIds, tolerance, 28, learnedRules);
+  const tier1 = matchDirect(activeReceipts, transactions, tolerance, safeWindowDays, learnedRules);
+  const tier2 = matchSplitShipments(activeReceipts, transactions, tier1.matchedOrderIds, tier1.matchedTxIds, tolerance, Math.max(safeWindowDays, 14), learnedRules);
   const tierTip = matchDeliveryTips(activeReceipts, transactions, tier2.matchedOrderIds, tier2.matchedTxIds, tolerance, tier1.tipConsumedOrderIds, learnedRules);
   const tierRefund = matchRefunds(activeReceipts, transactions, tierTip.matchedOrderIds, tierTip.matchedTxIds, tolerance, learnedRules);
   const matches = [...tier1.matches, ...tier2.matches, ...tierTip.matches, ...tierRefund.matches];
@@ -211,6 +213,7 @@ export async function runReconciliationScan({
     timestamp: Date.now(),
     lookbackDays,
     tolerance,
+    toleranceDays: safeWindowDays,
     receiptCount: receipts.length,
     untaggedTxCount: transactions.length,
     transactionsTruncated: Boolean(monarchClient.lastFetchTruncated),

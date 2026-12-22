@@ -552,7 +552,7 @@ test("Receipt / Order column & Amazon card scraping: preserves scraped orderUrl 
     assert.equal(tdCharge.childNodes[0].childNodes[0].tagName, "A");
     assert.equal(
       tdCharge.childNodes[0].childNodes[0].href,
-      "https://app.monarch.com/transactions?transactionId=tx-mon-42"
+      "https://app.monarch.com/transactions/tx-mon-42"
     );
     assert.equal(tdCharge.childNodes[0].childNodes[0].textContent, "-$9.55 ↗");
     assert.equal(tdCharge.childNodes[0].childNodes[1].textContent, "12-02");
@@ -1093,4 +1093,108 @@ test("Retailer list refactor: defaults all 5 connectors enabled, Check all indet
 
   assert.match(RETAILER_LOGOUT_URLS.amazon, /sign-out\.html/);
   assert.match(RETAILER_SIGNIN_URLS.costco, /ordersandpurchases/);
+  assert.doesNotMatch(RETAILER_SIGNIN_URLS.costco, /\/app\/uga\//);
+});
+
+test("renderMatchesRows: distinguishes Exact Match from Variance (±$X.XX) tooltip & unchecks risky variance by default", () => {
+  const prevDoc = globalThis.document;
+  try {
+    const makeNode = (tag) => {
+      const attrs = new Map();
+      const node = {
+        tagName: String(tag || "").toUpperCase(),
+        className: "",
+        id: "",
+        href: "",
+        type: "",
+        value: "",
+        checked: false,
+        hidden: false,
+        dataset: {},
+        style: {},
+        childNodes: [],
+        _text: "",
+        get textContent() {
+          if (this.childNodes.length === 0) return this._text;
+          return this.childNodes.map(c => c.textContent ?? "").join("");
+        },
+        set textContent(v) {
+          this.childNodes = [];
+          this._text = String(v ?? "");
+        },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+        appendChild(child) {
+          if (child?.tagName === "#FRAGMENT") {
+            this.childNodes.push(...child.childNodes);
+            child.childNodes = [];
+          } else {
+            this.childNodes.push(child);
+          }
+          return child;
+        },
+        append(...nodes) { for (const n of nodes) this.appendChild(n); },
+        replaceChildren(...nodes) { this.childNodes = []; this.append(...nodes); },
+        cloneNode() {
+          const copy = makeNode(tag);
+          copy.className = this.className;
+          copy.childNodes = this.childNodes.map(c => c.cloneNode());
+          return copy;
+        },
+        get options() { return this.childNodes; },
+      };
+      return node;
+    };
+    globalThis.document = {
+      createElement: (tag) => makeNode(tag),
+      createDocumentFragment: () => makeNode("#fragment"),
+      createTextNode: (txt) => ({ tagName: "#TEXT", textContent: String(txt ?? ""), cloneNode() { return { tagName: "#TEXT", textContent: this.textContent }; } }),
+    };
+
+    const tbody = makeNode("tbody");
+    const order = new NormalizedReceipt({
+      sourcePlatform: "amazon",
+      merchantName: "Amazon",
+      orderId: "114-0004080-9999999",
+      orderDate: "2026-12-11",
+      totalAmount: 4.08,
+      lineItems: [new NormalizedItem({ name: "Wood Glue", unitPrice: 3.84 })],
+    });
+    const tx = new Transaction({
+      id: "260035543158464479",
+      date: "2026-12-24",
+      amount: -4.04,
+      merchant: "Amazon",
+    });
+
+    renderMatchesRows(
+      tbody,
+      [
+        {
+          order,
+          transactions: [tx],
+          tier: "Direct Match",
+          delta: 0.04,
+          signedDelta: -0.04,
+          dayDiff: 13,
+          matchedAmount: 4.08,
+          reason: "Bank charged $4.04 vs receipt $4.08 (-$0.04, 13d apart).",
+          categoryId: "Home Improvement",
+          updates: [],
+        },
+      ],
+      { availableCategories: [{ id: "cat-home", name: "Home Improvement" }], categorySelectTemplateRef: { node: null } }
+    );
+
+    const rowTr = tbody.childNodes[0];
+    const [tdCheck, , , , tdStatus] = rowTr.childNodes;
+    assert.equal(tdCheck.childNodes[0].checked, false, "Risky cent-variance match must be unchecked by default");
+    const statusBtn = tdStatus.childNodes[0];
+    assert.equal(statusBtn.tagName, "BUTTON");
+    assert.equal(statusBtn.textContent, "Variance (±$0.04)?");
+    assert.match(statusBtn.dataset.tooltipTitle, /Why it matched despite cent difference/);
+    assert.match(statusBtn.dataset.tooltipBody, /-\$0\.04, 13d apart/);
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });

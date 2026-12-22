@@ -208,6 +208,9 @@ export class MatchResult {
     transactions = [],
     tier,
     delta = 0.0,
+    signedDelta = 0.0,
+    dayDiff = null,
+    matchedAmount = null,
     notes = "",
     categoryId = null,
     updates = [],
@@ -224,6 +227,12 @@ export class MatchResult {
     this.transactions = (transactions || []).map(t => Transaction.fromJSON(t));
     this.tier = tier;
     this.delta = Number(delta);
+    this.signedDelta = Number.isFinite(Number(signedDelta)) ? Number(signedDelta) : 0;
+    this.dayDiff = Number.isFinite(Number(dayDiff)) ? Number(dayDiff) : null;
+    this.matchedAmount =
+      matchedAmount !== null && matchedAmount !== undefined && Number.isFinite(Number(matchedAmount))
+        ? Number(matchedAmount)
+        : null;
     this.notes = notes;
     this.categoryId = categoryId;
     this.reason = reason || "";

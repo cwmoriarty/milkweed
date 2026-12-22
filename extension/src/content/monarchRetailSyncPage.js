@@ -83,6 +83,7 @@
     settings: {
       lookbackDays: 60,
       tolerance: 0.01,
+      toleranceDays: 14,
       splitMode: "split",
       customTag: "",
     },
@@ -1296,6 +1297,7 @@
       const stored = await getter.call(browserAPI.storage.local, [
         "lookback_days",
         "tolerance",
+        "tolerance_days",
         "split_mode",
         "custom_tag",
       ]);
@@ -1309,6 +1311,13 @@
         const t = Number(stored.tolerance);
         if (Number.isFinite(t)) {
           state.settings.tolerance = t;
+          applied = true;
+        }
+      }
+      if (stored.tolerance_days !== undefined) {
+        const d = Math.round(Number(stored.tolerance_days));
+        if (Number.isFinite(d)) {
+          state.settings.toleranceDays = Math.max(0, Math.min(60, d));
           applied = true;
         }
       }
@@ -1387,6 +1396,7 @@
       type: "MONARCH_RS_RUN_SCAN",
       lookbackDays: state.settings.lookbackDays,
       tolerance: state.settings.tolerance,
+      toleranceDays: state.settings.toleranceDays,
       splitMode: state.settings.splitMode,
       customTag: state.settings.customTag,
     });
@@ -2020,6 +2030,27 @@
         }
       ),
       buildLabeledSelect(
+        "mw-rs-tolerance-days",
+        "Days",
+        [
+          { value: "0", label: "Same day" },
+          { value: "3", label: "±3 days" },
+          { value: "7", label: "±7 days" },
+          { value: "14", label: "±14 days" },
+          { value: "30", label: "±30 days" },
+        ],
+        String(state.settings.toleranceDays ?? 14),
+        (val) => {
+          const days = Number.parseInt(val, 10);
+          if (Number.isFinite(days)) {
+            state.settings.toleranceDays = days;
+            try {
+              browserAPI?.storage?.local?.set?.({ tolerance_days: days });
+            } catch (_) {}
+          }
+        }
+      ),
+      buildLabeledSelect(
         "mw-rs-split-mode",
         "Multi-item",
         [
@@ -2420,7 +2451,7 @@
           const isCredit = Boolean(tx?.isCredit || Number(tx?.amount) > 0);
           const signed = `${isCredit ? "+" : "-"}${formatMoney(amt)}`;
           if (tx?.id) {
-            const txHref = `/transactions?transactionId=${encodeURIComponent(tx.id)}`;
+            const txHref = `/transactions/${encodeURIComponent(tx.id)}`;
             const link = document.createElement("a");
             link.className = "mw-rs-charge-link";
             link.setAttribute("href", txHref);
@@ -2553,7 +2584,7 @@
           const pill = document.createElement("span");
           pill.className = "mw-rs-tier-tag is-synced";
           pill.textContent = match.syncState === "split" ? "Split" : "Synced";
-          const txHref = `/transactions?transactionId=${encodeURIComponent(match.transactions[0].id)}`;
+          const txHref = `/transactions/${encodeURIComponent(match.transactions[0].id)}`;
           const viewA = document.createElement("a");
           viewA.className = "mw-rs-charge-link";
           viewA.style.marginInlineStart = "6px";
@@ -2572,9 +2603,12 @@
           pill.title = match.syncError || "Sync failed";
           tdStatus.appendChild(pill);
         } else {
+          const isDirectVar = match.tier === "Direct Match" && Number(match.delta || 0) >= 0.005;
           const pill = document.createElement("span");
-          pill.className = `mw-rs-tier-tag${isNear ? " is-warn" : match.tier === "Manual Match" ? " is-synced" : ""}`;
-          pill.textContent = match.tier || "Direct Match";
+          pill.className = `mw-rs-tier-tag${isNear || isDirectVar ? " is-warn" : match.tier === "Manual Match" ? " is-synced" : ""}`;
+          pill.textContent = isDirectVar
+            ? `Variance (±$${Number(match.delta).toFixed(2)})`
+            : (match.tier || "Direct Match");
           if (match.failureDetails || match.reason) {
             pill.title = match.failureDetails || match.reason;
           }
@@ -2730,7 +2764,7 @@
           btns.appendChild(ignoreBtn);
 
           if (ch.id) {
-            const txHref = `/transactions?transactionId=${encodeURIComponent(ch.id)}`;
+            const txHref = `/transactions/${encodeURIComponent(ch.id)}`;
             const viewLink = document.createElement("a");
             viewLink.className = "mw-rs-charge-link";
             viewLink.setAttribute("href", txHref);
@@ -2798,7 +2832,7 @@
 
       if (reconciledEntry && reconciledEntry.primaryTransactionId) {
         domReconciledRows += 1;
-        const txHref = `/transactions?transactionId=${encodeURIComponent(reconciledEntry.primaryTransactionId)}`;
+        const txHref = `/transactions/${encodeURIComponent(reconciledEntry.primaryTransactionId)}`;
         const stateKey = `synced:${reconciledEntry.primaryTransactionId}`;
         let badge = rowEl.querySelector?.(`[${RETAIL_SYNC_ROW_ATTR}="1"]`) || null;
         if (!badge || badge.tagName !== "A") {
@@ -2965,7 +2999,7 @@
       head.append(headLeft, pill);
       nodes.push(head);
 
-      const txHref = `/transactions?transactionId=${encodeURIComponent(reconciledEntry.primaryTransactionId)}`;
+      const txHref = `/transactions/${encodeURIComponent(reconciledEntry.primaryTransactionId)}`;
       const link = document.createElement("a");
       link.className = "mw-rs-charge-link";
       link.setAttribute("href", txHref);
@@ -3274,6 +3308,11 @@
     if (changes.tolerance?.newValue !== undefined) {
       const t = Number(changes.tolerance.newValue);
       if (Number.isFinite(t)) state.settings.tolerance = t;
+      touched = true;
+    }
+    if (changes.tolerance_days?.newValue !== undefined) {
+      const d = Math.round(Number(changes.tolerance_days.newValue));
+      if (Number.isFinite(d)) state.settings.toleranceDays = d;
       touched = true;
     }
     if (changes.split_mode?.newValue) {

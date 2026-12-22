@@ -83,6 +83,7 @@ const tokenInput = document.getElementById("monarch-token-input");
 const saveTokenBtn = document.getElementById("save-token-btn");
 const lookbackSelect = document.getElementById("lookback-days");
 const toleranceSelect = document.getElementById("tolerance-cents");
+const toleranceDaysSelect = document.getElementById("tolerance-days");
 const customTagSelect = document.getElementById("custom-tag-select");
 const splitModeSelect = document.getElementById("split-mode-select");
 const autoSyncToggle = document.getElementById("auto-sync-toggle");
@@ -460,6 +461,7 @@ async function initSettings() {
     "monarch_token",
     "lookback_days",
     "tolerance",
+    "tolerance_days",
     "split_mode",
     "custom_tag",
     "enabled_connectors",
@@ -487,6 +489,7 @@ async function initSettings() {
 
   if (data.lookback_days !== undefined) lookbackSelect.value = String(data.lookback_days);
   if (data.tolerance !== undefined) toleranceSelect.value = Number(data.tolerance).toFixed(2);
+  if (data.tolerance_days !== undefined && toleranceDaysSelect) toleranceDaysSelect.value = String(data.tolerance_days);
   if (data.split_mode) splitModeSelect.value = data.split_mode;
   if (autoSyncToggle) autoSyncToggle.checked = Boolean(data.auto_sync_tier1);
   if (debugModeToggle) {
@@ -804,13 +807,15 @@ async function restoreCachedScanIfFresh() {
     ) {
       const currentLookback = parseInt(lookbackSelect?.value || "60", 10);
       const currentTolerance = parseFloat(toleranceSelect?.value || "0.01");
+      const currentDays = parseInt(toleranceDaysSelect?.value || "14", 10);
       if (state.cacheTruncated) {
         statusMessageEl.textContent = "Previous scan had too many results to cache. Click Scan receipts to refresh.";
         return;
       }
       if (
         (state.lookbackDays && Number(state.lookbackDays) !== currentLookback) ||
-        (state.tolerance !== undefined && Math.abs(Number(state.tolerance) - currentTolerance) > 1e-6)
+        (state.tolerance !== undefined && Math.abs(Number(state.tolerance) - currentTolerance) > 1e-6) ||
+        (state.toleranceDays !== undefined && Number(state.toleranceDays) !== currentDays)
       ) {
         statusMessageEl.textContent = "Settings changed since last scan. Click Scan receipts to refresh.";
         return;
@@ -1014,6 +1019,9 @@ function setupEventListeners() {
   toleranceSelect.addEventListener("change", async (e) => {
     await browserAPI.storage.local.set({ tolerance: parseFloat(e.target.value) });
   });
+  toleranceDaysSelect?.addEventListener("change", async (e) => {
+    await browserAPI.storage.local.set({ tolerance_days: parseInt(e.target.value, 10) });
+  });
 
   customTagSelect.addEventListener("change", async (e) => {
     await browserAPI.storage.local.set({ custom_tag: e.target.value });
@@ -1072,6 +1080,7 @@ function setupEventListeners() {
     const syncResult = syncFormControlsFromStorageChanges(changes, {
       lookbackSelect,
       toleranceSelect,
+      toleranceDaysSelect,
       splitModeSelect,
       autoSyncToggle,
       customTagSelect,
@@ -1216,13 +1225,14 @@ function setupEventListeners() {
   });
 }
 
-async function runVerbosePopupScan(lookback, tolerance, onProgress, verboseLog = []) {
+async function runVerbosePopupScan(lookback, tolerance, toleranceDays, onProgress, verboseLog = []) {
   popupScanAbort = new AbortController();
   const result = await runReconciliationScan({
     registry,
     monarchClient,
     lookbackDays: lookback,
     tolerance,
+    toleranceDays,
     learnedRules: learnedCategoryRules,
     onProgress,
     signal: popupScanAbort.signal,
@@ -1529,9 +1539,10 @@ async function handleScan() {
     }
     const lookback = parseInt(lookbackSelect.value, 10);
     const tolerance = parseFloat(toleranceSelect.value);
+    const toleranceDays = toleranceDaysSelect ? parseInt(toleranceDaysSelect.value, 10) : 14;
     const lookbackLabel = lookbackSelect.options[lookbackSelect.selectedIndex]?.text || `${lookback}d`;
     const tolLabel = toleranceSelect.options[toleranceSelect.selectedIndex]?.text || `±$${tolerance.toFixed(2)}`;
-    appendLog(`Scan started (lookback: ${lookbackLabel}, tolerance: ${tolLabel}).`);
+    appendLog(`Scan started (lookback: ${lookbackLabel}, tolerance: ${tolLabel}, days: ±${toleranceDays}d).`);
 
     if (availableCategories.length === 0) {
       appendLog("Monarch: loading household categories & tags...");
@@ -1562,6 +1573,7 @@ async function handleScan() {
         type: "RUN_SCAN",
         lookbackDays: lookback,
         tolerance,
+        toleranceDays,
       });
     } catch (_) {
       bgRes = null;
@@ -1615,7 +1627,7 @@ async function handleScan() {
         return;
       }
 
-      const fallbackResult = await runVerbosePopupScan(lookback, tolerance, appendLog, verboseLog);
+      const fallbackResult = await runVerbosePopupScan(lookback, tolerance, toleranceDays, appendLog, verboseLog);
       if (runId !== activeScanRunId) return;
       state = fallbackResult.state;
       exactMatches = fallbackResult.matches;

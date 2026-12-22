@@ -322,9 +322,10 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
 
   matches.forEach((match, index) => {
     const isNear = match.tier === "Near Match";
+    const isDirectVariance = match.tier === "Direct Match" && Number(match.delta || 0) >= 0.005;
     let tierTagClass = "type-tag";
     if (match.tier === "Split Shipment") tierTagClass = "type-tag split";
-    else if (match.tier === "Refund Match" || match.tier === "Delivery Tip" || isNear) tierTagClass = "type-tag refund";
+    else if (match.tier === "Refund Match" || match.tier === "Delivery Tip" || isNear || isDirectVariance) tierTagClass = "type-tag refund";
     else if (match.tier === "Manual Match") tierTagClass = "type-tag synced";
 
     const fallbackCatId = match.transactions[0]?.categoryId || null;
@@ -370,7 +371,8 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       cb.checked = false;
       cb.disabled = true;
     } else {
-      cb.checked = typeof match.checked === "boolean" ? match.checked : !isNear;
+      const riskyVariance = isDirectVariance && (Number(match.delta) >= 0.02 || Number(match.dayDiff) > 7);
+      cb.checked = typeof match.checked === "boolean" ? match.checked : (!isNear && !riskyVariance);
     }
     cb.setAttribute("aria-label", `Select match for ${merchantName} order`);
     tdCheck.appendChild(cb);
@@ -385,7 +387,7 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       if (t.id) {
         entryDiv.appendChild(
           createExtLink(
-            `https://app.monarch.com/transactions?transactionId=${encodeURIComponent(t.id)}`,
+            `https://app.monarch.com/transactions/${encodeURIComponent(t.id)}`,
             `${signedPrice} ↗`,
             "charge-amount charge-link",
             "Open transaction in Monarch"
@@ -530,7 +532,7 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       const badgeSpan = document.createElement("span");
       badgeSpan.className = "type-tag synced";
       badgeSpan.textContent = match.syncState === "split" ? "Split" : "Synced";
-      const txUrl = `https://app.monarch.com/transactions?transactionId=${encodeURIComponent(match.transactions[0].id)}`;
+      const txUrl = `https://app.monarch.com/transactions/${encodeURIComponent(match.transactions[0].id)}`;
       const viewLink = createExtLink(txUrl, "View ↗", "view-link", "Open in Monarch");
       tdStatus.append(badgeSpan, document.createTextNode(" "), viewLink);
     } else if (isFailedRow) {
@@ -555,6 +557,22 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
         ariaLabel: `${match.tier} — why exact match failed for order ${order.orderId}`,
       });
       tdStatus.appendChild(nearBadgeBtn);
+    } else if (isDirectVariance) {
+      const deltaNum = Number(match.delta || 0);
+      const txAmt = match.transactions?.[0]?.absAmount;
+      const recAmt = match.matchedAmount ?? grandTotal;
+      const fallbackExplain =
+        txAmt != null && recAmt != null
+          ? `Bank charged $${Number(txAmt).toFixed(2)} vs receipt $${Number(recAmt).toFixed(2)} (${(match.signedDelta ?? (txAmt - recAmt)) >= 0 ? "+" : "-"}$${deltaNum.toFixed(2)}). Matched within tolerance — verify item before applying.`
+          : `Amount differs by ±$${deltaNum.toFixed(2)} within your tolerance. Verify item before applying.`;
+      const varBtn = createReasonTooltipTrigger({
+        label: `Variance (±$${deltaNum.toFixed(2)})`,
+        className: tierTagClass,
+        tooltipTitle: "Why it matched despite cent difference",
+        tooltipBody: match.failureDetails || match.reason || fallbackExplain,
+        ariaLabel: `Variance match (±$${deltaNum.toFixed(2)}) for order ${order.orderId} — view reason`,
+      });
+      tdStatus.appendChild(varBtn);
     } else {
       const tagSpan = document.createElement("span");
       tagSpan.className = tierTagClass;

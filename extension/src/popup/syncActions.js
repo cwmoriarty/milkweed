@@ -200,7 +200,7 @@ export async function executeApplyMatches(ctx, { paced = false, skipConfirm = fa
         const statusCell = document.getElementById(`status-cell-${idx}`);
         if (statusCell && match.transactions[0]) {
           const splitLabel = rowSplitApplied ? "Split" : "Synced";
-          const txUrl = `https://app.monarch.com/transactions?transactionId=${encodeURIComponent(match.transactions[0].id)}`;
+          const txUrl = `https://app.monarch.com/transactions/${encodeURIComponent(match.transactions[0].id)}`;
           const badgeSpan = document.createElement("span");
           badgeSpan.className = "type-tag synced";
           badgeSpan.textContent = splitLabel;

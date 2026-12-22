@@ -3075,7 +3075,7 @@ test("Retail Sync (/transactions/retail-sync): deep in-page workspace, responsiv
   const syncedLink = rowSynced.querySelector('[data-milkweed-retail-row="1"]');
   assert.ok(syncedLink);
   assert.equal(syncedLink.tagName, "A");
-  assert.equal(syncedLink.getAttribute("href"), "/transactions?transactionId=tx-monarch-8899");
+  assert.equal(syncedLink.getAttribute("href"), "/transactions/tx-monarch-8899");
   assert.ok(
     String(syncedLink.getAttribute("aria-label") || "").startsWith(syncedLink.textContent),
     "aria-label must begin with visible link text (WCAG 2.5.3 Label in Name)"
@@ -3133,7 +3133,7 @@ test("Retail Sync (/transactions/retail-sync): deep in-page workspace, responsiv
   assert.ok(sentMessages.some((m) => m.type === "MONARCH_RS_APPLY_MATCHES"));
   const nowSyncedTargetLink = rowUnmatched.querySelector('[data-milkweed-retail-row="1"]');
   assert.equal(nowSyncedTargetLink.tagName, "A");
-  assert.equal(nowSyncedTargetLink.getAttribute("href"), "/transactions?transactionId=tx-target-3115");
+  assert.equal(nowSyncedTargetLink.getAttribute("href"), "/transactions/tx-target-3115");
   assert.match(ctx.document.getElementById("milkweed-retail-drawer-card").textContent, /Reconciled by Milkweed/);
 
   const undoBtn = bar.querySelector(".mw-rs-undo-btn");
@@ -3145,11 +3145,11 @@ test("Retail Sync (/transactions/retail-sync): deep in-page workspace, responsiv
   await new Promise((r) => setTimeout(r, 20));
   assert.ok(sentMessages.some((m) => m.type === "MONARCH_RS_UNDO_LAST"));
 
-  // 7. Clicking "Milkweed · View charge ↗" navigates SPA to /transactions?transactionId=... and injects "Retail Sync" subnav link
+  // 7. Clicking "Milkweed · View charge ↗" navigates SPA to /transactions/<id> and injects "Retail Sync" subnav link
   pageHeading.textContent = "Transactions";
   const clickEvt = syncedLink.click();
   assert.equal(clickEvt.stopped, true);
-  assert.equal(pushedUrl, "/transactions?transactionId=tx-monarch-8899");
+  assert.equal(pushedUrl, "/transactions/tx-monarch-8899");
   assert.equal(docEl.getAttribute("data-milkweed-retail-sync-active"), null);
   assert.equal(ctx.document.getElementById("milkweed-retail-sync-bar"), null);
 
@@ -3489,7 +3489,7 @@ test("Milkweed icon mounts right next to Monarch butterfly logo and replaces 'In
   let connectorsState = [
     { id: "amazon", displayName: "Amazon", enabled: true, signinUrl: "https://www.amazon.com/your-orders/orders" },
     { id: "target", displayName: "Target & Target Circle", enabled: false, signinUrl: "https://www.target.com/orders" },
-    { id: "costco", displayName: "Costco Wholesale", enabled: false, signinUrl: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases" },
+    { id: "costco", displayName: "Costco Wholesale", enabled: false, signinUrl: "https://www.costco.com/myaccount/#/app/4900eb1f-0c10-4bd9-99c3-c59e6c1ecebf/ordersandpurchases" },
   ];
   let getStateCount = 0;
   let mockIgnoredCount = 2;
@@ -3682,7 +3682,7 @@ test("Milkweed icon mounts right next to Monarch butterfly logo and replaces 'In
   assert.match(configPage.textContent, /Check all/);
   assert.doesNotMatch(configPage.textContent, /Open ↗/);
   assert.ok(
-    configPage.querySelector('a[href="https://www.costco.com/myaccount/#/app/uga/ordersandpurchases"]'),
+    configPage.querySelector('a[href="https://www.costco.com/myaccount/#/app/4900eb1f-0c10-4bd9-99c3-c59e6c1ecebf/ordersandpurchases"]'),
     "Costco name link must use current SPA orders URL"
   );
   assert.ok(

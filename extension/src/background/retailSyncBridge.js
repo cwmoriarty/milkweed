@@ -24,7 +24,7 @@ const RETAILER_SIGNIN_URLS = Object.freeze({
   target: "https://www.target.com/orders",
   shop_app: "https://shop.com/orders",
   walmart: "https://www.walmart.com/orders",
-  costco: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases",
+  costco: "https://www.costco.com/myaccount/#/app/4900eb1f-0c10-4bd9-99c3-c59e6c1ecebf/ordersandpurchases",
 });
 
 const RETAILER_LOGOUT_URLS = Object.freeze({
@@ -370,6 +370,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
         "monarch_token",
         "lookback_days",
         "tolerance",
+        "tolerance_days",
         "split_mode",
         "custom_tag",
         "auto_sync_tier1",
@@ -384,6 +385,9 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     const settings = {
       lookbackDays: Math.max(1, Math.min(1825, Number(stored.lookback_days || 60))),
       tolerance: Number.isFinite(Number(stored.tolerance)) ? Number(stored.tolerance) : 0.01,
+      toleranceDays: Number.isFinite(Number(stored.tolerance_days))
+        ? Math.max(0, Math.min(60, Math.round(Number(stored.tolerance_days))))
+        : 14,
       splitMode: String(stored.split_mode || "split"),
       customTag: stored.custom_tag ? String(stored.custom_tag) : "",
       autoSyncTier1: Boolean(stored.auto_sync_tier1),
@@ -597,11 +601,14 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     const lookbackDays = Math.max(1, Math.min(1825, Math.round(Number(message.lookbackDays) || 60)));
     const rawTol = Number(message.tolerance);
     const tolerance = Number.isFinite(rawTol) ? Math.max(0, Math.min(10, rawTol)) : 0.01;
+    const rawDays = Number(message.toleranceDays);
+    const toleranceDays = Number.isFinite(rawDays) ? Math.max(0, Math.min(60, Math.round(rawDays))) : 14;
     const splitMode = message.splitMode === "single" ? "single" : "split";
 
     const patch = {
       lookback_days: lookbackDays,
       tolerance,
+      tolerance_days: toleranceDays,
       split_mode: splitMode,
     };
     if (typeof message.customTag === "string") {
@@ -614,7 +621,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     }
 
     try {
-      const rawState = await runBackgroundScan({ lookbackDays, tolerance });
+      const rawState = await runBackgroundScan({ lookbackDays, tolerance, toleranceDays });
       if (rawState?.cancelled) {
         return { ok: true, cancelled: true };
       }

@@ -273,3 +273,34 @@ test("findClosestCandidates: surfaces closest near-match receipts and 0-receipt 
   assert.equal(orphanCharges[0].storeUrl, "https://www.target.com/orders");
   assert.match(orphanCharges[0].reason, /0 Target Orders receipts loaded/);
 });
+
+test("matchDirect: enforces configurable windowDays and flags cent-variance matches unchecked with justification", () => {
+  const glueOrder = new NormalizedReceipt({
+    sourcePlatform: "amazon",
+    merchantName: "Amazon",
+    orderId: "114-0004080-1234567",
+    orderDate: "2026-12-11",
+    totalAmount: 4.08,
+    lineItems: [new NormalizedItem({ name: "Elmer's Wood Glue", unitPrice: 3.84 })],
+  });
+  const butterTx = new Transaction({
+    id: "260035543158464479",
+    date: "2026-12-24",
+    amount: -4.04,
+    merchant: "Amazon.com",
+  });
+
+  // Strict 7-day window prevents a 13-day-apart coincidence
+  const strict = matchDirect([glueOrder], [butterTx], 0.05, 7);
+  assert.equal(strict.matches.length, 0);
+
+  // Wider 14-day window surfaces it as a Variance match, unchecked by default with explanation
+  const wide = matchDirect([glueOrder], [butterTx], 0.05, 14);
+  assert.equal(wide.matches.length, 1);
+  assert.equal(wide.matches[0].tier, "Direct Match");
+  assert.equal(Math.round(wide.matches[0].delta * 100), 4);
+  assert.equal(wide.matches[0].signedDelta, -0.04);
+  assert.equal(wide.matches[0].dayDiff, 13);
+  assert.equal(wide.matches[0].checked, false);
+  assert.match(wide.matches[0].reason, /-\$0\.04, 13d apart/);
+});

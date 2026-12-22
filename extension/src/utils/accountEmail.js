@@ -19,6 +19,7 @@ const IGNORED_EMAIL_DOMAINS = new Set([
   "kindle.com",
   "target.com",
   "walmart.com",
+  "wal-mart.com",
   "costco.com",
   "shopify.com",
   "shop.app",
