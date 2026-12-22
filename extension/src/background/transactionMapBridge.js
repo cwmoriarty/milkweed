@@ -396,7 +396,10 @@ export async function handleMonarchMapMessage(message, deps = {}) {
     const x = Number.parseInt(message?.x, 10);
     const y = Number.parseInt(message?.y, 10);
     const style = message?.style === "light" ? "light" : "dark";
-    const reqProvider = message?.provider === "esri" || message?.provider === "esri-sat" ? message.provider : "osm";
+    const reqProvider =
+      message?.provider === "esri" || message?.provider === "esri-sat" || message?.provider === "esri-street"
+        ? message.provider
+        : "osm";
     if (!Number.isInteger(z) || z < 0 || z > 18) {
       return { ok: false, error: "Invalid zoom level" };
     }
@@ -415,9 +418,9 @@ export async function handleMonarchMapMessage(message, deps = {}) {
     const esriService =
       reqProvider === "esri-sat"
         ? "World_Imagery"
-        : style === "dark"
-          ? "Canvas/World_Dark_Gray_Base"
-          : "World_Street_Map";
+        : reqProvider === "esri-street" || style !== "dark"
+          ? "World_Street_Map"
+          : "Canvas/World_Dark_Gray_Base";
     const buildTileUrl = (prov) =>
       prov === "osm"
         ? `https://tile.openstreetmap.org/${z}/${x}/${y}.png`

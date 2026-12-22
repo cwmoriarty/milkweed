@@ -7,7 +7,7 @@ import { MAP_EXTERNAL_ORIGINS } from "./helpers.js";
 import { logDiag } from "../utils/diag.js";
 
 const TILE = 256;
-const MIN_ZOOM = 1.6;
+const MIN_ZOOM = 1;
 const MAX_ZOOM = 17;
 const MAX_ACTIVE_TILES = 16;
 
@@ -23,8 +23,8 @@ export const RANGES = [
 
 export const PROVIDERS = [
   ["esri", "ArcGIS Map"],
+  ["esri-street", "Street Map"],
   ["esri-sat", "Satellite"],
-  ["osm", "OpenStreetMap"],
   ["vector", "Vector only"],
 ];
 
@@ -163,10 +163,41 @@ function directTileUrl(provider, style, z, x, y) {
   const service =
     provider === "esri-sat"
       ? "World_Imagery"
-      : style === "dark"
-        ? "Canvas/World_Dark_Gray_Base"
-        : "World_Street_Map";
+      : provider === "esri-street" || style !== "dark"
+        ? "World_Street_Map"
+        : "Canvas/World_Dark_Gray_Base";
   return `https://server.arcgisonline.com/ArcGIS/rest/services/${service}/MapServer/tile/${z}/${y}/${x}`;
+}
+
+export function computeFitView(places, width = 800, height = 500) {
+  const pts = Array.isArray(places) ? places.filter((p) => Number.isFinite(p?.lat) && Number.isFinite(p?.lng)) : [];
+  if (pts.length === 0) return null;
+  const w = Math.max(240, Number(width) || 800);
+  const h = Math.max(240, Number(height) || 500);
+  let minLat = 90, maxLat = -90, minLng = 180, maxLng = -180;
+  for (const p of pts) {
+    minLat = Math.min(minLat, p.lat);
+    maxLat = Math.max(maxLat, p.lat);
+    minLng = Math.min(minLng, p.lng);
+    maxLng = Math.max(maxLng, p.lng);
+  }
+  if (Math.abs(maxLat - minLat) < 1e-4 && Math.abs(maxLng - minLng) < 1e-4) {
+    return { lat: maxLat, lng: maxLng, zoom: 11 };
+  }
+  let z = MIN_ZOOM;
+  for (let t = 13; t >= MIN_ZOOM; t -= 0.25) {
+    const a = toWorld(maxLat, minLng, t);
+    const b = toWorld(minLat, maxLng, t);
+    if (Math.abs(b.x - a.x) <= w * 0.8 && Math.abs(b.y - a.y) <= h * 0.8) {
+      z = t;
+      break;
+    }
+  }
+  const zoom = Math.max(MIN_ZOOM, z);
+  const a = toWorld(maxLat, minLng, zoom);
+  const b = toWorld(minLat, maxLng, zoom);
+  const c = fromWorld((a.x + b.x) / 2, (a.y + b.y) / 2, zoom);
+  return { lat: c.lat, lng: c.lng, zoom };
 }
 
 export function groupPurchasePlaces(transactions) {
@@ -202,6 +233,8 @@ export function createMapsView({ browserAPI, mountEl }) {
     sortMode: "spend_desc",
     loading: false,
     loaded: false,
+    loadedDaysBack: null,
+    pendingReload: false,
     rawPlaces: [],
     places: [],
     selectedKey: null,
@@ -289,33 +322,12 @@ export function createMapsView({ browserAPI, mountEl }) {
   }
 
   function fit() {
-    const pts = state.places;
-    if (pts.length === 0) return;
     const rect = canvas?.getBoundingClientRect?.() || { width: 800, height: 500 };
-    const w = Math.max(240, rect.width || 800);
-    const h = Math.max(240, rect.height || 500);
-    let minLat = 90, maxLat = -90, minLng = 180, maxLng = -180;
-    for (const p of pts) {
-      minLat = Math.min(minLat, p.lat);
-      maxLat = Math.max(maxLat, p.lat);
-      minLng = Math.min(minLng, p.lng);
-      maxLng = Math.max(maxLng, p.lng);
-    }
-    let z = 12;
-    for (let t = 13; t >= 2; t -= 0.5) {
-      const a = toWorld(maxLat, minLng, t);
-      const b = toWorld(minLat, maxLng, t);
-      if (Math.abs(b.x - a.x) <= w * 0.8 && Math.abs(b.y - a.y) <= h * 0.8) {
-        z = t;
-        break;
-      }
-    }
-    state.zoom = Math.max(MIN_ZOOM, z);
-    const a = toWorld(maxLat, minLng, state.zoom);
-    const b = toWorld(minLat, maxLng, state.zoom);
-    const c = fromWorld((a.x + b.x) / 2, (a.y + b.y) / 2, state.zoom);
-    state.lat = c.lat;
-    state.lng = c.lng;
+    const fitted = computeFitView(state.places, rect.width, rect.height);
+    if (!fitted) return;
+    state.zoom = fitted.zoom;
+    state.lat = fitted.lat;
+    state.lng = fitted.lng;
   }
 
   function requestTile(z, x, y, style, provider) {
@@ -856,14 +868,24 @@ export function createMapsView({ browserAPI, mountEl }) {
   }
 
   async function load({ force = false } = {}) {
-    if (state.loading) return;
+    if (state.loading) {
+      state.pendingReload = true;
+      return;
+    }
     state.loading = true;
+    state.pendingReload = false;
     setStatus("Loading…");
     renderList();
-    const daysParam = state.daysBack === "all" ? "all" : Number.parseInt(state.daysBack, 10) || 365;
+    const targetDays = String(state.daysBack);
+    const daysParam = targetDays === "all" ? "all" : Number.parseInt(targetDays, 10) || 365;
     const res = await send({ type: "MONARCH_MAP_FETCH_TRANSACTIONS", daysBack: daysParam, forceRefresh: force });
     state.loading = false;
     state.loaded = true;
+    state.loadedDaysBack = targetDays;
+    if (state.pendingReload || String(state.daysBack) !== targetDays) {
+      state.pendingReload = false;
+      return load({ force });
+    }
     if (!res?.ok) {
       state.rawPlaces = [];
       state.places = [];

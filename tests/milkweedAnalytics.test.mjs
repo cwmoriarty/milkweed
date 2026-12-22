@@ -609,11 +609,23 @@ test("Maps tab supports 5 years / All time ranges and rotates sort through dista
     nextMapSortMode,
     sortPurchasePlaces,
     haversineMiles,
+    computeFitView,
   } = await import("../extension/src/popup/mapsView.js");
 
   assert.ok(RANGES.some(([v, l]) => v === "1825" && l === "5 years"));
   assert.ok(RANGES.some(([v, l]) => v === "all" && l === "All time"));
   assert.equal(PROVIDERS[0][0], "esri");
+  assert.ok(PROVIDERS.some(([v, l]) => v === "esri-street" && l === "Street Map"));
+
+  const fittedGlobal = computeFitView(
+    [
+      { lat: 37.7749, lng: -122.4194 },
+      { lat: 48.8566, lng: 2.3522 },
+    ],
+    426,
+    715
+  );
+  assert.ok(fittedGlobal.zoom < 3, `Transatlantic fit must zoom out instead of clamping to 12 (got ${fittedGlobal.zoom})`);
 
   // Full 6-mode rotation wraps cleanly back around
   const expectedOrder = ["distance_asc", "distance_desc", "count_desc", "count_asc", "spend_desc", "spend_asc"];
