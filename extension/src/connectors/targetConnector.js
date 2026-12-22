@@ -572,18 +572,45 @@ export class TargetConnector extends BaseConnector {
         await this._inspectTargetAuthCookies();
       if (hasMemberCookie || hasRefreshableSession) {
         let email = cookieEmail || (await getCachedConnectorEmail(this.id));
+        const probeUrl = `${TARGET_API_BASE}/post_orders/v1/orders/history?page_number=1&page_size=1&order_purchase_type=ONLINE`;
+        let probe = null;
+        try {
+          probe = await this._fetchTargetApiJson(probeUrl, { allowAutoTab: false });
+        } catch (e) {
+          logDiag("targetConnector.authProbe", e);
+        }
+        const probeStatus = Number(probe?.status || 0);
+        const probeRevoked =
+          !probe?.ok &&
+          (probeStatus === 401 || probeStatus === 403) &&
+          !hasRefreshableSession &&
+          (probe?.via === "tabProxy" || (await this._queryTargetTabs()).length > 0);
+        if (probeRevoked) {
+          await cacheConnectorEmail(this.id, null);
+          return {
+            authenticated: false,
+            authStrength: "verified",
+            reason: "Session expired — sign in to Target",
+          };
+        }
         if (!email) {
           email = await this._fetchTargetProfileEmail({ allowAutoTab: Boolean(allowEmailTabLookup) });
         }
-        if (!email) {
-          const probeUrl = `${TARGET_API_BASE}/post_orders/v1/orders/history?page_number=1&page_size=1&order_purchase_type=ONLINE`;
-          const probe = await this._fetchTargetApiJson(probeUrl, { allowAutoTab: Boolean(allowEmailTabLookup) });
+        if (!email && probe?.ok) {
           const firstOrder = (probe?.data?.orders || probe?.data?.order_summaries || [])[0];
           email = normalizeAccountEmail(firstOrder?.guest_email || firstOrder?.email || probe?.data?.guest_email);
         }
+        if (!email && allowEmailTabLookup && !probe?.ok) {
+          const retryProbe = await this._fetchTargetApiJson(probeUrl, { allowAutoTab: true });
+          const firstOrder = (retryProbe?.data?.orders || retryProbe?.data?.order_summaries || [])[0];
+          email = normalizeAccountEmail(firstOrder?.guest_email || firstOrder?.email || retryProbe?.data?.guest_email);
+        }
         if (email) await cacheConnectorEmail(this.id, email);
+        const verified = Boolean(probe?.ok);
         return {
           authenticated: true,
+          authStrength: verified ? "verified" : "cookie",
+          ...(!verified ? { warning: "Cookie present (live check unavailable)" } : {}),
           email: email || undefined,
           userIdentifier: email || "Target Circle Session",
         };

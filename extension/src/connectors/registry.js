@@ -154,6 +154,7 @@ export class ConnectorRegistry {
 
     const allReceipts = [];
     const scanCounts = {};
+    const warnings = [];
     results.forEach((res, index) => {
       const connector = active[index];
       if (res.status === "fulfilled" && Array.isArray(res.value)) {
@@ -161,12 +162,18 @@ export class ConnectorRegistry {
         if (!signal?.aborted) {
           scanCounts[connector.id] = { count: res.value.length, scannedAt: Date.now() };
         }
+        if (Array.isArray(connector.lastFetchWarnings) && connector.lastFetchWarnings.length > 0) {
+          warnings.push(...connector.lastFetchWarnings);
+        }
       } else if (!isAbortError(res.reason)) {
-        onProgress?.(`${connector.displayName}: error — ${res.reason?.message || res.reason}`);
+        const msg = `${connector.displayName}: error — ${res.reason?.message || res.reason}`;
+        warnings.push(msg);
+        onProgress?.(msg);
         logDiag(`registry.${connector.id}`, res.reason);
         console.warn(`Connector ${connector.id} failed:`, res.reason);
       }
     });
+    this.lastFetchWarnings = warnings;
 
     throwIfAborted(signal);
 

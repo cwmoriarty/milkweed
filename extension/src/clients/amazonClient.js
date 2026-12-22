@@ -502,15 +502,20 @@ export class AmazonClient {
           allowIframeHydration: false,
         });
         if (proxied?.ok) {
+          this.lastAuthStrength = "verified";
           this.lastAccountEmail = proxied.accountEmail || findEmailInText(proxied.html || "") || this.lastAccountEmail || null;
           return true;
         }
-        if (proxied?.redirectedToSignin) return false;
+        if (proxied?.redirectedToSignin) {
+          this.lastAuthStrength = "verified";
+          return false;
+        }
       }
 
       // 2. Check authenticated Amazon session cookies (at-main / sess-at-main) so Safari reports
       //    Connected accurately even when no amazon.com tab is currently open
       if (await this._hasAuthenticatedCookies()) {
+        this.lastAuthStrength = "cookie";
         return true;
       }
 
@@ -519,6 +524,7 @@ export class AmazonClient {
         allowAutoTab: false,
         allowIframeHydration: false,
       });
+      this.lastAuthStrength = "verified";
       return Boolean(res.ok);
     } catch (e) {
       logDiag("amazonClient.checkAuthStatus", e);
@@ -606,7 +612,8 @@ export class AmazonClient {
     };
 
     // 1. Fetch Physical Orders across relevant years with parallel batch pagination
-    const maxPagesPerYear = lookbackDays >= 365 ? 60 : lookbackDays >= 90 ? 15 : 8;
+    this.lastFetchWarnings = [];
+    const maxPagesPerYear = lookbackDays >= 365 ? 100 : lookbackDays >= 90 ? 25 : 8;
     try {
       for (const year of years) {
         throwIfAborted(signal);
@@ -673,6 +680,11 @@ export class AmazonClient {
             }
           }
           if (stopYear || lastNonEmptyIdx < batchResults.length - 1) break;
+        }
+        if (nextPage >= maxPagesPerYear) {
+          const warnMsg = `Amazon ${year}: reached ${maxPagesPerYear}-page cap (${maxPagesPerYear * 10} order cards); older ${year} orders may be missing.`;
+          this.lastFetchWarnings.push(warnMsg);
+          onProgress?.(warnMsg);
         }
       }
     } finally {
@@ -905,7 +917,7 @@ export class AmazonClient {
       const paymentsUrl = `${this.baseUrl}/cpe/yourpayments/transactions`;
       const cutoff = new Date();
       cutoff.setDate(cutoff.getDate() - (lookbackDays + 14));
-      const maxPages = lookbackDays >= 1095 ? 30 : lookbackDays >= 365 ? 18 : 6;
+      const maxPages = lookbackDays >= 1095 ? 50 : lookbackDays >= 365 ? 25 : 6;
 
       const collected = new Map();
       const mergeEntries = (list) => {

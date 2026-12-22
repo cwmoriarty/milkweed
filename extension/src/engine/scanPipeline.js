@@ -208,6 +208,22 @@ export async function runReconciliationScan({
     `Result: ${tier1.matches.length} direct, ${tier2.matches.length} split, ${tierTip.matches.length} tip, ${tierRefund.matches.length} refund, ${closest.nearMatches.length} near-match, ${closest.orphanCharges.length} unmatched${closest.truncatedCount > 0 ? ` (+${closest.truncatedCount} not listed)` : ""}.`
   );
 
+  const warnings = [];
+  if (Array.isArray(registry?.lastFetchWarnings)) {
+    warnings.push(...registry.lastFetchWarnings);
+  }
+  if (monarchClient.lastFetchTruncated) {
+    const cap = monarchClient.lastFetchMeta?.cap;
+    warnings.push(
+      cap
+        ? `Monarch stopped at ${cap.toLocaleString()} transactions; narrow lookback to inspect older charges.`
+        : "Monarch transaction fetch was truncated; narrow lookback to inspect older charges."
+    );
+  }
+  if (warnings.length > 0) {
+    onProgress?.(`Warnings (${warnings.length}): ${warnings.join(" | ")}`);
+  }
+
   const state = {
     inProgress: false,
     timestamp: Date.now(),
@@ -217,6 +233,7 @@ export async function runReconciliationScan({
     receiptCount: receipts.length,
     untaggedTxCount: transactions.length,
     transactionsTruncated: Boolean(monarchClient.lastFetchTruncated),
+    warnings,
     counts: {
       direct: tier1.matches.length,
       split: tier2.matches.length,

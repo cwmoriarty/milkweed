@@ -54,6 +54,8 @@ export class AmazonConnector extends BaseConnector {
       }
       return {
         authenticated: true,
+        authStrength: this.client.lastAuthStrength || "cookie",
+        ...(this.client.lastAuthStrength === "cookie" ? { warning: "Cookie present (live check skipped without open tab)" } : {}),
         email: email || undefined,
         userIdentifier: email || "Amazon Session",
       };
@@ -73,11 +75,15 @@ export class AmazonConnector extends BaseConnector {
   }
 
   async _fetchRecentReceiptsInner({ lookbackDays = 60, onProgress = null, signal = null }) {
+    this.lastFetchWarnings = [];
     const [ordersRes, paymentsRes] = await Promise.allSettled([
       this.client.fetchRecentOrders({ lookbackDays, onProgress, signal }),
       this.client.fetchPaymentsFeed({ lookbackDays, onProgress, signal }),
     ]);
     throwIfAborted(signal);
+    if (Array.isArray(this.client.lastFetchWarnings) && this.client.lastFetchWarnings.length > 0) {
+      this.lastFetchWarnings.push(...this.client.lastFetchWarnings);
+    }
 
     // Capture and cache signed-in Amazon email once per session while helper/open tab is active
     try {
@@ -160,7 +166,7 @@ export class AmazonConnector extends BaseConnector {
 
     // Lazily enrich multi-item or missing-price orders via Amazon's printable order summary
     const invoiceCap = lookbackDays >= 1825 ? 400 : lookbackDays >= 1095 ? 250 : lookbackDays >= 365 ? 120 : 40;
-    const needsInvoice = inWindowOrders
+    const allNeedsInvoice = inWindowOrders
       .filter(
         o =>
           o.orderId &&
@@ -177,8 +183,14 @@ export class AmazonConnector extends BaseConnector {
         const aNoItems = !a.items || a.items.length === 0 ? 0 : 1;
         const bNoItems = !b.items || b.items.length === 0 ? 0 : 1;
         return aNoItems - bNoItems;
-      })
-      .slice(0, invoiceCap);
+      });
+    const needsInvoice = allNeedsInvoice.slice(0, invoiceCap);
+    if (allNeedsInvoice.length > invoiceCap) {
+      const skipCount = allNeedsInvoice.length - invoiceCap;
+      const invWarn = `Amazon: invoice enrichment capped at ${invoiceCap} of ${allNeedsInvoice.length} multi-item orders (${skipCount} using order-card totals).`;
+      this.lastFetchWarnings.push(invWarn);
+      onProgress?.(invWarn);
+    }
 
     const invoiceByOrderId = new Map();
     if (needsInvoice.length > 0) {

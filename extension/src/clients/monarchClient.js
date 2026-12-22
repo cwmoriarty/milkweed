@@ -31,6 +31,7 @@ import {
   pinpointGraphQLErrors,
   isTransientHttpStatus,
   formatCompactCount,
+  resolveMonarchTransactionCap,
   computeMinimalSearchRoots,
   mergeReceiptNoteWithExisting,
   throwIfMutationErrors,
@@ -865,8 +866,7 @@ export class MonarchClient {
     const startDate = formatLocalIsoDate(start);
     const endDate = formatLocalIsoDate(end);
     const pageSize = 200;
-    const maxTransactions =
-      daysBack > 1095 ? 25000 : daysBack > 365 ? 15000 : daysBack > 90 ? 6000 : MAX_TRANSACTIONS_TO_SCAN;
+    const maxTransactions = resolveMonarchTransactionCap(daysBack, MAX_TRANSACTIONS_TO_SCAN);
 
     let ignoredSet = new Set();
     if (ignoredTxIds instanceof Set) {
@@ -949,7 +949,8 @@ export class MonarchClient {
     if (!cachedWin && Array.isArray(allResults)) {
       this._txWindowCache.set(cacheKey, { rows: allResults, truncated });
     }
-    onProgress?.(`Monarch: fetched ${Array.isArray(allResults) ? allResults.length : 0} transaction(s) in window.`);
+    this.lastFetchMeta = { fetched: Array.isArray(allResults) ? allResults.length : 0, cap: maxTransactions, truncated, startDate, endDate };
+    onProgress?.(`Monarch: fetched ${this.lastFetchMeta.fetched} transaction(s) in window.`);
     if (truncated) {
       this.lastFetchTruncated = true;
       onProgress?.(`Warning: stopped at ${maxTransactions.toLocaleString()} Monarch transactions; older charges in this window were not checked.`);

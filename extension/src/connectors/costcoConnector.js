@@ -10,6 +10,7 @@
 import { BaseConnector } from "./baseConnector.js";
 import { NormalizedReceipt, NormalizedItem, parseValidDate } from "../engine/models.js";
 import { logDiag, throwIfAborted, fetchWithTimeout, redactDiagMessage } from "../utils/diag.js";
+import { retryWithBackoff } from "../utils/resilience.js";
 import {
   normalizeAccountEmail,
   extractEmailFromJwt,
@@ -669,16 +670,20 @@ export class CostcoConnector extends BaseConnector {
     }
 
     try {
-      const resp = await fetchWithTimeout(
-        COSTCO_GQL_URL,
-        {
-          method: "POST",
-          credentials: "omit",
-          headers,
-          body: bodyStr,
-          ...(signal ? { signal } : {}),
-        },
-        20_000
+      const resp = await retryWithBackoff(
+        () =>
+          fetchWithTimeout(
+            COSTCO_GQL_URL,
+            {
+              method: "POST",
+              credentials: "omit",
+              headers,
+              body: bodyStr,
+              ...(signal ? { signal } : {}),
+            },
+            20_000
+          ),
+        { label: "Costco GraphQL", maxRetries: 1, baseDelayMs: 600, signal }
       );
       if (resp?.ok && !String(resp.url || "").includes("/LogonForm")) {
         const directData = await resp.json();
@@ -1219,6 +1224,7 @@ export class CostcoConnector extends BaseConnector {
   }
 
   async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
+    this.lastFetchWarnings = [];
     const receiptsById = new Map();
     const counts = { warehouse: 0, detail: 0, online: 0, dom: 0 };
     const addReceipts = (list, bucket = null) => {
@@ -1494,6 +1500,12 @@ export class CostcoConnector extends BaseConnector {
 
       // 3. Zero-404 / Kasada-401 fallback: scrape Online + Warehouse ("View Receipt" modal) in orders tab
       if (receiptsById.size === 0 || (warehouseGqlBlocked && counts.warehouse === 0)) {
+        if (warehouseGqlBlocked) {
+          this.lastFetchWarnings = [
+            ...(this.lastFetchWarnings || []),
+            "Costco GraphQL returned HTTP 401; used in-tab Warehouse receipt fallback.",
+          ];
+        }
         const domReceipts = await this._scrapeOpenTabOrders(signal, onProgress, {
           lookbackDays,
           allowAutoTab: true,

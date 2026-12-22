@@ -126,16 +126,16 @@ test("#6 (finding 5): server-side search pages past 1,200 results and flags the 
   assert.equal(txs.length, 1500);
   assert.equal(mc.lastFetchTruncated, false);
 
-  // Over the 6,000 cap for a 120-day window: truncation is reported
+  // Over the 10,000 cap for a 120-day window: truncation is reported
   const mc2 = new MonarchClient("tok");
   const progress = [];
   mc2._fetchTransactionsPageWithRetry = async ({ search, limit, offset }) => {
     if (!search) return { allTransactions: { totalCount: 90000, results: [] } };
-    return { allTransactions: { totalCount: 7000, results: Array.from({ length: limit }, (_, i) => ({ id: `b-${offset + i}`, date: "2026-10-01", amount: -1, pending: false, merchant: { name: "Amazon" }, tags: [] })) } };
+    return { allTransactions: { totalCount: 12000, results: Array.from({ length: limit }, (_, i) => ({ id: `b-${offset + i}`, date: "2026-10-01", amount: -1, pending: false, merchant: { name: "Amazon" }, tags: [] })) } };
   };
   await mc2.fetchUntaggedRetailTransactions({ daysBack: 120, merchantPatterns: ["amazon"], ignoredTxIds: [], onProgress: m => progress.push(m) });
   assert.equal(mc2.lastFetchTruncated, true);
-  assert.ok(progress.some(m => /Warning: stopped at 6,000 Monarch transactions/.test(m)));
+  assert.ok(progress.some(m => /Warning: stopped at 10,000 Monarch transactions/.test(m)));
 });
 
 test("#7/#9 (findings 6, 8): one shared pipeline; signed-in status comes from scan results, not re-checks", async () => {

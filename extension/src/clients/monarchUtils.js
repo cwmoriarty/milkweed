@@ -82,6 +82,19 @@ export function formatCompactCount(n) {
 }
 
 /**
+ * Resolve the Monarch transaction scan ceiling based on lookback window.
+ * High-volume households (>50k transactions over 5 years) need larger caps
+ * so older charges aren't silently dropped.
+ */
+export function resolveMonarchTransactionCap(daysBack, baseCap = 3000) {
+  const d = Number(daysBack) || 60;
+  if (d > 1095) return 50_000;
+  if (d > 365) return 25_000;
+  if (d > 90) return 10_000;
+  return baseCap;
+}
+
+/**
  * Compute a minimal set of substring search roots from merchant patterns so multi-year
  * Monarch scans can filter server-side instead of paging through tens of thousands of rows.
  */

@@ -8,6 +8,7 @@ import { BaseConnector } from "./baseConnector.js";
 import { NormalizedReceipt, NormalizedItem, parseValidDate } from "../engine/models.js";
 import { parseHtmlDocument } from "../utils/htmlParser.js";
 import { logDiag, throwIfAborted, redactDiagMessage } from "../utils/diag.js";
+import { retryWithBackoff, classifyHttpStatus } from "../utils/resilience.js";
 import {
   normalizeAccountEmail,
   findEmailInText,
@@ -368,32 +369,36 @@ export class WalmartConnector extends BaseConnector {
         let email = cookieEmail || (await getCachedConnectorEmail(this.id));
         const openTabs = await this._queryWalmartTabs();
         let probeConfirmed = null;
-        if (!email || openTabs.length > 0) {
-          try {
-            const resp = await this._fetchWithTabProxy(
-              `${this.baseUrl}/orders`,
-              { headers: { Accept: "text/html" } },
-              { loginUrlSubstring: "/account/login", preferTabProxy: openTabs.length > 0 }
-            );
-            if (resp && this._isLoginOrBlockedUrl(resp.url)) {
-              probeConfirmed = false;
-            } else if (resp?.ok && typeof resp.text === "function") {
-              const html = await resp.text();
-              if (/px-captcha|Robot or human\?/i.test(html)) {
-                probeConfirmed = false;
-              } else {
-                const authedHtml = this._hasAuthenticatedOrdersHtml(html);
-                if (authedHtml) probeConfirmed = true;
-                email = this._extractEmailFromNextData(html) || email;
-              }
+        let probeIndeterminate = false;
+        try {
+          const resp = await this._fetchWithTabProxy(
+            `${this.baseUrl}/orders`,
+            { headers: { Accept: "text/html" } },
+            { loginUrlSubstring: "/account/login", preferTabProxy: openTabs.length > 0 }
+          );
+          if (resp && this._isLoginOrBlockedUrl(resp.url)) {
+            probeConfirmed = false;
+          } else if (resp?.status === 401 || resp?.status === 403) {
+            probeConfirmed = false;
+          } else if (resp?.ok && typeof resp.text === "function") {
+            const html = await resp.text();
+            if (/px-captcha|Robot or human\?/i.test(html)) {
+              probeIndeterminate = true;
+            } else {
+              const authedHtml = this._hasAuthenticatedOrdersHtml(html);
+              if (authedHtml) probeConfirmed = true;
+              email = this._extractEmailFromNextData(html) || email;
             }
-          } catch (e) {
-            logDiag("walmartConnector.fetchEmail", e);
+          } else {
+            probeIndeterminate = true;
           }
+        } catch (e) {
+          probeIndeterminate = true;
+          logDiag("walmartConnector.fetchEmail", e);
         }
         if (probeConfirmed === false) {
           await cacheConnectorEmail(this.id, null);
-          return { authenticated: false };
+          return { authenticated: false, authStrength: "verified", reason: "Session expired — sign in to Walmart" };
         }
         if (!email && allowEmailTabLookup) {
           const autoTab = await this._ensureAutoProxyTab();
@@ -419,6 +424,8 @@ export class WalmartConnector extends BaseConnector {
         if (email) await cacheConnectorEmail(this.id, email);
         return {
           authenticated: true,
+          authStrength: probeConfirmed === true ? "verified" : "cookie",
+          ...(probeIndeterminate && probeConfirmed !== true ? { warning: "Cookie present (live check blocked or offline)" } : {}),
           email: email || undefined,
           userIdentifier: email || "Walmart Session",
         };
@@ -627,6 +634,7 @@ export class WalmartConnector extends BaseConnector {
   }
 
   async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
+    this.lastFetchWarnings = [];
     const receipts = [];
     const seenOrderIds = new Set();
     const rawOrders = [];
@@ -897,29 +905,37 @@ export class WalmartConnector extends BaseConnector {
             enableReturnStatusTracker: false,
           };
           const v3Url = `${this.baseUrl}/orchestra/cph/graphql/PurchaseHistoryV3/${WALMART_PURCHASE_HISTORY_V3_HASH}?variables=${encodeURIComponent(JSON.stringify(vars))}`;
-          const v3Resp = await this._fetchWithTabProxy(
-            v3Url,
-            {
-              headers: {
-                Accept: "application/json",
-                "content-type": "application/json",
-                "x-o-segment": "oaoh",
-                "x-o-platform": "rweb",
-                "x-o-bu": "WALMART-US",
-                "x-o-mart": "B2C",
-                "x-apollo-operation-name": "PurchaseHistoryV3",
-              },
-            },
-            {
-              loginUrlSubstring: "/account/login",
-              isBlockedUrl,
-              preferTabProxy: Boolean(activeAutoTab?.id || (await this._queryWalmartTabs()).length > 0),
-              preferredTabId: activeAutoTab?.id ?? null,
-              signal,
-            }
+          const preferTab = Boolean(activeAutoTab?.id || (await this._queryWalmartTabs()).length > 0);
+          const v3Resp = await retryWithBackoff(
+            () =>
+              this._fetchWithTabProxy(
+                v3Url,
+                {
+                  headers: {
+                    Accept: "application/json",
+                    "content-type": "application/json",
+                    "x-o-segment": "oaoh",
+                    "x-o-platform": "rweb",
+                    "x-o-bu": "WALMART-US",
+                    "x-o-mart": "B2C",
+                    "x-apollo-operation-name": "PurchaseHistoryV3",
+                  },
+                },
+                {
+                  loginUrlSubstring: "/account/login",
+                  isBlockedUrl,
+                  preferTabProxy: preferTab,
+                  preferredTabId: activeAutoTab?.id ?? null,
+                  signal,
+                }
+              ),
+            { label: `Walmart (PurchaseHistoryV3 p${v3Pages})`, maxRetries: 2, baseDelayMs: 600, onProgress, signal }
           );
           if (!v3Resp?.ok || this._isLoginOrBlockedUrl(v3Resp.url)) {
-            onProgress?.(`Walmart (PurchaseHistoryV3 p${v3Pages}): HTTP ${v3Resp?.status ?? 0}.`);
+            const cls = classifyHttpStatus(v3Resp?.status ?? 0);
+            const warnMsg = `Walmart: stopped paginating at cursor page ${v3Pages} (HTTP ${v3Resp?.status ?? 0}, ${cls}); older orders may be missing.`;
+            this.lastFetchWarnings.push(warnMsg);
+            onProgress?.(warnMsg);
             break;
           }
           const v3Data = await v3Resp.json().catch(() => null);
@@ -933,7 +949,11 @@ export class WalmartConnector extends BaseConnector {
             .filter((d) => d instanceof Date && !isNaN(d.getTime()));
           if (dated.length > 0 && dated.every((d) => d < cutoff)) break;
         }
-        if (v3Pages > 0) {
+        if (v3Pages >= maxV3Pages && nextCursor) {
+          const capWarn = `Walmart: reached ${maxV3Pages}-page pagination cap (${rawOrders.length} orders loaded); older orders may exist.`;
+          this.lastFetchWarnings.push(capWarn);
+          onProgress?.(capWarn);
+        } else if (v3Pages > 0) {
           onProgress?.(`Walmart (PurchaseHistoryV3): scanned ${v3Pages} cursor page(s), total=${rawOrders.length} order(s).`);
         }
       }

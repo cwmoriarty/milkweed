@@ -7,6 +7,7 @@
 import { BaseConnector } from "./baseConnector.js";
 import { NormalizedReceipt, NormalizedItem } from "../engine/models.js";
 import { logDiag, throwIfAborted, fetchWithTimeout } from "../utils/diag.js";
+import { retryWithBackoff } from "../utils/resilience.js";
 import {
   normalizeAccountEmail,
   cacheConnectorEmail,
@@ -510,6 +511,7 @@ export class ShopAppConnector extends BaseConnector {
         });
         return {
           authenticated: true,
+          authStrength: "verified",
           email: email || undefined,
           userIdentifier: email || "Shop Pay Session",
         };
@@ -534,6 +536,7 @@ export class ShopAppConnector extends BaseConnector {
         });
         return {
           authenticated: true,
+          authStrength: "verified",
           email: email || undefined,
           userIdentifier: email || "Shop Pay Session",
         };
@@ -554,6 +557,8 @@ export class ShopAppConnector extends BaseConnector {
           });
           return {
             authenticated: true,
+            authStrength: "cookie",
+            warning: "Cookie present (live check unavailable)",
             email: cachedEmail || undefined,
             userIdentifier: cachedEmail || "Shop Pay Session",
           };
@@ -819,6 +824,7 @@ export class ShopAppConnector extends BaseConnector {
   }
 
   async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
+    this.lastFetchWarnings = [];
     const receipts = [];
     const seenIds = new Set();
     const ordersById = new Map();
@@ -852,17 +858,21 @@ export class ShopAppConnector extends BaseConnector {
       for (let page = 0; page < maxPagesPerStream && ordersById.size < orderLimit; page++) {
         throwIfAborted(signal);
         const payload = buildPayload(cursor);
-        const webResp = await this._fetchShopEndpoint(
-          endpointPath,
-          {
-            method: "POST",
-            headers: {
-              Accept: "application/json",
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify(payload),
-          },
-          { allowAutoTab: true, signal }
+        const webResp = await retryWithBackoff(
+          () =>
+            this._fetchShopEndpoint(
+              endpointPath,
+              {
+                method: "POST",
+                headers: {
+                  Accept: "application/json",
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify(payload),
+              },
+              { allowAutoTab: true, signal }
+            ),
+          { label: `Shop Pay (${endpointPath}${labelSuffix} p${page + 1})`, maxRetries: 2, baseDelayMs: 500, onProgress, signal }
         );
         lastStatus = webResp?.status ?? 0;
         lastVia = webResp?.via || lastVia;
@@ -998,9 +1008,13 @@ export class ShopAppConnector extends BaseConnector {
               .map((o) => String(o.created_at || o.createdAt || o.order_date || "").slice(0, 10))
               .filter(Boolean)
               .sort()[0];
-            onProgress?.(
-              `Shop Pay: stopped at Shop's ~99-order web API ceiling${oldestIso ? ` (oldest loaded: ${oldestIso})` : ""}; older orders are not returned by shop.com/orders.`
-            );
+            const warnMsg = `Shop Pay: stopped at Shop's ~99-order web API ceiling${oldestIso ? ` (oldest loaded: ${oldestIso})` : ""}; older orders are not returned by shop.com/orders.`;
+            this.lastFetchWarnings.push(warnMsg);
+            onProgress?.(warnMsg);
+          } else if (rawOrders.length >= orderLimit) {
+            const capMsg = `Shop Pay: reached ${orderLimit}-order fetch cap.`;
+            this.lastFetchWarnings.push(capMsg);
+            onProgress?.(capMsg);
           }
         }
       } catch (e) {
