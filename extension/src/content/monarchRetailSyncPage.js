@@ -76,6 +76,7 @@
     logQuery: "",
     orphansOpen: false,
     filterQuery: "",
+    sortBy: "default",
     statusText: "",
     statusIsAlert: false,
     recoveryAction: null, // { label, onClick }
@@ -654,8 +655,15 @@
         }
       }
 
+      .mw-rs-filter-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
       .mw-rs-filter-input {
-        inline-size: 100%;
+        flex: 1 1 220px;
+        min-inline-size: 0;
         min-block-size: 34px;
         padding: 6px 11px;
         border-radius: 8px;
@@ -665,6 +673,18 @@
         font-family: inherit;
         font-size: 12.5px;
         box-sizing: border-box;
+      }
+      .mw-rs-sort-select {
+        flex: 0 0 auto;
+        min-block-size: 34px;
+        padding: 5px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        background: var(--mw-rs-surface-2, #f7f7f5);
+        color: var(--mw-rs-text, #191918);
+        font-family: inherit;
+        font-size: 12.5px;
+        cursor: pointer;
       }
 
       /* Responsive data table (modern-web-guidance: responsive-table) */
@@ -2347,6 +2367,9 @@
 
     // 5. Filter + Responsive Matches Table
     if (state.matches.length > 0) {
+      const filterRow = document.createElement("div");
+      filterRow.className = "mw-rs-filter-row";
+
       const filterInput = document.createElement("input");
       filterInput.type = "search";
       filterInput.className = "mw-rs-filter-input";
@@ -2357,7 +2380,36 @@
         state.filterQuery = filterInput.value;
         renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
       });
-      children.push(filterInput);
+
+      const sortSelect = document.createElement("select");
+      sortSelect.className = "mw-rs-sort-select";
+      sortSelect.setAttribute("aria-label", "Sort receipt matches");
+      for (const [val, label] of [
+        ["default", "Sort: Default"],
+        ["monarch_date_desc", "Monarch date (newest)"],
+        ["monarch_date_asc", "Monarch date (oldest)"],
+        ["monarch_amount_desc", "Monarch $ (high–low)"],
+        ["monarch_amount_asc", "Monarch $ (low–high)"],
+        ["retailer_date_desc", "Retailer date (newest)"],
+        ["retailer_date_asc", "Retailer date (oldest)"],
+        ["retailer_amount_desc", "Retailer $ (high–low)"],
+        ["retailer_amount_asc", "Retailer $ (low–high)"],
+        ["retailer_qty_desc", "Item qty (high–low)"],
+        ["retailer_qty_asc", "Item qty (low–high)"],
+      ]) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = label;
+        opt.selected = state.sortBy === val;
+        sortSelect.appendChild(opt);
+      }
+      sortSelect.addEventListener("change", () => {
+        state.sortBy = sortSelect.value || "default";
+        renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+      });
+
+      filterRow.append(filterInput, sortSelect);
+      children.push(filterRow);
 
       const q = state.filterQuery.trim().toLowerCase();
       const visibleEntries = [];
@@ -2366,6 +2418,43 @@
           visibleEntries.push({ match: m, index: idx });
         }
       });
+
+      if (state.sortBy && state.sortBy !== "default") {
+        const parseTs = (d) => {
+          if (!d) return null;
+          const t = d instanceof Date ? d.getTime() : Date.parse(String(d));
+          return Number.isFinite(t) ? t : null;
+        };
+        const getKey = (m, key) => {
+          if (key === "monarch_date_desc" || key === "monarch_date_asc") {
+            const times = (m.transactions || []).map((t) => parseTs(t?.date)).filter((v) => v !== null);
+            return times.length ? (key.endsWith("_asc") ? Math.min(...times) : Math.max(...times)) : null;
+          }
+          if (key === "monarch_amount_desc" || key === "monarch_amount_asc") {
+            const txs = m.transactions || [];
+            return txs.length ? txs.reduce((s, t) => s + Math.abs(Number(t?.absAmount ?? t?.amount ?? 0) || 0), 0) : null;
+          }
+          if (key === "retailer_date_desc" || key === "retailer_date_asc") return parseTs(m.order?.orderDate);
+          if (key === "retailer_amount_desc" || key === "retailer_amount_asc") {
+            const o = m.order;
+            return o?.totalAmount ?? o?.netChargedAmount ?? null;
+          }
+          if (key === "retailer_qty_desc" || key === "retailer_qty_asc") {
+            const items = Array.isArray(m.order?.items) ? m.order.items : [];
+            return items.reduce((s, it) => s + Math.max(1, Number(it?.quantity) || 1), 0);
+          }
+          return null;
+        };
+        const asc = state.sortBy.endsWith("_asc");
+        visibleEntries.sort((a, b) => {
+          const va = getKey(a.match, state.sortBy);
+          const vb = getKey(b.match, state.sortBy);
+          if (va === null && vb === null) return a.index - b.index;
+          if (va === null) return 1;
+          if (vb === null) return -1;
+          return va !== vb ? (asc ? va - vb : vb - va) : a.index - b.index;
+        });
+      }
 
       const tableWrap = document.createElement("div");
       tableWrap.className = "mw-rs-table-wrapper";

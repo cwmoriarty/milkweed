@@ -27,7 +27,7 @@ import { computeMinimalSearchRoots, mergeReceiptNoteWithExisting } from "../../e
 import { AmazonClient } from "../../extension/src/clients/amazonClient.js";
 import { parseLightweightHtml } from "../../extension/src/utils/htmlParser.js";
 import { computeQuickActionStores } from "../../extension/src/utils/quickActions.js";
-import { renderMatchesRows } from "../../extension/src/popup/tableRenderer.js";
+import { renderMatchesRows, sortMatchEntries } from "../../extension/src/popup/tableRenderer.js";
 import {
   syncFormControlsFromStorageChanges,
   syncCheckAllToggleState,
@@ -1196,5 +1196,45 @@ test("renderMatchesRows: distinguishes Exact Match from Variance (±$X.XX) toolt
     assert.match(statusBtn.dataset.tooltipBody, /-\$0\.04, 13d apart/);
   } finally {
     globalThis.document = prevDoc;
+  }
+});
+
+test("sortMatchEntries: sorts by Monarch date/amount, Retailer date/amount, and Item quantity while preserving indices", () => {
+  const mkEntry = (idx, { monDate, monAmt, ordDate, ordAmt, qtys }) => ({
+    index: idx,
+    match: {
+      transactions: [{ id: `tx-${idx}`, date: monDate, absAmount: monAmt }],
+      order: {
+        orderId: `ord-${idx}`,
+        orderDate: new Date(`${ordDate}T12:00:00Z`),
+        totalAmount: ordAmt,
+        items: qtys.map((q, i) => ({ name: `Item ${i}`, quantity: q })),
+      },
+    },
+  });
+
+  const entries = [
+    mkEntry(0, { monDate: "2026-11-10", monAmt: 50, ordDate: "2026-11-08", ordAmt: 50, qtys: [1] }),
+    mkEntry(1, { monDate: "2026-12-05", monAmt: 12, ordDate: "2026-12-04", ordAmt: 15, qtys: [2, 3] }),
+    mkEntry(2, { monDate: "2026-10-01", monAmt: 90, ordDate: "2026-09-30", ordAmt: 90, qtys: [2] }),
+  ];
+
+  assert.deepEqual(sortMatchEntries(entries, "monarch_date_desc").map(e => e.index), [1, 0, 2]);
+  assert.deepEqual(sortMatchEntries(entries, "monarch_date_asc").map(e => e.index), [2, 0, 1]);
+  assert.deepEqual(sortMatchEntries(entries, "monarch_amount_desc").map(e => e.index), [2, 0, 1]);
+  assert.deepEqual(sortMatchEntries(entries, "retailer_date_desc").map(e => e.index), [1, 0, 2]);
+  assert.deepEqual(sortMatchEntries(entries, "retailer_amount_asc").map(e => e.index), [1, 0, 2]);
+  assert.deepEqual(sortMatchEntries(entries, "retailer_qty_desc").map(e => e.index), [1, 2, 0]);
+  assert.deepEqual(sortMatchEntries(entries, "retailer_qty_asc").map(e => e.index), [0, 2, 1]);
+
+  const html = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../extension/src/popup/popup.html"), "utf8");
+  for (const val of [
+    "monarch_date_desc",
+    "monarch_amount_desc",
+    "retailer_date_desc",
+    "retailer_amount_desc",
+    "retailer_qty_desc",
+  ]) {
+    assert.ok(html.includes(`value="${val}"`), `popup.html #sort-matches must include ${val}`);
   }
 });

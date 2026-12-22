@@ -315,12 +315,76 @@ function buildOrderSummaryTotalsEl(order, { inline = false, includeGrandTotal = 
   return hasContent ? wrap : null;
 }
 
+function toSortTimestamp(dateOrIso) {
+  if (!dateOrIso) return null;
+  if (dateOrIso instanceof Date) {
+    const t = dateOrIso.getTime();
+    return Number.isFinite(t) ? t : null;
+  }
+  const t = Date.parse(String(dateOrIso));
+  return Number.isFinite(t) ? t : null;
+}
+
+function getOrderTotalQuantity(order) {
+  const list = Array.isArray(order?.items) ? order.items : [];
+  const real = list.filter((it) => !isSyntheticOrderStubItem(it, order));
+  if (real.length === 0) return 0;
+  return real.reduce((sum, it) => sum + Math.max(1, Number(it?.quantity) || 1), 0);
+}
+
+function getMatchSortKeyValue(match, sortBy) {
+  switch (sortBy) {
+    case "monarch_date_desc":
+    case "monarch_date_asc": {
+      const txs = Array.isArray(match?.transactions) ? match.transactions : [];
+      const times = txs.map((t) => toSortTimestamp(t?.date)).filter((t) => t !== null);
+      if (times.length === 0) return null;
+      return sortBy.endsWith("_asc") ? Math.min(...times) : Math.max(...times);
+    }
+    case "monarch_amount_desc":
+    case "monarch_amount_asc": {
+      const txs = Array.isArray(match?.transactions) ? match.transactions : [];
+      if (txs.length === 0) return null;
+      return txs.reduce((sum, t) => sum + Math.abs(Number(t?.absAmount ?? t?.amount ?? 0) || 0), 0);
+    }
+    case "retailer_date_desc":
+    case "retailer_date_asc":
+      return toSortTimestamp(match?.order?.orderDate);
+    case "retailer_amount_desc":
+    case "retailer_amount_asc":
+      return match?.order ? resolveOrderGrandTotal(match.order) : null;
+    case "retailer_qty_desc":
+    case "retailer_qty_asc":
+      return match?.order ? getOrderTotalQuantity(match.order) : null;
+    default:
+      return null;
+  }
+}
+
+export function sortMatchEntries(entries, sortBy = "default") {
+  if (!sortBy || sortBy === "default") return entries;
+  const asc = sortBy.endsWith("_asc");
+  return [...entries].sort((a, b) => {
+    const va = getMatchSortKeyValue(a.match, sortBy);
+    const vb = getMatchSortKeyValue(b.match, sortBy);
+    if (va === null && vb === null) return a.index - b.index;
+    if (va === null) return 1;
+    if (vb === null) return -1;
+    if (va !== vb) return asc ? va - vb : vb - va;
+    return a.index - b.index;
+  });
+}
+
 export function renderMatchesRows(matchesTbody, matches, ctx) {
-  const { availableCategories, categorySelectTemplateRef } = ctx;
+  const { availableCategories, categorySelectTemplateRef, sortBy = "default" } = ctx;
   categorySelectTemplateRef.node = null;
   const frag = document.createDocumentFragment();
+  const orderedEntries = sortMatchEntries(
+    matches.map((match, index) => ({ match, index })),
+    sortBy
+  );
 
-  matches.forEach((match, index) => {
+  orderedEntries.forEach(({ match, index }) => {
     const isNear = match.tier === "Near Match";
     const isDirectVariance = match.tier === "Direct Match" && Number(match.delta || 0) >= 0.005;
     let tierTagClass = "type-tag";

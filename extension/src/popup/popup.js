@@ -1010,6 +1010,9 @@ function setupEventListeners() {
   });
 
   searchInput.addEventListener("input", handleFilter);
+  document.getElementById("sort-matches")?.addEventListener("change", () => {
+    if (currentMatches.length > 0) { renderMatchesTable(currentMatches); handleFilter(); }
+  });
 
   lookbackSelect.addEventListener("change", async (e) => {
     await browserAPI.storage.local.set({ lookback_days: parseInt(e.target.value, 10) });
@@ -1701,6 +1704,7 @@ function renderMatchesTable(matches) {
   renderMatchesRows(matchesTbody, matches, {
     availableCategories,
     categorySelectTemplateRef,
+    sortBy: document.getElementById("sort-matches")?.value || "default",
   });
 }
 

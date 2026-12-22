@@ -286,6 +286,19 @@
 
       <div id="filter-bar" class="filter-bar" hidden>
         <input type="search" id="search-input" placeholder="Filter matches by merchant, item, amount, or order number" aria-label="Filter matches">
+        <select id="sort-matches" class="sort-matches-select" aria-label="Sort matches">
+          <option value="default">Sort: Default</option>
+          <option value="monarch_date_desc">Monarch date (newest)</option>
+          <option value="monarch_date_asc">Monarch date (oldest)</option>
+          <option value="monarch_amount_desc">Monarch $ (high–low)</option>
+          <option value="monarch_amount_asc">Monarch $ (low–high)</option>
+          <option value="retailer_date_desc">Retailer date (newest)</option>
+          <option value="retailer_date_asc">Retailer date (oldest)</option>
+          <option value="retailer_amount_desc">Retailer $ (high–low)</option>
+          <option value="retailer_amount_asc">Retailer $ (low–high)</option>
+          <option value="retailer_qty_desc">Item qty (high–low)</option>
+          <option value="retailer_qty_asc">Item qty (low–high)</option>
+        </select>
       </div>
 
       <div id="table-container" class="table-wrapper" tabindex="0" role="region" aria-label="Proposed Reconciliation Matches" hidden>

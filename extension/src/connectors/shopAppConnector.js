@@ -945,6 +945,7 @@ export class ShopAppConnector extends BaseConnector {
         const hitArchivedCeiling =
           Boolean(archivedRes?.succeeded) && !archivedRes.reachedCutoff && archivedRes.rawNodeCount >= 80;
         const hitOverviewCeiling = hitAllCeiling || hitArchivedCeiling;
+        let histRes = null;
         if ((!allRes.succeeded || hitOverviewCeiling) && ordersById.size < orderLimit) {
           if (hitOverviewCeiling) {
             onProgress?.(
@@ -952,7 +953,7 @@ export class ShopAppConnector extends BaseConnector {
             );
           }
           let histPageSize = lookbackDays >= 365 ? "25" : "10";
-          let histRes = await paginateShopStream(
+          histRes = await paginateShopStream(
             "/web/api/order-history",
             (cursor) => ({
               pageSize: histPageSize,
@@ -992,6 +993,15 @@ export class ShopAppConnector extends BaseConnector {
         rawOrders = Array.from(ordersById.values());
         if (rawOrders.length > 0) {
           onProgress?.(`Shop Pay: loaded ${rawOrders.length} total order(s) via ${resolvedOrigin}${allRes?.lastVia ? ` (${allRes.lastVia})` : ""}.`);
+          if (hitOverviewCeiling && rawOrders.length <= 105 && !histRes?.reachedCutoff) {
+            const oldestIso = rawOrders
+              .map((o) => String(o.created_at || o.createdAt || o.order_date || "").slice(0, 10))
+              .filter(Boolean)
+              .sort()[0];
+            onProgress?.(
+              `Shop Pay: stopped at Shop's ~99-order web API ceiling${oldestIso ? ` (oldest loaded: ${oldestIso})` : ""}; older orders are not returned by shop.com/orders.`
+            );
+          }
         }
       } catch (e) {
         if (signal?.aborted) throw e;
