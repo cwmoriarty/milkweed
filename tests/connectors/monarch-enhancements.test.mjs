@@ -2566,14 +2566,19 @@ test("Retail Sync (/transactions/retail-sync): deep in-page workspace, responsiv
   const sentMessages = [];
   let pushedUrl = null;
 
+  const SVG_TAGS = new Set(["svg", "path", "circle", "rect", "g", "line", "polyline", "polygon"]);
   function makeNode(tag) {
     const attrs = new Map();
     const styleProps = new Map();
     const listeners = new Map();
     let ownText = "";
+    const rawTag = String(tag || "div");
+    const normalizedTag = SVG_TAGS.has(rawTag.toLowerCase())
+      ? rawTag.toLowerCase()
+      : rawTag.toUpperCase();
     const node = {
       nodeType: 1,
-      tagName: String(tag || "div").toUpperCase(),
+      tagName: normalizedTag,
       id: "",
       className: "",
       value: "",
@@ -2736,9 +2741,13 @@ test("Retail Sync (/transactions/retail-sync): deep in-page workspace, responsiv
       if (tag && el.tagName !== tag.toUpperCase()) return false;
       return el.getAttribute(attr) === val;
     }
-    const bareAttr = sel.match(/^\[([a-z0-9_-]+)\]$/i);
-    if (bareAttr) return el.hasAttribute(bareAttr[1]);
-    return el.tagName === sel.toUpperCase();
+    const bareAttr = sel.match(/^([a-z0-9_-]*)\[([a-z0-9_-]+)\]$/i);
+    if (bareAttr) {
+      const [, tag, attr] = bareAttr;
+      if (tag && el.tagName.toUpperCase() !== tag.toUpperCase()) return false;
+      return el.hasAttribute(attr);
+    }
+    return el.tagName.toUpperCase() === sel.toUpperCase();
   }
 
   function queryAll(root, selectorList) {
@@ -3153,7 +3162,7 @@ test("Retail Sync (/transactions/retail-sync): deep in-page workspace, responsiv
   assert.ok(ctx.document.getElementById("milkweed-retail-sync-bar"), "Clicking Retail Sync link remounts workspace");
 });
 
-test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled Monarch orange and syncs all settings", async () => {
+test("Milkweed icon mounts right next to Monarch butterfly logo and replaces 'Invite a friend, get $30' with full in-Monarch Milkweed Config Page", async () => {
   const enhSrc = fs.readFileSync(
     path.join(EXT_DIR, "src/content/monarchEnhancements.js"),
     "utf8"
@@ -3166,30 +3175,50 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
     lookback_days: 60,
     tolerance: 0.01,
     split_mode: "split",
+    custom_tag: "",
   };
   const localStore = new Map();
   const sentMessages = [];
   const docListeners = new Map();
   const winListeners = new Map();
-  let focusedNode = null;
+  let pushedRoute = null;
 
+  const SVG_TAGS = new Set(["svg", "path", "circle", "rect", "g", "line", "polyline", "polygon"]);
   function makeNode(tag) {
     const attrs = new Map();
     const styleProps = new Map();
     const listeners = new Map();
+    let ownText = "";
+    const rawTag = String(tag || "div");
+    const normalizedTag = SVG_TAGS.has(rawTag.toLowerCase())
+      ? rawTag.toLowerCase()
+      : rawTag.toUpperCase();
     const node = {
       nodeType: 1,
-      tagName: String(tag || "div").toUpperCase(),
+      tagName: normalizedTag,
       id: "",
       className: "",
-      textContent: "",
+      title: "",
       value: "",
+      disabled: false,
       hidden: false,
       isConnected: true,
       children: [],
       parentElement: null,
       computedStyle: {},
+      get textContent() {
+        if (this.children.length === 0) return ownText;
+        const childTxt = this.children.map((c) => c.textContent).filter(Boolean).join(" ");
+        return [ownText, childTxt].filter(Boolean).join(" ");
+      },
+      set textContent(v) {
+        ownText = String(v ?? "");
+        this.children = [];
+      },
       style: {
+        marginInlineStart: "",
+        marginInlineEnd: "",
+        fontFamily: "",
         setProperty(k, v) { styleProps.set(k, String(v)); },
         getPropertyValue(k) { return styleProps.get(k) || ""; },
         removeProperty(k) { styleProps.delete(k); },
@@ -3215,6 +3244,10 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
           type,
           target: this,
           button: 0,
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
           defaultPrevented: false,
           stopped: false,
           preventDefault() { this.defaultPrevented = true; },
@@ -3225,7 +3258,6 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
         return evt;
       },
       click(extra = {}) { return this.dispatch("click", extra); },
-      focus() { focusedNode = this; },
       contains(target) {
         let cur = target;
         while (cur) {
@@ -3243,6 +3275,16 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
         if (!this.children.includes(child)) this.children.push(child);
         return child;
       },
+      insertBefore(child, ref) {
+        if (!child) return child;
+        child.parentElement = this;
+        const existing = this.children.indexOf(child);
+        if (existing !== -1) this.children.splice(existing, 1);
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx === -1) this.children.push(child);
+        else this.children.splice(idx, 0, child);
+        return child;
+      },
       insertAdjacentElement(pos, child) {
         if (!this.parentElement || !child) return null;
         child.parentElement = this.parentElement;
@@ -3256,6 +3298,12 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
         }
         return child;
       },
+      replaceChildren(...ns) {
+        for (const c of [...this.children]) c.parentElement = null;
+        this.children = [];
+        ownText = "";
+        for (const n of ns) this.appendChild(n);
+      },
       append(...ns) { ns.forEach((n) => this.appendChild(n)); },
       remove() {
         if (this.parentElement) {
@@ -3263,13 +3311,20 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
           this.parentElement = null;
         }
       },
+      get nextSibling() {
+        if (!this.parentElement) return null;
+        const idx = this.parentElement.children.indexOf(this);
+        return idx !== -1 && idx + 1 < this.parentElement.children.length
+          ? this.parentElement.children[idx + 1]
+          : null;
+      },
       get previousElementSibling() {
         if (!this.parentElement) return null;
         const idx = this.parentElement.children.indexOf(this);
         return idx > 0 ? this.parentElement.children[idx - 1] : null;
       },
       getBoundingClientRect() {
-        return this._rect || { left: 16, top: 680, right: 220, bottom: 716, width: 204, height: 36 };
+        return this._rect || { left: 16, top: 24, right: 220, bottom: 60, width: 204, height: 36 };
       },
       closest(sel) {
         const parts = String(sel).split(",").map((s) => s.trim()).filter(Boolean);
@@ -3299,15 +3354,25 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
     if (!sel) return false;
     if (sel.startsWith("#")) return el.id === sel.slice(1);
     if (sel.startsWith(".")) return String(el.className || "").split(/\s+/).includes(sel.slice(1));
+    const substrAttr = sel.match(/^([a-z0-9_-]*)\[([a-z0-9_-]+)\*="([^"]*)"\]$/i);
+    if (substrAttr) {
+      const [, tag, attr, val] = substrAttr;
+      if (tag && el.tagName !== tag.toUpperCase()) return false;
+      return String(el.getAttribute(attr) || "").includes(val);
+    }
     const exactAttr = sel.match(/^([a-z0-9_-]*)\[([a-z0-9_-]+)="([^"]*)"\]$/i);
     if (exactAttr) {
       const [, tag, attr, val] = exactAttr;
       if (tag && el.tagName !== tag.toUpperCase()) return false;
       return el.getAttribute(attr) === val;
     }
-    const bareAttr = sel.match(/^\[([a-z0-9_-]+)\]$/i);
-    if (bareAttr) return el.hasAttribute(bareAttr[1]);
-    return el.tagName === sel.toUpperCase();
+    const bareAttr = sel.match(/^([a-z0-9_-]*)\[([a-z0-9_-]+)\]$/i);
+    if (bareAttr) {
+      const [, tag, attr] = bareAttr;
+      if (tag && el.tagName.toUpperCase() !== tag.toUpperCase()) return false;
+      return el.hasAttribute(attr);
+    }
+    return el.tagName.toUpperCase() === sel.toUpperCase();
   }
 
   function queryAll(root, selectorList) {
@@ -3321,18 +3386,51 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
   const body = makeNode("body");
   docEl.append(head, body);
 
-  // Left navigation sidebar containing "Invite a friend" in Monarch's signature orange
-  const nav = makeNode("nav");
-  nav._rect = { left: 0, top: 0, right: 240, bottom: 800, width: 240, height: 800 };
+  // App shell with a styled-components <div> left sidebar (no <nav> tag!) matching Monarch's live sidebar
+  const appShell = makeNode("div");
+  appShell._rect = { left: 0, top: 0, right: 1280, bottom: 820, width: 1280, height: 820 };
+
+  const sidebarDiv = makeNode("div");
+  sidebarDiv._rect = { left: 8, top: 8, right: 248, bottom: 812, width: 240, height: 804 };
+
+  // Top header row: [Monarch butterfly <div><svg/></div>] ...... [Bell] [Settings gear] [Collapse]
+  // Note: Monarch's butterfly mark is a non-link/non-button wrapper around an <svg> (lowercase tagName in real DOM!)
+  const topHeaderRow = makeNode("div");
+  topHeaderRow.computedStyle = { display: "flex", justifyContent: "space-between", alignItems: "center" };
+  const monarchLogoBox = makeNode("div");
+  const monarchInnerBox = makeNode("div");
+  monarchInnerBox.appendChild(makeNode("svg"));
+  monarchLogoBox.appendChild(monarchInnerBox);
+
+  const headerRightBtns = makeNode("div");
+  const bellBtn = makeNode("button");
+  bellBtn.setAttribute("aria-label", "Notifications");
+  bellBtn.appendChild(makeNode("svg"));
+  const gearLink = makeNode("a");
+  gearLink.setAttribute("href", "/settings/preferences");
+  gearLink.setAttribute("aria-label", "Settings");
+  gearLink.appendChild(makeNode("svg"));
+  headerRightBtns.append(bellBtn, gearLink);
+  topHeaderRow.append(monarchLogoBox, headerRightBtns);
+
+  const searchBtn = makeNode("button");
+  searchBtn.textContent = "Search...";
+
   const dashLink = makeNode("a");
   dashLink.setAttribute("href", "/dashboard");
   dashLink.textContent = "Dashboard";
+  const accountsLink = makeNode("a");
+  accountsLink.setAttribute("href", "/accounts");
+  accountsLink.textContent = "Accounts";
+  const txLink = makeNode("a");
+  txLink.setAttribute("href", "/transactions");
+  txLink.textContent = "Transactions";
 
-  const inviteFooterSlot = makeNode("div");
-  const inviteLink = makeNode("a");
-  inviteLink.setAttribute("href", "/settings/referrals");
-  inviteLink.textContent = "Invite a friend";
-  inviteLink.computedStyle = {
+  // Clickable <div> row saying "Invite a friend, get $30" in Monarch orange
+  const sidebarInviteRow = makeNode("div");
+  const sidebarInviteSpan = makeNode("span");
+  sidebarInviteSpan.textContent = "Invite a friend, get $30";
+  sidebarInviteRow.computedStyle = {
     color: "rgb(255, 105, 45)",
     backgroundColor: "rgba(0, 0, 0, 0)",
     borderRadius: "10px",
@@ -3342,17 +3440,59 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
     gap: "10px",
     minHeight: "38px",
   };
-  inviteFooterSlot.appendChild(inviteLink);
-  nav.append(dashLink, inviteFooterSlot);
+  sidebarInviteRow.appendChild(sidebarInviteSpan);
 
-  // Main page content also containing a referrals link that MUST NOT be touched
+  sidebarDiv.append(topHeaderRow, searchBtn, dashLink, accountsLink, txLink, sidebarInviteRow);
+
+  // Main pane with 2-column `/settings/*` layout: `[Settings Sub-Nav]` + `[Referrals Detail Pane]`
   const main = makeNode("main");
-  const mainInviteBtn = makeNode("a");
-  mainInviteBtn.setAttribute("href", "/settings/referrals");
-  mainInviteBtn.textContent = "Invite a friend";
-  main.appendChild(mainInviteBtn);
+  const settingsSplit = makeNode("div");
+  const settingsSubnav = makeNode("div");
+  const prefLink = makeNode("a");
+  prefLink.setAttribute("href", "/settings/preferences");
+  prefLink.textContent = "Preferences";
+  const settingsInviteLink = makeNode("a");
+  settingsInviteLink.setAttribute("href", "/settings/referrals");
+  settingsInviteLink.textContent = "Invite a friend, get $30";
+  settingsInviteLink.computedStyle = {
+    color: "rgb(255, 105, 45)",
+    borderRadius: "8px",
+  };
+  settingsSubnav.append(prefLink, settingsInviteLink);
 
-  body.append(nav, main);
+  const settingsDetailPane = makeNode("div");
+  const nativeReferralCard = makeNode("div");
+  const refH1 = makeNode("h1");
+  refH1.textContent = "Invite a friend, get $30";
+  nativeReferralCard.appendChild(refH1);
+  settingsDetailPane.appendChild(nativeReferralCard);
+
+  settingsSplit.append(settingsSubnav, settingsDetailPane);
+  main.appendChild(settingsSplit);
+
+  // Also test a Radix gear/user dropdown popover (`role="dialog"` with `role="menuitem"`) containing "Invite a friend, get $30"
+  const gearPopover = makeNode("div");
+  gearPopover.setAttribute("role", "dialog");
+  gearPopover.setAttribute("data-radix-popper-content-wrapper", "");
+  const gearSettingsItem = makeNode("a");
+  gearSettingsItem.setAttribute("href", "/settings/preferences");
+  gearSettingsItem.textContent = "Settings";
+  const gearInviteItem = makeNode("div");
+  gearInviteItem.setAttribute("role", "menuitem");
+  gearInviteItem.textContent = "Invite a friend, get $30";
+  gearInviteItem.computedStyle = { color: "rgb(255, 105, 45)", borderRadius: "8px" };
+  gearPopover.append(gearSettingsItem, gearInviteItem);
+
+  appShell.append(sidebarDiv, main, gearPopover);
+  body.appendChild(appShell);
+
+  let connectorsState = [
+    { id: "amazon", displayName: "Amazon", enabled: true, signinUrl: "https://www.amazon.com/your-orders/orders" },
+    { id: "target", displayName: "Target & Target Circle", enabled: false, signinUrl: "https://www.target.com/orders" },
+    { id: "costco", displayName: "Costco Wholesale", enabled: false, signinUrl: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases" },
+  ];
+  let getStateCount = 0;
+  let mockIgnoredCount = 2;
 
   const ctx = vm.createContext({
     console,
@@ -3382,14 +3522,68 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
     PopStateEvent: class {
       constructor(type) { this.type = type; }
     },
-    history: { pushState() {}, replaceState() {} },
+    history: {
+      pushState(_s, _t, url) {
+        pushedRoute = url;
+        ctx.location.pathname = String(url).split("?")[0];
+      },
+      replaceState(_s, _t, url) {
+        ctx.location.pathname = String(url).split("?")[0];
+      },
+    },
     browser: {
       runtime: {
         id: "milkweed-ext-id",
-        getManifest: () => ({ version: "2.3.1" }),
-        getURL: (p = "") => `moz-extension://86e88a6c/${String(p).replace(/^\//, "")}`,
+        getManifest: () => ({ version: "2.4.0" }),
+        getURL: (p = "") => `safari-web-extension://86e88a6c/${String(p).replace(/^\//, "")}`,
         sendMessage: (msg) => {
           sentMessages.push(msg);
+          if (msg?.type === "MONARCH_RS_GET_STATE") {
+            getStateCount += 1;
+            return Promise.resolve({
+              ok: true,
+              monarchConnected: true,
+              ignoredCount: mockIgnoredCount,
+              settings: {
+                lookbackDays: storageData.lookback_days,
+                tolerance: storageData.tolerance,
+                splitMode: storageData.split_mode,
+                customTag: storageData.custom_tag,
+                autoSyncTier1: storageData.auto_sync_tier1,
+              },
+              allConnectors: connectorsState,
+              retailers: [
+                {
+                  id: "amazon",
+                  displayName: "Amazon",
+                  authenticated: true,
+                  email: "cwm@cwmoriarty.com",
+                  lastScanCount: 24,
+                  signinUrl: "https://www.amazon.com/your-orders/orders",
+                },
+              ],
+              tags: [{ id: "tag-1", name: "Reimbursable" }],
+            });
+          }
+          if (msg?.type === "MONARCH_RS_SET_CONNECTOR_ENABLED") {
+            if (msg.connectorId === "costco") {
+              return Promise.resolve({ ok: false, error: "Temporary storage failure" });
+            }
+            connectorsState = connectorsState.map((c) =>
+              c.id === msg.connectorId ? { ...c, enabled: Boolean(msg.enabled) } : c
+            );
+            return Promise.resolve({
+              ok: true,
+              allConnectors: connectorsState,
+              retailers: [
+                { id: "amazon", displayName: "Amazon", authenticated: true, email: "cwm@cwmoriarty.com", lastScanCount: 24 },
+                { id: "target", displayName: "Target & Target Circle", authenticated: true, email: "cwm@cwmoriarty.com", lastScanCount: 15 },
+              ],
+            });
+          }
+          if (msg?.type === "MONARCH_RS_CLEAR_IGNORED_CHARGES") {
+            return Promise.resolve({ ok: true, ignoredCount: 0 });
+          }
           return Promise.resolve({ ok: true });
         },
         onMessage: { addListener() {} },
@@ -3410,7 +3604,7 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
       setItem: (k, v) => localStore.set(k, String(v)),
       removeItem: (k) => localStore.delete(k),
     },
-    location: { pathname: "/dashboard", hostname: "app.monarch.com" },
+    location: { pathname: "/dashboard", search: "", hostname: "app.monarch.com" },
     addEventListener(type, fn) {
       if (!winListeners.has(type)) winListeners.set(type, []);
       winListeners.get(type).push(fn);
@@ -3424,6 +3618,7 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
     }),
     matchMedia: () => ({ matches: true }),
     document: {
+      title: "Dashboard | Monarch",
       cookie: "",
       visibilityState: "visible",
       head,
@@ -3446,68 +3641,295 @@ test("Bottom-left Milkweed settings menu replaces 'Invite a friend' with sampled
   vm.runInContext(enhSrc, ctx);
   await new Promise((r) => setTimeout(r, 15));
 
-  // 1. Sidebar "Invite a friend" is hidden in-place (never removed from React parent) while <main> link is untouched
-  assert.equal(inviteLink.getAttribute("data-milkweed-hidden-invite"), "1");
-  assert.equal(inviteLink.parentElement, inviteFooterSlot, "React-owned Invite link must stay attached to its parent");
-  assert.equal(mainInviteBtn.getAttribute("data-milkweed-hidden-invite"), null, "Main content links must never be hidden");
+  // 1. Milkweed icon is placed directly next to the Monarch butterfly logo in the top-left of the sidebar
+  const headerBrandBtn = ctx.document.getElementById("milkweed-header-brand-btn");
+  assert.ok(headerBrandBtn, "Milkweed brand icon must mount next to Monarch butterfly icon");
+  assert.equal(monarchLogoBox.nextSibling, headerBrandBtn, "Milkweed icon must sit immediately to the right of Monarch logo box in the flex header row");
+  assert.equal(
+    headerBrandBtn.style.marginInlineEnd,
+    "auto",
+    "Must absorb space-between gap so right-hand bell/gear icons stay pinned right"
+  );
 
-  // 2. Milkweed button is inserted right after Invite link with the exact same orange color & layout metrics
-  const navHost = ctx.document.getElementById("milkweed-sidebar-nav-host");
-  assert.ok(navHost, "Milkweed sidebar nav host must be mounted");
-  assert.equal(navHost.previousElementSibling, inviteLink);
+  // 2. All three "Invite a friend, get $30" items (clickable <div> in sidebar, menuitem in gear popover, AND <a> in Settings subnav) are replaced in-place with orange Milkweed links
+  assert.equal(sidebarInviteRow.getAttribute("data-milkweed-hidden-invite"), "1");
+  assert.equal(gearInviteItem.getAttribute("data-milkweed-hidden-invite"), "1");
+  assert.equal(settingsInviteLink.getAttribute("data-milkweed-hidden-invite"), "1");
+  const replacements = ctx.document.querySelectorAll('[data-milkweed-invite-replacement="1"]');
+  assert.equal(replacements.length, 3, "Sidebar, gear popover, and Settings 'Invite a friend, get $30' items must all be replaced");
+  const firstReplacementLink = replacements[0].querySelector(".mw-invite-replacement-link");
+  assert.equal(firstReplacementLink.style.getPropertyValue("--mw-invite-fg"), "rgb(255, 105, 45)");
+  assert.equal(firstReplacementLink.textContent, "Milkweed");
 
-  const settingsBtn = ctx.document.getElementById("milkweed-sidebar-settings-btn");
-  assert.ok(settingsBtn);
-  assert.equal(settingsBtn.style.getPropertyValue("--mw-nav-orange"), "rgb(255, 105, 45)");
-  assert.equal(settingsBtn.style.getPropertyValue("--mw-invite-fg"), "rgb(255, 105, 45)");
-  assert.equal(settingsBtn.style.getPropertyValue("--mw-invite-radius"), "10px");
-  assert.equal(settingsBtn.hasAttribute("aria-haspopup"), false, "Must omit aria-haspopup per viewport-aware-dropdowns");
-  assert.equal(settingsBtn.getAttribute("aria-expanded"), "false");
+  // 3. Clicking the Milkweed icon next to the Monarch logo opens Milkweed's full Config Page in place of "Invite a friend, get $30"
+  headerBrandBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
 
-  // 3. Clicking the button opens the Milkweed settings popover upward from bottom-left
-  settingsBtn.click();
-  assert.equal(settingsBtn.getAttribute("aria-expanded"), "true");
-  const popover = ctx.document.getElementById("milkweed-sidebar-settings-popover");
-  assert.ok(popover);
-  assert.notEqual(popover.getAttribute("role"), "menu", "Control group popover must not claim role='menu'");
-  assert.equal(popover.hidden, false);
+  assert.equal(pushedRoute, "/settings/referrals");
+  assert.equal(docEl.getAttribute("data-milkweed-config-route"), "1");
+  assert.equal(ctx.document.title, "Milkweed | Monarch");
+  assert.equal(headerBrandBtn.getAttribute("aria-current"), "page");
 
-  // Toggle Kill Goldi & Auto-sync and change Lookback + Tolerance
-  const killSw = popover.querySelector('[data-mw-sb-switch="killGoldi"]');
+  // Settings left sub-navigation stays visible while native referral pane is hidden and replaced by #milkweed-monarch-config-page
+  assert.equal(settingsSubnav.getAttribute("data-milkweed-hidden-referrals"), null, "Settings left subnav must remain visible");
+  assert.equal(nativeReferralCard.getAttribute("data-milkweed-hidden-referrals"), "1", "Native 'Invite a friend, get $30' pane must be hidden");
+
+  const configPage = ctx.document.getElementById("milkweed-monarch-config-page");
+  assert.ok(configPage, "Milkweed Config Page must mount inside the Settings detail pane");
+  assert.equal(configPage.parentElement, settingsDetailPane);
+  assert.match(configPage.textContent, /cwm@cwmoriarty\.com · 24 loaded/);
+  assert.ok(
+    configPage.querySelector('a[href="https://www.costco.com/myaccount/#/app/uga/ordersandpurchases"]'),
+    "Costco Open link must use current SPA orders URL"
+  );
+  assert.ok(
+    configPage.querySelector('a[href="https://www.amazon.com/your-orders/orders"]'),
+    "Amazon Open link must use /your-orders/orders"
+  );
+
+  // 4. Exercise config controls: enable Target connector, verify failed toggle rollback on Costco, toggle Kill Goldi, change Lookback + Extra tag
+  const targetSwitch = ctx.document.getElementById("mw-cfg-conn-target");
+  assert.ok(targetSwitch);
+  assert.equal(targetSwitch.getAttribute("aria-checked"), "false");
+  targetSwitch.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(sentMessages.some((m) => m.type === "MONARCH_RS_SET_CONNECTOR_ENABLED" && m.connectorId === "target" && m.enabled === true));
+  assert.equal(ctx.document.getElementById("mw-cfg-conn-target").getAttribute("aria-checked"), "true");
+
+  const costcoSwitch = ctx.document.getElementById("mw-cfg-conn-costco");
+  assert.ok(costcoSwitch);
+  assert.equal(costcoSwitch.getAttribute("aria-checked"), "false");
+  costcoSwitch.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(
+    ctx.document.getElementById("mw-cfg-conn-costco").getAttribute("aria-checked"),
+    "false",
+    "Failed connector toggle without needsPermissionGrant must revert aria-checked"
+  );
+
+  const killSw = ctx.document.getElementById("mw-cfg-kill-goldi");
   killSw.click();
-  assert.equal(killSw.getAttribute("aria-checked"), "true");
   assert.equal(storageData.kill_goldi, true);
   assert.equal(docEl.getAttribute("data-milkweed-kill-goldi"), "1");
 
-  const autoSw = popover.querySelector('[data-mw-sb-switch="autoSyncTier1"]');
-  autoSw.click();
-  assert.equal(storageData.auto_sync_tier1, true);
-
-  const lookbackSel = ctx.document.getElementById("mw-sidebar-lookback");
-  lookbackSel.value = "365";
-  lookbackSel.dispatch("change");
+  const lbSel = ctx.document.getElementById("mw-cfg-lookback");
+  lbSel.value = "365";
+  lbSel.dispatch("change");
   assert.equal(storageData.lookback_days, 365);
 
-  const tolSel = ctx.document.getElementById("mw-sidebar-tolerance");
-  tolSel.value = "0.05";
-  tolSel.dispatch("change");
-  assert.equal(storageData.tolerance, 0.05);
+  const tagSel = ctx.document.getElementById("mw-cfg-custom-tag");
+  tagSel.value = "Reimbursable";
+  tagSel.dispatch("change");
+  assert.equal(storageData.custom_tag, "Reimbursable");
 
-  // Escape closes the popover and returns focus to the bottom-left Milkweed button
-  for (const fn of docListeners.get("keydown") || []) {
-    fn({ key: "Escape", stopPropagation() {} });
+  // 5. Clicking the Milkweed icon next to the Monarch logo again returns to the previous route (/dashboard) and tears down the config page
+  const countBeforeLeave = getStateCount;
+  headerBrandBtn.click();
+  assert.equal(pushedRoute, "/dashboard");
+  assert.equal(docEl.getAttribute("data-milkweed-config-route"), null);
+  assert.equal(ctx.document.getElementById("milkweed-monarch-config-page"), null);
+  assert.equal(ctx.document.title, "Dashboard | Monarch");
+
+  // 6. Returning to Milkweed config re-hydrates fresh background state AND preserves a saved custom tag not returned by tags API
+  storageData.custom_tag = "CustomOfflineTag";
+  mockIgnoredCount = 0;
+  headerBrandBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(getStateCount > countBeforeLeave, "Revisiting /settings/referrals must re-hydrate fresh state");
+  const reopenedPage = ctx.document.getElementById("milkweed-monarch-config-page");
+  assert.match(reopenedPage.textContent, /Ignored retail charges: 0/);
+  const reopenedTagSel = ctx.document.getElementById("mw-cfg-custom-tag");
+  assert.equal(reopenedTagSel.value, "CustomOfflineTag", "Saved custom_tag must remain selected even if absent from Monarch tags list");
+});
+
+test("Retail Sync milkweed:trigger-retail-sync-scan reads saved storage settings before scanning instead of overwriting with defaults", async () => {
+  const retailPageSrc = fs.readFileSync(
+    path.join(EXT_DIR, "src/content/monarchRetailSyncPage.js"),
+    "utf8"
+  );
+
+  const storageData = {
+    lookback_days: 365,
+    tolerance: 0.05,
+    split_mode: "single",
+    custom_tag: "Tax",
+  };
+  const sentMessages = [];
+  const winListeners = new Map();
+  let storageChangeListener = null;
+
+  function makeNode(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      nodeType: 1,
+      tagName: String(tag || "div").toUpperCase(),
+      id: "",
+      className: "",
+      textContent: "",
+      value: "",
+      hidden: false,
+      children: [],
+      parentElement: null,
+      style: { setProperty() {}, removeProperty() {} },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === "id") this.id = String(v);
+        if (k === "class") this.className = String(v);
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      appendChild(c) {
+        c.parentElement = this;
+        this.children.push(c);
+        return c;
+      },
+      append(...ns) { ns.forEach((n) => this.appendChild(n)); },
+      replaceChildren(...ns) {
+        this.children = [];
+        ns.forEach((n) => this.appendChild(n));
+      },
+      insertBefore(c) { return this.appendChild(c); },
+      remove() {
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((x) => x !== this);
+          this.parentElement = null;
+        }
+      },
+      closest() { return null; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    return node;
   }
-  assert.equal(settingsBtn.getAttribute("aria-expanded"), "false");
-  assert.equal(popover.hidden, true);
-  assert.equal(focusedNode, settingsBtn);
 
-  // Reopen and click Retailers ↗
-  settingsBtn.click();
-  const retailersBtn = popover.querySelector(".mw-sb-secondary-btn");
-  retailersBtn.click();
-  assert.deepEqual(JSON.parse(JSON.stringify(sentMessages.at(-1))), {
-    type: "OPEN_MILKWEED_TAB",
-    autoScan: false,
-    initialView: "retailers",
+  const docEl = makeNode("html");
+  const head = makeNode("head");
+  const body = makeNode("body");
+  const main = makeNode("main");
+  body.appendChild(main);
+  docEl.append(head, body);
+
+  // Keep MONARCH_RS_GET_STATE intentionally slow (pending) when trigger-retail-sync-scan fires
+  let resolveSlowState;
+  const ctx = vm.createContext({
+    console,
+    Promise,
+    Date,
+    Set,
+    Map,
+    Array,
+    Object,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    JSON,
+    Math,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn) => fn(),
+    CustomEvent: class {
+      constructor(type, init = {}) { this.type = type; this.detail = init.detail; }
+    },
+    PopStateEvent: class {
+      constructor(type) { this.type = type; }
+    },
+    browser: {
+      runtime: {
+        id: "milkweed-ext-id",
+        sendMessage: (msg) => {
+          sentMessages.push(msg);
+          if (msg?.type === "MONARCH_RS_GET_STATE") {
+            return new Promise((resolve) => { resolveSlowState = resolve; });
+          }
+          if (msg?.type === "MONARCH_RS_RUN_SCAN") {
+            return Promise.resolve({
+              ok: true,
+              state: {
+                receiptCount: 4,
+                untaggedTxCount: 2,
+                counts: { direct: 0, split: 0, tip: 0, refund: 0, near: 0, orphan: 0 },
+                matches: [],
+                nearMatches: [],
+                orphanCharges: [],
+                unmatchedReceipts: [],
+                verboseLog: [],
+              },
+            });
+          }
+          return Promise.resolve({ ok: true });
+        },
+        onMessage: { addListener() {} },
+      },
+      storage: {
+        local: {
+          get: async (keys) => {
+            const out = {};
+            for (const k of [].concat(keys || [])) {
+              if (k in storageData) out[k] = storageData[k];
+            }
+            return out;
+          },
+          set: async (patch) => Object.assign(storageData, patch),
+        },
+        onChanged: {
+          addListener(fn) { storageChangeListener = fn; },
+        },
+      },
+    },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { origin: "https://app.monarch.com", hostname: "app.monarch.com", pathname: "/settings/referrals" },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent(evt) {
+      for (const fn of winListeners.get(evt.type) || []) fn(evt);
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    matchMedia: () => ({ matches: true }),
+    document: {
+      head,
+      body,
+      documentElement: docEl,
+      getElementById: (id) => (id === "milkweed-retail-sync-bar" ? main.children.find((c) => c.id === id) || null : null),
+      createElement: (tag) => makeNode(tag),
+      createElementNS: (_ns, tag) => makeNode(tag),
+      querySelector: (s) => (s === "main" ? main : null),
+      querySelectorAll: () => [],
+    },
   });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInContext(retailPageSrc, ctx);
+
+  // Navigate to /transactions/retail-sync and fire scan trigger BEFORE MONARCH_RS_GET_STATE resolves
+  ctx.location.pathname = "/transactions/retail-sync";
+  ctx.dispatchEvent(new ctx.CustomEvent("milkweed:location-change"));
+  ctx.dispatchEvent(new ctx.CustomEvent("milkweed:trigger-retail-sync-scan"));
+  await new Promise((r) => setTimeout(r, 20));
+
+  const runScanMsg = sentMessages.find((m) => m.type === "MONARCH_RS_RUN_SCAN");
+  assert.ok(runScanMsg, "Must dispatch MONARCH_RS_RUN_SCAN");
+  assert.equal(runScanMsg.lookbackDays, 365, "Must preserve saved 365-day lookback instead of default 60");
+  assert.equal(runScanMsg.tolerance, 0.05, "Must preserve saved ±$0.05 tolerance");
+  assert.equal(runScanMsg.splitMode, "single", "Must preserve saved split_mode");
+  assert.equal(runScanMsg.customTag, "Tax", "Must preserve saved custom_tag");
+
+  // Verify live storage.onChanged syncs custom_tag on /transactions/retail-sync
+  assert.ok(typeof storageChangeListener === "function");
+  storageChangeListener({ custom_tag: { newValue: "Reimbursable" } }, "local");
+  if (resolveSlowState) resolveSlowState({ ok: true, retailers: [], categories: [] });
+  await new Promise((r) => setTimeout(r, 15));
+
+  ctx.dispatchEvent(new ctx.CustomEvent("milkweed:trigger-retail-sync-scan"));
+  await new Promise((r) => setTimeout(r, 20));
+  const secondScanMsg = sentMessages.filter((m) => m.type === "MONARCH_RS_RUN_SCAN")[1];
+  assert.equal(secondScanMsg?.customTag, "Reimbursable", "storage.onChanged must live-update customTag");
 });

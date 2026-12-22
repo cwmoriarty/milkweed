@@ -28,6 +28,7 @@ import { AmazonClient } from "../../extension/src/clients/amazonClient.js";
 import { parseLightweightHtml } from "../../extension/src/utils/htmlParser.js";
 import { computeQuickActionStores } from "../../extension/src/utils/quickActions.js";
 import { renderMatchesRows } from "../../extension/src/popup/tableRenderer.js";
+import { syncFormControlsFromStorageChanges } from "../../extension/src/popup/helpers.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(__dirname, "../fixtures");
@@ -976,4 +977,56 @@ test("0-receipt & scan-hang root-cause fixes: LiteNode.previousElementSibling da
   assert.equal(partialReceipts.length, 1, "Target receipts must still be returned even if another connector times out");
   assert.equal(partialReceipts[0].orderId, "TGT-1");
   assert.ok(progressMsgs.some((m) => /Amazon.*timed out/i.test(m)));
+});
+
+test("syncFormControlsFromStorageChanges syncs custom_tag and enabled_connectors checkboxes cleanly", () => {
+  const createdOptions = [];
+  const customTagSelect = {
+    value: "",
+    children: [{ value: "", textContent: "None" }],
+    ownerDocument: {
+      createElement(tag) {
+        const opt = { tagName: tag.toUpperCase(), value: "", textContent: "" };
+        createdOptions.push(opt);
+        return opt;
+      },
+    },
+    appendChild(opt) {
+      this.children.push(opt);
+    },
+  };
+  const cbAmazon = { value: "amazon", checked: true };
+  const cbTarget = { value: "target", checked: false };
+  const cbCostco = { value: "costco", checked: false };
+
+  const first = syncFormControlsFromStorageChanges(
+    {
+      custom_tag: { newValue: "Reimbursable" },
+      enabled_connectors: { newValue: ["amazon", "target"] },
+    },
+    {
+      customTagSelect,
+      connectorCheckboxes: [cbAmazon, cbTarget, cbCostco],
+    }
+  );
+  assert.equal(first.connectorsChanged, true);
+  assert.equal(customTagSelect.value, "Reimbursable");
+  assert.equal(createdOptions.length, 1);
+  assert.equal(cbAmazon.checked, true);
+  assert.equal(cbTarget.checked, true);
+  assert.equal(cbCostco.checked, false);
+
+  // Calling again with identical connector set reports connectorsChanged: false (prevents duplicate checkSessions)
+  const second = syncFormControlsFromStorageChanges(
+    {
+      enabled_connectors: { newValue: ["amazon", "target"] },
+      custom_tag: { newValue: "" },
+    },
+    {
+      customTagSelect,
+      connectorCheckboxes: [cbAmazon, cbTarget, cbCostco],
+    }
+  );
+  assert.equal(second.connectorsChanged, false);
+  assert.equal(customTagSelect.value, "");
 });

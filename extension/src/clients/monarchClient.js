@@ -791,12 +791,14 @@ export class MonarchClient {
         truncated = total === null || offset < total;
         break;
       }
+      const reqLimit = Math.min(pageSize, Math.max(1, maxTransactions - offset));
       const data =
         first ||
-        (await this._fetchTransactionsPageWithRetry({ startDate, endDate, limit: pageSize, offset, search, signal }));
+        (await this._fetchTransactionsPageWithRetry({ startDate, endDate, limit: reqLimit, offset, search, signal }));
       first = null;
       const block = data?.allTransactions;
-      const batch = block?.results || [];
+      const rawBatch = block?.results || [];
+      const batch = rawBatch.length > maxTransactions - offset ? rawBatch.slice(0, maxTransactions - offset) : rawBatch;
       total = block?.totalCount ?? total ?? batch.length;
       rows.push(...batch);
       offset += batch.length;
@@ -1168,5 +1170,10 @@ export class MonarchClient {
       onProgress?.(`Monarch Retail Sync: found ${receipts.length} unmatched official order(s) to reconcile.`);
     }
     return receipts;
+  }
+
+  async fetchTransactionsInRange({ startDate, endDate, maxTransactions = 3000, signal = null, onPage = null } = {}) {
+    if (!this.token) await this.autoDetectToken();
+    return this._fetchAllPages({ startDate, endDate, pageSize: 200, maxTransactions, signal, onPage });
   }
 }

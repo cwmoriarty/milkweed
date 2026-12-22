@@ -32,6 +32,9 @@ import {
   broadcastMonarchPrefMessage,
   installAutoScanTrigger,
   syncFormControlsFromStorageChanges,
+  bindMapPermissionsToggle,
+  RETAILER_SIGNIN_URLS,
+  renderDebugPanelsFromStorage,
 } from "./helpers.js";
 import { populateMatchDrawer, renderMatchesRows } from "./tableRenderer.js";
 import { initReasonTooltipController, createReasonTooltipTrigger, hideReasonTooltip } from "./reasonTooltip.js";
@@ -105,14 +108,6 @@ const quickActionBarEl = document.getElementById("quick-action-bar");
 const ignoredChargesSummaryEl = document.getElementById("ignored-charges-summary");
 const clearIgnoredBtn = document.getElementById("clear-ignored-btn");
 
-const RETAILER_SIGNIN_URLS = {
-  amazon: "https://www.amazon.com/your-orders/orders",
-  target: "https://www.target.com/orders",
-  shop_app: "https://shop.com/orders",
-  walmart: "https://www.walmart.com/orders",
-  costco: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases",
-};
-
 let lastRetailerChecks = [];
 let lastScanState = null;
 let currentView = "main";
@@ -124,36 +119,18 @@ const IS_SAFARI =
   /^((?!chrome|android|crios|fxios).)*safari/i.test(navigator.userAgent || "");
 
 async function refreshDebugPanel() {
-  const enabled = debugModeToggle ? debugModeToggle.checked : false;
-  if (debugPanel) debugPanel.hidden = !enabled;
-  if (monarchDebugPanel) monarchDebugPanel.hidden = !enabled;
-  if (retailerDebugPanel) retailerDebugPanel.hidden = !enabled;
-  if (!enabled) return;
-  try {
-    const data = await browserAPI.storage.local.get([
-      "monarch_sync_diag",
-      "monarch_client_diag",
-      "monarch_gql_diag",
-      "amazon_diag",
-      "shop_app_diag",
-      "monarch_token",
-      "enabled_connectors",
-      "error_log",
-    ]);
-    const { monarchReport, retailerReport, fullReport } = buildRedactedDebugReports(
-      data,
-      lastRetailerChecks,
-      navigator.userAgent
-    );
-    if (monarchDebugOutput) monarchDebugOutput.textContent = JSON.stringify(monarchReport, null, 2);
-    if (retailerDebugOutput) retailerDebugOutput.textContent = JSON.stringify(retailerReport, null, 2);
-    if (debugOutput) debugOutput.textContent = JSON.stringify(fullReport, null, 2);
-  } catch (e) {
-    const errText = `Debug read error: ${e?.message || e}`;
-    if (monarchDebugOutput) monarchDebugOutput.textContent = errText;
-    if (retailerDebugOutput) retailerDebugOutput.textContent = errText;
-    if (debugOutput) debugOutput.textContent = errText;
-  }
+  return renderDebugPanelsFromStorage({
+    enabled: debugModeToggle ? debugModeToggle.checked : false,
+    browserAPI,
+    lastRetailerChecks,
+    userAgent: navigator.userAgent,
+    debugPanel,
+    monarchDebugPanel,
+    retailerDebugPanel,
+    monarchDebugOutput,
+    retailerDebugOutput,
+    debugOutput,
+  });
 }
 const undoBtn = document.getElementById("undo-btn");
 const appFooterEl = document.getElementById("app-footer");
@@ -1013,7 +990,7 @@ function setupEventListeners() {
   });
 
   clearIgnoredBtn?.addEventListener("click", clearIgnoredCharges);
-
+  bindMapPermissionsToggle({ checkboxEl: document.getElementById("map-external-toggle"), browserAPI, logDiag });
   browserAPI.runtime?.onMessage?.addListener?.((msg) => {
     if (msg?.type === "SCAN_PROGRESS") {
       if (!scanBtn?.disabled && !bgPollTimer) return;
@@ -1058,7 +1035,17 @@ function setupEventListeners() {
     if (changes.kill_goldi !== undefined && killGoldiToggle) {
       killGoldiToggle.checked = Boolean(changes.kill_goldi.newValue);
     }
-    syncFormControlsFromStorageChanges(changes, { lookbackSelect, toleranceSelect, splitModeSelect, autoSyncToggle });
+    const syncResult = syncFormControlsFromStorageChanges(changes, {
+      lookbackSelect,
+      toleranceSelect,
+      splitModeSelect,
+      autoSyncToggle,
+      customTagSelect,
+      connectorCheckboxes: document.querySelectorAll("#retailer-toggles .retailer-checkbox input"),
+    });
+    if (syncResult?.connectorsChanged) {
+      checkSessions().catch(e => logDiag("popup.storage.connectors", e));
+    }
     if (changes.enable_evs_chart !== undefined && evsChartToggle) {
       evsChartToggle.checked =
         changes.enable_evs_chart.newValue !== undefined

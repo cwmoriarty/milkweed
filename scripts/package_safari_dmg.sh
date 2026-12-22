@@ -18,6 +18,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/build/safari"
 DIST_DIR="${REPO_ROOT}/dist"
 VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "${REPO_ROOT}/extension/manifest.json")"
+BUILD_NUMBER="${BUILD_NUMBER:-$(date -u +%Y%m%d.%H%M%S)}"
 VERSIONED_DMG="${DIST_DIR}/Milkweed-Safari-v${VERSION}.dmg"
 VERSIONED_ZIP="${DIST_DIR}/Milkweed-Safari-v${VERSION}.zip"
 
@@ -50,6 +51,8 @@ xcodebuild \
   -scheme "Milkweed" \
   -configuration Release \
   -derivedDataPath "${DERIVED_DIR}" \
+  MARKETING_VERSION="${VERSION}" \
+  CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
   ARCHS="arm64 x86_64" \
   ONLY_ACTIVE_ARCH=NO \
   CODE_SIGNING_ALLOWED=NO \

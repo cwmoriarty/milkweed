@@ -201,6 +201,14 @@
 
   function isOnTransactionsSectionRoute() {
     const path = String(window.location?.pathname || "");
+    const search = String(window.location?.search || "");
+    if (path === "/transactions/map" || path.startsWith("/transactions/map/")) return false;
+    if (
+      (path === "/transactions" || path === "/transactions/") &&
+      /(?:^\?|&)view=milkweed(?:-map)?(?:&|$)/i.test(search)
+    ) {
+      return false;
+    }
     return path === "/transactions" || path.startsWith("/transactions/");
   }
 
@@ -1130,44 +1138,94 @@
     }
   }
 
-  async function hydrateFromBackground() {
-    if (state.hydrating) return;
-    state.hydrating = true;
+  let hydrateInFlight = null;
+
+  async function readStoredScanSettings() {
     try {
-      const res = await sendRuntimeMessage({ type: "MONARCH_RS_GET_STATE" });
-      if (!res || !res.ok) {
-        state.hydrated = true;
-        return;
+      const getter = browserAPI?.storage?.local?.get;
+      if (typeof getter !== "function") return false;
+      const stored = await getter.call(browserAPI.storage.local, [
+        "lookback_days",
+        "tolerance",
+        "split_mode",
+        "custom_tag",
+      ]);
+      if (!stored || typeof stored !== "object") return false;
+      let applied = false;
+      if (stored.lookback_days !== undefined) {
+        state.settings.lookbackDays = Math.max(1, Math.min(1825, Number(stored.lookback_days) || 60));
+        applied = true;
       }
-      state.hydrated = true;
-      if (res.settings) {
-        state.settings = { ...state.settings, ...res.settings };
+      if (stored.tolerance !== undefined) {
+        const t = Number(stored.tolerance);
+        if (Number.isFinite(t)) {
+          state.settings.tolerance = t;
+          applied = true;
+        }
       }
-      if (Array.isArray(res.retailers)) {
-        state.retailers = res.retailers;
+      if (stored.split_mode) {
+        state.settings.splitMode = String(stored.split_mode) === "single" ? "single" : "split";
+        applied = true;
       }
-      if (Array.isArray(res.categories) && res.categories.length > 0) {
-        state.categories = res.categories;
+      if (stored.custom_tag !== undefined) {
+        state.settings.customTag = stored.custom_tag ? String(stored.custom_tag) : "";
+        applied = true;
       }
-      if (res.reconciledOrders && typeof res.reconciledOrders === "object") {
-        state.reconciledOrders = res.reconciledOrders;
-      }
-      state.undoSummary = res.undoSummary || null;
-      if (res.inProgress) {
-        state.scanning = true;
-        state.verboseLog = Array.isArray(res.verboseLog) ? res.verboseLog : [];
-        state.statusText = state.verboseLog[state.verboseLog.length - 1] || "Receipt scan in progress…";
-      } else if (res.scanState) {
-        ingestScanState(res.scanState);
-      }
-      renderAll();
-    } finally {
-      state.hydrating = false;
+      return applied;
+    } catch (_) {
+      return false;
     }
+  }
+
+  async function hydrateFromBackground() {
+    if (hydrateInFlight) return hydrateInFlight;
+    state.hydrating = true;
+    hydrateInFlight = (async () => {
+      try {
+        const res = await sendRuntimeMessage({ type: "MONARCH_RS_GET_STATE" });
+        if (!res || !res.ok) {
+          state.hydrated = true;
+          return;
+        }
+        state.hydrated = true;
+        if (res.settings && !state.scanning) {
+          state.settings = { ...state.settings, ...res.settings };
+        }
+        if (Array.isArray(res.retailers)) {
+          state.retailers = res.retailers;
+        }
+        if (Array.isArray(res.categories) && res.categories.length > 0) {
+          state.categories = res.categories;
+        }
+        if (res.reconciledOrders && typeof res.reconciledOrders === "object") {
+          state.reconciledOrders = res.reconciledOrders;
+        }
+        state.undoSummary = res.undoSummary || null;
+        if (res.inProgress) {
+          state.scanning = true;
+          state.verboseLog = Array.isArray(res.verboseLog) ? res.verboseLog : [];
+          state.statusText = state.verboseLog[state.verboseLog.length - 1] || "Receipt scan in progress…";
+        } else if (res.scanState && !state.scanning) {
+          ingestScanState(res.scanState);
+        }
+        renderAll();
+      } finally {
+        state.hydrating = false;
+        hydrateInFlight = null;
+      }
+    })();
+    return hydrateInFlight;
   }
 
   async function runInPageScan() {
     if (state.scanning || state.applying) return;
+    if (!state.hydrated) {
+      const loadedFromStorage = await readStoredScanSettings();
+      if (!loadedFromStorage) {
+        await hydrateFromBackground();
+        if (state.scanning || state.applying) return;
+      }
+    }
     state.collapsed = false;
     state.scanning = true;
     state.statusIsAlert = false;
@@ -2762,7 +2820,11 @@
 
   function teardownRetailSyncDom() {
     document.documentElement?.removeAttribute?.("data-milkweed-retail-sync-active");
-    document.getElementById(RETAIL_SYNC_BAR_ID)?.remove?.();
+    const bar = document.getElementById(RETAIL_SYNC_BAR_ID);
+    if (bar) {
+      bar.remove?.();
+      state.hydrated = false;
+    }
     document.getElementById(RETAIL_SYNC_DRAWER_ID)?.remove?.();
     document.querySelectorAll?.(`[${RETAIL_SYNC_ROW_ATTR}="1"]`)?.forEach((el) => el.remove?.());
   }
@@ -2805,7 +2867,12 @@
       el.closest(`#${RETAIL_SYNC_BAR_ID}`) ||
         el.closest(`#${RETAIL_SYNC_DRAWER_ID}`) ||
         el.closest(`[${RETAIL_SYNC_ROW_ATTR}="1"]`) ||
-        el.closest(`[${RETAIL_SYNC_TAB_ATTR}="1"]`)
+        el.closest(`[${RETAIL_SYNC_TAB_ATTR}="1"]`) ||
+        el.closest("#milkweed-transaction-map-page") ||
+        el.closest("#milkweed-sidebar-map-nav") ||
+        el.closest('[data-milkweed-map-tab-link="1"]') ||
+        el.closest("#milkweed-analytics-page") ||
+        el.closest("#milkweed-sidebar-hub-nav")
     );
   }
 
@@ -2874,6 +2941,16 @@
     if (changes.split_mode?.newValue) {
       state.settings.splitMode = String(changes.split_mode.newValue);
       touched = true;
+    }
+    if (changes.custom_tag !== undefined) {
+      state.settings.customTag = changes.custom_tag.newValue ? String(changes.custom_tag.newValue) : "";
+      touched = true;
+    }
+    if (changes.enabled_connectors !== undefined) {
+      state.hydrated = false;
+      if (isOnRetailSyncRoute()) {
+        hydrateFromBackground();
+      }
     }
     if (changes[RECONCILED_ORDERS_KEY]?.newValue && typeof changes[RECONCILED_ORDERS_KEY].newValue === "object") {
       state.reconciledOrders = changes[RECONCILED_ORDERS_KEY].newValue;

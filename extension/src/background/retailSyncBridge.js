@@ -14,17 +14,17 @@ import { mergeReceiptNoteWithExisting, sleepMs } from "../clients/monarchUtils.j
 import { classifyMonarchError } from "../utils/monarchRecovery.js";
 import { peekUndoEntry, popUndoEntry, pushUndoEntry, replaceTopUndoEntry } from "../utils/undoStack.js";
 import { lookupReconciledOrder, readReconciledOrdersLedger, recordReconciledMatches, removeReconciledTransactions } from "../engine/officialRetailSync.js";
-import { logDiag } from "../utils/diag.js";
+import { logDiag, redactDiagMessage } from "../utils/diag.js";
 
 const SCAN_CACHE_TTL_MS = 30 * 60 * 1000;
 const RETAILER_CHECK_TIMEOUT_MS = 4500;
 
 const RETAILER_SIGNIN_URLS = Object.freeze({
-  amazon: "https://www.amazon.com/gp/css/order-history",
+  amazon: "https://www.amazon.com/your-orders/orders",
   target: "https://www.target.com/orders",
   shop_app: "https://shop.com/orders",
   walmart: "https://www.walmart.com/orders",
-  costco: "https://www.costco.com/OrderStatusCmd",
+  costco: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases",
 });
 
 function formatSyncFailureReason(err, orderId = "") {
@@ -166,6 +166,36 @@ async function checkRetailersSnapshot(browserAPI, { runLiveAuthCheck = true } = 
   }
 
   return checks;
+}
+
+async function listAllConnectorsSnapshot() {
+  const registry = new ConnectorRegistry();
+  const enabledIds = await registry.getEnabledConnectorIds();
+  const enabledSet = new Set(enabledIds);
+  return registry.getAll().map((c) => ({
+    id: c.id,
+    displayName: c.displayName,
+    enabled: enabledSet.has(c.id),
+    signinUrl: RETAILER_SIGNIN_URLS[c.id] || "",
+  }));
+}
+
+function redactDiagObject(val, depth = 0) {
+  if (depth > 6 || val === null || val === undefined) return val;
+  if (typeof val === "string") return redactDiagMessage(val);
+  if (Array.isArray(val)) return val.map((item) => redactDiagObject(item, depth + 1));
+  if (typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (/(?:token|secret|password|cookie|authorization)/i.test(k) && typeof v === "string") {
+        out[k] = "[redacted]";
+      } else {
+        out[k] = redactDiagObject(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return val;
 }
 
 export function enrichMatchForRetailSyncPage(
@@ -324,6 +354,9 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
         "split_mode",
         "custom_tag",
         "auto_sync_tier1",
+        "kill_goldi",
+        "enable_evs_chart",
+        "debug_mode",
         "learned_category_rules",
         "ignored_tx_ids",
         "last_scan_state",
@@ -335,13 +368,18 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
       splitMode: String(stored.split_mode || "split"),
       customTag: stored.custom_tag ? String(stored.custom_tag) : "",
       autoSyncTier1: Boolean(stored.auto_sync_tier1),
+      killGoldi: Boolean(stored.kill_goldi),
+      enableEvsChart: stored.enable_evs_chart !== false,
+      debugMode: Boolean(stored.debug_mode),
     };
+    const ignoredCount = Array.isArray(stored.ignored_tx_ids) ? stored.ignored_tx_ids.length : 0;
 
     const runtimeStatus = typeof getScanRuntimeStatus === "function" ? getScanRuntimeStatus() : { inProgress: false, verboseLog: [] };
-    const [reconciledOrders, topUndo, retailers] = await Promise.all([
+    const [reconciledOrders, topUndo, retailers, allConnectors] = await Promise.all([
       readReconciledOrdersLedger(browserAPI),
       peekUndoEntry(),
       checkRetailersSnapshot(browserAPI, { runLiveAuthCheck: message?.checkRetailers !== false }),
+      listAllConnectorsSnapshot(),
     ]);
 
     let categories = [];
@@ -392,6 +430,8 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
       monarchConnected,
       monarchRateLimited,
       settings,
+      ignoredCount,
+      allConnectors,
       retailers,
       categories,
       tags,
@@ -399,6 +439,106 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
       reconciledOrders,
       undoSummary: summarizeUndoEntry(topUndo),
     };
+  }
+
+  if (type === "MONARCH_RS_SET_CONNECTOR_ENABLED") {
+    const connectorId = String(message?.connectorId || "").trim();
+    const enabled = Boolean(message?.enabled);
+    const registry = new ConnectorRegistry();
+    const connector = registry.get(connectorId);
+    if (!connector) {
+      return { ok: false, error: `Unknown connector: ${connectorId}` };
+    }
+
+    if (enabled) {
+      let hasPerm = false;
+      try {
+        hasPerm = await connector.hasPermissions();
+      } catch (e) {
+        logDiag("retailSyncBridge.connectorPermCheck", e);
+      }
+      if (!hasPerm) {
+        let granted = false;
+        try {
+          granted = await connector.requestPermissions();
+        } catch (e) {
+          logDiag("retailSyncBridge.connectorPermReq", e);
+        }
+        if (!granted) {
+          const rechecked = await connector.hasPermissions().catch(() => false);
+          if (!rechecked) {
+            return {
+              ok: false,
+              needsPermissionGrant: true,
+              connectorId,
+              displayName: connector.displayName,
+              error: `Browser permission is required for ${connector.displayName}.`,
+            };
+          }
+        }
+      }
+    }
+
+    const currentIds = await registry.getEnabledConnectorIds();
+    const nextSet = new Set(currentIds);
+    if (enabled) nextSet.add(connectorId);
+    else nextSet.delete(connectorId);
+    if (nextSet.size === 0) nextSet.add("amazon");
+    const nextIds = Array.from(nextSet);
+    await registry.setEnabledConnectorIds(nextIds);
+
+    if (typeof refreshBadge === "function") {
+      refreshBadge().catch((e) => logDiag("retailSyncBridge.toggleConnector.badge", e));
+    }
+
+    const [allConnectors, retailers] = await Promise.all([
+      listAllConnectorsSnapshot(),
+      checkRetailersSnapshot(browserAPI, { runLiveAuthCheck: true }),
+    ]);
+    return { ok: true, allConnectors, retailers };
+  }
+
+  if (type === "MONARCH_RS_CLEAR_IGNORED_CHARGES") {
+    try {
+      await browserAPI?.storage?.local?.remove?.(["ignored_tx_ids", "ignored_tx_meta"]);
+      if (typeof refreshBadge === "function") {
+        refreshBadge().catch((e) => logDiag("retailSyncBridge.clearIgnored.badge", e));
+      }
+      return { ok: true, ignoredCount: 0 };
+    } catch (e) {
+      logDiag("retailSyncBridge.clearIgnored", e);
+      return { ok: false, error: e?.message || "Could not clear ignored charges" };
+    }
+  }
+
+  if (type === "MONARCH_RS_GET_DIAGNOSTICS") {
+    const data =
+      (await browserAPI?.storage?.local?.get?.([
+        "monarch_token",
+        "monarch_sync_diag",
+        "monarch_client_diag",
+        "monarch_gql_diag",
+        "enabled_connectors",
+        "amazon_diag",
+        "shop_app_diag",
+        "error_log",
+      ])) || {};
+    const version = browserAPI?.runtime?.getManifest?.()?.version || "";
+    const recentErrors = Array.isArray(data.error_log)
+      ? data.error_log.slice(-25).map((e) => redactDiagObject(e))
+      : [];
+    const report = {
+      version,
+      hasStoredMonarchToken: Boolean(data.monarch_token),
+      enabledConnectors: Array.isArray(data.enabled_connectors) ? data.enabled_connectors : ["amazon"],
+      monarchSyncDiag: redactDiagObject(data.monarch_sync_diag || null),
+      monarchClientDiag: redactDiagObject(data.monarch_client_diag || null),
+      lastGqlErrorDiag: redactDiagObject(data.monarch_gql_diag || null),
+      amazonDiag: redactDiagObject(data.amazon_diag || null),
+      shopAppDiag: redactDiagObject(data.shop_app_diag || null),
+      recentErrors,
+    };
+    return { ok: true, report };
   }
 
   if (type === "MONARCH_RS_RUN_SCAN") {

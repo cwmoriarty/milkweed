@@ -393,11 +393,20 @@ test("retailSyncBridge handles in-page MONARCH_RS_* scan, split preview, manual 
     tolerance: 0.01,
     split_mode: "split",
     enabled_connectors: ["amazon"],
+    ignored_tx_ids: ["tx-ignored-1", "tx-ignored-2"],
+    error_log: [{ context: "test", message: "Signed in as shopper@example.com with Token supersecret99999999" }],
     retailer_account_emails: { amazon: "shopper@example.com" },
     retailer_last_scan_counts: { amazon: { count: 14, scannedAt: Date.now() } },
   };
   const broadcastPayloads = [];
   const mockApi = {
+    runtime: {
+      getManifest: () => ({ version: "2.4.0" }),
+    },
+    permissions: {
+      contains: async () => true,
+      request: async () => true,
+    },
     storage: {
       local: {
         get: async (keys) => {
@@ -547,8 +556,42 @@ test("retailSyncBridge handles in-page MONARCH_RS_* scan, split preview, manual 
     );
     assert.equal(initRes.ok, true);
     assert.equal(initRes.settings.lookbackDays, 90);
+    assert.equal(initRes.ignoredCount, 2);
+    assert.equal(initRes.allConnectors.length, 5);
+    assert.equal(initRes.allConnectors.find((c) => c.id === "amazon")?.enabled, true);
+    assert.equal(initRes.allConnectors.find((c) => c.id === "amazon")?.signinUrl, "https://www.amazon.com/your-orders/orders");
+    assert.equal(initRes.allConnectors.find((c) => c.id === "costco")?.signinUrl, "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases");
+    assert.equal(initRes.allConnectors.find((c) => c.id === "target")?.enabled, false);
     assert.equal(initRes.categories.length, 3);
     assert.equal(initRes.retailers[0].lastScanCount, 14);
+    assert.equal(initRes.retailers[0].signinUrl, "https://www.amazon.com/your-orders/orders");
+
+    // 1b. Config page bridge actions: toggle connector, clear ignored charges, and redacted diagnostics
+    const toggleRes = await handleMonarchRetailSyncMessage(
+      { type: "MONARCH_RS_SET_CONNECTOR_ENABLED", connectorId: "target", enabled: true },
+      deps
+    );
+    assert.equal(toggleRes.ok, true);
+    assert.deepEqual(storeData.enabled_connectors, ["amazon", "target"]);
+    assert.equal(toggleRes.allConnectors.find((c) => c.id === "target")?.enabled, true);
+
+    const clearIgnoredRes = await handleMonarchRetailSyncMessage(
+      { type: "MONARCH_RS_CLEAR_IGNORED_CHARGES" },
+      deps
+    );
+    assert.equal(clearIgnoredRes.ok, true);
+    assert.equal(clearIgnoredRes.ignoredCount, 0);
+    assert.equal(storeData.ignored_tx_ids, undefined);
+
+    const diagRes = await handleMonarchRetailSyncMessage(
+      { type: "MONARCH_RS_GET_DIAGNOSTICS" },
+      deps
+    );
+    assert.equal(diagRes.ok, true);
+    assert.equal(diagRes.report.version, "2.4.0");
+    const serializedDiag = JSON.stringify(diagRes.report);
+    assert.doesNotMatch(serializedDiag, /shopper@example\.com/);
+    assert.doesNotMatch(serializedDiag, /supersecret99999999/);
 
     // 2. MONARCH_RS_RUN_SCAN enriches matches with itemized split previews & preserved notes
     const scanRes = await handleMonarchRetailSyncMessage(

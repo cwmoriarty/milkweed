@@ -365,7 +365,8 @@ export async function broadcastMonarchPrefMessage(browserAPI, payload) {
 }
 
 export function syncFormControlsFromStorageChanges(changes, controls = {}) {
-  if (!changes || typeof changes !== "object") return;
+  let connectorsChanged = false;
+  if (!changes || typeof changes !== "object") return { connectorsChanged };
   if (changes.lookback_days?.newValue !== undefined && controls.lookbackSelect) {
     controls.lookbackSelect.value = String(changes.lookback_days.newValue);
   }
@@ -379,6 +380,31 @@ export function syncFormControlsFromStorageChanges(changes, controls = {}) {
   if (changes.auto_sync_tier1 !== undefined && controls.autoSyncToggle) {
     controls.autoSyncToggle.checked = Boolean(changes.auto_sync_tier1.newValue);
   }
+  if (changes.custom_tag !== undefined && controls.customTagSelect) {
+    const nextTag = changes.custom_tag.newValue ? String(changes.custom_tag.newValue) : "";
+    const sel = controls.customTagSelect;
+    if (nextTag && typeof sel.ownerDocument?.createElement === "function") {
+      const hasOpt = Array.from(sel.options || sel.children || []).some((opt) => String(opt.value) === nextTag);
+      if (!hasOpt) {
+        const opt = sel.ownerDocument.createElement("option");
+        opt.value = nextTag;
+        opt.textContent = nextTag;
+        sel.appendChild(opt);
+      }
+    }
+    sel.value = nextTag;
+  }
+  if (Array.isArray(changes.enabled_connectors?.newValue) && controls.connectorCheckboxes) {
+    const enabledSet = new Set(changes.enabled_connectors.newValue.map(String));
+    for (const cb of controls.connectorCheckboxes) {
+      const want = enabledSet.has(String(cb.value));
+      if (Boolean(cb.checked) !== want) {
+        cb.checked = want;
+        connectorsChanged = true;
+      }
+    }
+  }
+  return { connectorsChanged };
 }
 
 export async function installAutoScanTrigger({ browserAPI, onAutoScan, onNavigateView, logDiag }) {
@@ -417,4 +443,91 @@ export async function installAutoScanTrigger({ browserAPI, onAutoScan, onNavigat
   });
 
   await consumeIfFresh();
+}
+
+export const RETAILER_SIGNIN_URLS = Object.freeze({
+  amazon: "https://www.amazon.com/your-orders/orders",
+  target: "https://www.target.com/orders",
+  shop_app: "https://shop.com/orders",
+  walmart: "https://www.walmart.com/orders",
+  costco: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases",
+});
+
+export async function renderDebugPanelsFromStorage({
+  enabled,
+  browserAPI,
+  lastRetailerChecks,
+  userAgent,
+  debugPanel,
+  monarchDebugPanel,
+  retailerDebugPanel,
+  monarchDebugOutput,
+  retailerDebugOutput,
+  debugOutput,
+}) {
+  if (debugPanel) debugPanel.hidden = !enabled;
+  if (monarchDebugPanel) monarchDebugPanel.hidden = !enabled;
+  if (retailerDebugPanel) retailerDebugPanel.hidden = !enabled;
+  if (!enabled) return;
+  try {
+    const data = await browserAPI.storage.local.get([
+      "monarch_sync_diag",
+      "monarch_client_diag",
+      "monarch_gql_diag",
+      "amazon_diag",
+      "shop_app_diag",
+      "monarch_token",
+      "enabled_connectors",
+      "error_log",
+    ]);
+    const { monarchReport, retailerReport, fullReport } = buildRedactedDebugReports(
+      data,
+      lastRetailerChecks,
+      userAgent
+    );
+    if (monarchDebugOutput) monarchDebugOutput.textContent = JSON.stringify(monarchReport, null, 2);
+    if (retailerDebugOutput) retailerDebugOutput.textContent = JSON.stringify(retailerReport, null, 2);
+    if (debugOutput) debugOutput.textContent = JSON.stringify(fullReport, null, 2);
+  } catch (e) {
+    const errText = `Debug read error: ${e?.message || e}`;
+    if (monarchDebugOutput) monarchDebugOutput.textContent = errText;
+    if (retailerDebugOutput) retailerDebugOutput.textContent = errText;
+    if (debugOutput) debugOutput.textContent = errText;
+  }
+}
+
+export const MAP_EXTERNAL_ORIGINS = [
+  "https://nominatim.openstreetmap.org/*",
+  "https://a.basemaps.cartocdn.com/*",
+  "https://b.basemaps.cartocdn.com/*",
+  "https://c.basemaps.cartocdn.com/*",
+  "https://d.basemaps.cartocdn.com/*",
+  "https://tile.openstreetmap.org/*",
+];
+
+export function bindMapPermissionsToggle({ checkboxEl, browserAPI, logDiag }) {
+  if (!checkboxEl || !browserAPI?.permissions) return;
+  browserAPI.permissions
+    .contains?.({ origins: MAP_EXTERNAL_ORIGINS })
+    ?.then?.((granted) => {
+      checkboxEl.checked = Boolean(granted);
+    })
+    ?.catch?.((e) => logDiag?.("popup.mapPerm.init", e));
+
+  checkboxEl.addEventListener("change", () => {
+    if (checkboxEl.checked) {
+      // Invoke request() synchronously before any await so browser user activation is preserved
+      Promise.resolve(browserAPI.permissions.request?.({ origins: MAP_EXTERNAL_ORIGINS }))
+        .then((granted) => {
+          checkboxEl.checked = Boolean(granted);
+        })
+        .catch((e) => {
+          checkboxEl.checked = false;
+          logDiag?.("popup.mapPerm.request", e);
+        });
+    } else {
+      Promise.resolve(browserAPI.permissions.remove?.({ origins: MAP_EXTERNAL_ORIGINS }))
+        .catch((e) => logDiag?.("popup.mapPerm.remove", e));
+    }
+  });
 }

@@ -152,12 +152,16 @@ xcrun safari-web-extension-converter "${STAGE_DIR}" \
 echo "✓ Safari Web Extension Xcode project generated at: ${OUT_DIR}/Milkweed/Milkweed.xcodeproj"
 
 if [[ "${1:-}" == "--build" ]]; then
-  echo "Building unsigned local Release Milkweed.app for Safari smoke testing..."
+  VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "${EXT_DIR}/manifest.json")"
+  BUILD_NUMBER="$(date -u +%Y%m%d.%H%M%S)"
+  echo "Building unsigned local Release Milkweed.app (v${VERSION}, build ${BUILD_NUMBER}) for Safari smoke testing..."
   xcodebuild \
     -project "${OUT_DIR}/Milkweed/Milkweed.xcodeproj" \
     -scheme "Milkweed" \
     -configuration Release \
     -derivedDataPath "${OUT_DIR}/DerivedData" \
+    MARKETING_VERSION="${VERSION}" \
+    CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
     CODE_SIGNING_ALLOWED=NO \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" \

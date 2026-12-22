@@ -12,6 +12,7 @@ import { recordReconciledMatches } from "../engine/officialRetailSync.js";
 import { pushUndoEntry } from "../utils/undoStack.js";
 import { logDiag, isAbortError } from "../utils/diag.js";
 import { handleMonarchRetailSyncMessage } from "./retailSyncBridge.js";
+import { handleMonarchMapMessage } from "./transactionMapBridge.js";
 
 const browserAPI = globalThis.browser || globalThis.chrome;
 
@@ -265,6 +266,32 @@ browserAPI?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
       return runBridge();
     }
     runBridge().then((res) => sendResponse?.(res));
+    return true;
+  }
+
+  if (
+    typeof message?.type === "string" &&
+    (message.type.startsWith("MONARCH_MAP_") || message.type.startsWith("MONARCH_ANALYTICS_"))
+  ) {
+    if (!isTrustedMonarchContentSender(sender) && !isTrustedExtensionPageSender(sender)) {
+      return false;
+    }
+    const runMapBridge = () =>
+      handleMonarchMapMessage(message, {
+        browserAPI,
+        senderTabId: sender?.tab?.id ?? null,
+      }).catch((err) => {
+        logDiag("serviceWorker.transactionMapBridge", err);
+        return {
+          ok: false,
+          error: err?.message || "Transaction map request failed",
+          status: err?.status ?? null,
+        };
+      });
+    if (typeof globalThis.browser !== "undefined") {
+      return runMapBridge();
+    }
+    runMapBridge().then((res) => sendResponse?.(res));
     return true;
   }
 

@@ -58,8 +58,11 @@ APP_STORE_CONNECT_ISSUER_ID="${APP_STORE_CONNECT_ISSUER_ID}" \
 "${SCRIPT_DIR}/package_safari_dmg.sh"
 
 osascript -e 'tell application "Safari" to quit' || true
+osascript -e 'tell application "Milkweed" to quit' >/dev/null 2>&1 || true
+pkill -f "Milkweed Extension" >/dev/null 2>&1 || true
 sleep 1
 
+pluginkit -r "/Applications/Milkweed.app/Contents/PlugIns/Milkweed Extension.appex" >/dev/null 2>&1 || true
 APP_BUILD="${REPO_ROOT}/build/safari/DerivedDataRelease/Build/Products/Release/Milkweed.app"
 rm -rf /Applications/Milkweed.app
 /usr/bin/ditto "${APP_BUILD}" /Applications/Milkweed.app
@@ -67,6 +70,9 @@ rm -rf /Applications/Milkweed.app
 rm -rf "${REPO_ROOT}/build/safari/DerivedData" "${REPO_ROOT}/build/safari/DerivedDataRelease"
 
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted /Applications/Milkweed.app
+open -g -j /Applications/Milkweed.app || true
+sleep 1
+osascript -e 'tell application "Milkweed" to quit' >/dev/null 2>&1 || true
 pluginkit -a "/Applications/Milkweed.app/Contents/PlugIns/Milkweed Extension.appex" || true
 pluginkit -e use -i com.cwmoriarty.Milkweed.Extension || true
 
