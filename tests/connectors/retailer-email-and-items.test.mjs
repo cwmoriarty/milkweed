@@ -6,7 +6,7 @@ import { TargetConnector } from "../../extension/src/connectors/targetConnector.
 import { ShopAppConnector } from "../../extension/src/connectors/shopAppConnector.js";
 import { WalmartConnector } from "../../extension/src/connectors/walmartConnector.js";
 import { CostcoConnector } from "../../extension/src/connectors/costcoConnector.js";
-import { renderRetailerStatusRows, buildRedactedDebugReports } from "../../extension/src/popup/helpers.js";
+import { renderRetailerStatusRows, buildRedactedDebugReports, RETAILER_SIGNIN_URLS, RETAILER_LOGOUT_URLS } from "../../extension/src/popup/helpers.js";
 
 const ORIGINAL_GLOBALS = {
   chrome: globalThis.chrome,
@@ -223,7 +223,15 @@ test("Amazon, Target, Shop Pay, and Costco extract signed-in emails and redact t
     createTextNode: (t) => ({ tagName: "#TEXT", textContent: String(t ?? "") }),
   };
   const container = makeNode("div");
-  renderRetailerStatusRows(container, checks, { amazon: "https://www.amazon.com/your-orders/orders" });
+  renderRetailerStatusRows(
+    container,
+    checks.map((c, idx) => ({ ...c, enabled: true, lastScanCount: idx === 0 ? 12 : 0 })),
+    RETAILER_SIGNIN_URLS,
+    { logoutUrls: RETAILER_LOGOUT_URLS, includeToggle: true }
+  );
   assert.match(container.textContent, /amazon-user@milkweed-test\.net/);
   assert.match(container.textContent, /target-user@example\.net/);
+  assert.match(container.textContent, /12 transactions/);
+  assert.match(container.textContent, /0 transactions/);
+  assert.doesNotMatch(container.textContent, /Open ↗/);
 });

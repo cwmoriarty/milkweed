@@ -211,7 +211,9 @@ export function buildRedactedDebugReports(data = {}, lastRetailerChecks = [], us
     : [];
   const retailerReport = {
     version,
-    enabledConnectors: Array.isArray(data.enabled_connectors) ? data.enabled_connectors : ["amazon"],
+    enabledConnectors: Array.isArray(data.enabled_connectors)
+      ? data.enabled_connectors
+      : ["amazon", "target", "shop_app", "walmart", "costco"],
     connectorChecks: redactedChecks,
     amazonDiag: redactDiagValue(data.amazon_diag || null),
     shopAppDiag: redactDiagValue(data.shop_app_diag || null),
@@ -239,20 +241,29 @@ export async function hydrateRetailerChecksFromStorage(checks = [], browserAPI =
     const data = await api.storage.local.get(["retailer_account_emails", "retailer_last_scan_counts"]);
     const emails = data?.retailer_account_emails || {};
     const counts = data?.retailer_last_scan_counts || {};
-    return checks.map((item) => ({
-      ...item,
-      email: item.authenticated ? (item.email || emails[item.id] || null) : null,
-      lastScanCount: typeof counts[item.id]?.count === "number" ? counts[item.id].count : item.lastScanCount ?? null,
-    }));
+    return checks.map((item) => {
+      const enabled = item.enabled !== false;
+      return {
+        ...item,
+        enabled,
+        email: enabled && item.authenticated ? (item.email || emails[item.id] || null) : null,
+        lastScanCount: typeof counts[item.id]?.count === "number" ? counts[item.id].count : item.lastScanCount ?? 0,
+      };
+    });
   } catch (_) {
     return checks;
   }
 }
 
 /**
- * Render per-retailer authentication status rows into containerEl.
+ * Render per-retailer toggle + authentication status + account logout link + transaction count rows.
  */
-export function renderRetailerStatusRows(containerEl, checks = [], signinUrls = {}) {
+export function renderRetailerStatusRows(
+  containerEl,
+  checks = [],
+  signinUrls = {},
+  { logoutUrls = RETAILER_LOGOUT_URLS, includeToggle = true } = {}
+) {
   if (!containerEl) return;
   if (!Array.isArray(checks) || checks.length === 0) {
     containerEl.replaceChildren();
@@ -260,42 +271,84 @@ export function renderRetailerStatusRows(containerEl, checks = [], signinUrls = 
   }
   const frag = document.createDocumentFragment();
   for (const item of checks) {
-    const dotClass = item.authenticated ? "dot-ready" : "dot-warning";
-    const statusText = item.authenticated ? "Connected" : (item.reason || "Sign in required");
-    const openUrl = safeHttpUrl(signinUrls[item.id]);
+    const enabled = item.enabled !== false;
+    const dotClass = !enabled ? "dot-neutral" : item.authenticated ? "dot-ready" : "dot-warning";
+    const statusText = !enabled ? "Disabled" : item.authenticated ? (item.userIdentifier || "Connected") : (item.reason || "Sign in required");
+    const openUrl = safeHttpUrl(signinUrls[item.id] || RETAILER_SIGNIN_URLS[item.id]);
+    const logoutUrl = safeHttpUrl(logoutUrls[item.id]);
 
     const row = document.createElement("div");
     row.className = "retailer-status-row";
 
-    const nameSpan = document.createElement("span");
-    nameSpan.className = "retailer-status-name";
-    setStatusPill(nameSpan, item.displayName, dotClass);
+    const leftSpan = document.createElement("span");
+    leftSpan.className = "retailer-status-left";
+
+    if (includeToggle) {
+      const toggleLabel = document.createElement("label");
+      toggleLabel.className = "retailer-row-toggle";
+      toggleLabel.setAttribute("title", `Enable or disable ${item.displayName}`);
+
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.id = `connector-${item.id}`;
+      checkbox.className = "connector-toggle-input";
+      checkbox.value = item.id;
+      checkbox.checked = enabled;
+      checkbox.setAttribute("aria-label", `Enable ${item.displayName}`);
+      toggleLabel.appendChild(checkbox);
+      leftSpan.appendChild(toggleLabel);
+    }
+
+    const dot = document.createElement("span");
+    dot.className = `status-dot ${dotClass}`;
+    dot.setAttribute("aria-hidden", "true");
+    leftSpan.appendChild(dot);
+
+    if (openUrl) {
+      const nameLink = createExtLink(openUrl, item.displayName, "retailer-name-link", `Open ${item.displayName}`);
+      nameLink.setAttribute("aria-label", `Open ${item.displayName}`);
+      leftSpan.appendChild(nameLink);
+    } else {
+      const nameText = document.createElement("span");
+      nameText.className = "retailer-status-name";
+      nameText.textContent = item.displayName;
+      leftSpan.appendChild(nameText);
+    }
 
     const metaSpan = document.createElement("span");
     metaSpan.className = "retailer-status-meta";
-    if (item.authenticated && item.email) {
-      const emailSpan = document.createElement("span");
-      emailSpan.className = "retailer-status-email";
-      emailSpan.title = item.email;
-      emailSpan.textContent = item.email;
-      metaSpan.appendChild(emailSpan);
+    if (enabled && item.authenticated) {
+      const accountLabel = item.email || item.userIdentifier || "Connected";
+      if (logoutUrl) {
+        const logoutLink = createExtLink(
+          logoutUrl,
+          accountLabel,
+          item.email ? "retailer-logout-link retailer-status-email" : "retailer-logout-link",
+          `Sign out of ${item.displayName}`
+        );
+        logoutLink.setAttribute("aria-label", `Sign out of ${item.displayName} (${accountLabel})`);
+        metaSpan.appendChild(logoutLink);
+      } else {
+        const emailSpan = document.createElement("span");
+        emailSpan.className = item.email ? "retailer-status-email" : "retailer-status-note";
+        emailSpan.title = accountLabel;
+        emailSpan.textContent = accountLabel;
+        metaSpan.appendChild(emailSpan);
+      }
     } else {
-      metaSpan.appendChild(document.createTextNode(statusText));
-    }
-    if (typeof item.lastScanCount === "number") {
-      const countSpan = document.createElement("span");
-      countSpan.className = "retailer-status-count tabular";
-      countSpan.textContent = `${item.lastScanCount} loaded`;
-      metaSpan.appendChild(countSpan);
-    }
-    if (openUrl) {
-      metaSpan.appendChild(document.createTextNode(" "));
-      const link = createExtLink(openUrl, "Open ↗", "inline-ext-link", `Open ${item.displayName}`);
-      link.setAttribute("aria-label", `Open ${item.displayName}`);
-      metaSpan.appendChild(link);
+      const noteSpan = document.createElement("span");
+      noteSpan.className = "retailer-status-note";
+      noteSpan.textContent = statusText;
+      metaSpan.appendChild(noteSpan);
     }
 
-    row.append(nameSpan, metaSpan);
+    const txCount = typeof item.lastScanCount === "number" ? item.lastScanCount : 0;
+    const countSpan = document.createElement("span");
+    countSpan.className = "retailer-status-count tabular";
+    countSpan.textContent = `${txCount} ${txCount === 1 ? "transaction" : "transactions"}`;
+    metaSpan.appendChild(countSpan);
+
+    row.append(leftSpan, metaSpan);
     frag.appendChild(row);
   }
   containerEl.replaceChildren(frag);
@@ -453,6 +506,14 @@ export const RETAILER_SIGNIN_URLS = Object.freeze({
   costco: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases",
 });
 
+export const RETAILER_LOGOUT_URLS = Object.freeze({
+  amazon: "https://www.amazon.com/gp/flex/sign-out.html?path=%2Fgp%2Fyourstore%2Fhome&signIn=1&useRedirectOnSuccess=1&action=sign-out",
+  target: "https://www.target.com/account",
+  shop_app: "https://shop.com/account",
+  walmart: "https://www.walmart.com/account",
+  costco: "https://www.costco.com/Logoff",
+});
+
 export async function renderDebugPanelsFromStorage({
   enabled,
   browserAPI,
@@ -498,12 +559,108 @@ export async function renderDebugPanelsFromStorage({
 
 export const MAP_EXTERNAL_ORIGINS = [
   "https://nominatim.openstreetmap.org/*",
-  "https://a.basemaps.cartocdn.com/*",
-  "https://b.basemaps.cartocdn.com/*",
-  "https://c.basemaps.cartocdn.com/*",
-  "https://d.basemaps.cartocdn.com/*",
   "https://tile.openstreetmap.org/*",
+  "https://server.arcgisonline.com/*",
 ];
+
+export function syncCheckAllToggleState(checkAllEl, listEl, checks = []) {
+  if (!checkAllEl) return;
+  const inputs = listEl?.querySelectorAll
+    ? Array.from(listEl.querySelectorAll(".connector-toggle-input"))
+    : [];
+  const enabledCount = inputs.length > 0
+    ? inputs.filter((cb) => cb.checked).length
+    : checks.filter((c) => c.enabled !== false).length;
+  const totalCount = inputs.length > 0 ? inputs.length : checks.length;
+  checkAllEl.checked = totalCount > 0 && enabledCount === totalCount;
+  checkAllEl.indeterminate = enabledCount > 0 && enabledCount < totalCount;
+}
+
+export function bindRetailerListControls({
+  checkAllEl,
+  listEl,
+  feedbackEl,
+  statusEl,
+  registry,
+  browserAPI,
+  isSafari = false,
+  getChecks = () => [],
+  onUpdated,
+} = {}) {
+  if (checkAllEl) {
+    checkAllEl.addEventListener("change", async () => {
+      const wantAll = Boolean(checkAllEl.checked);
+      const allConnectors = registry.getAll();
+      if (wantAll) {
+        const allOrigins = allConnectors.flatMap((c) => c.requiredOrigins || []);
+        // Invoke permissions.request() synchronously before any await for Safari/Firefox user activation.
+        if (allOrigins.length > 0 && browserAPI?.permissions?.request) {
+          await Promise.resolve(
+            globalThis.browser?.permissions?.request
+              ? globalThis.browser.permissions.request({ origins: allOrigins }).catch(() => false)
+              : new Promise((res) => browserAPI.permissions.request({ origins: allOrigins }, (g) => res(Boolean(g))))
+          );
+        }
+        const nextIds = [];
+        for (const c of allConnectors) {
+          if (c.id === "amazon" || (await c.hasPermissions())) nextIds.push(c.id);
+        }
+        if (feedbackEl) {
+          const missing = allConnectors.filter((c) => !nextIds.includes(c.id));
+          feedbackEl.textContent = missing.length > 0
+            ? `Host permission declined for ${missing.map((c) => c.displayName).join(", ")}.`
+            : "";
+          feedbackEl.hidden = missing.length === 0;
+        }
+        await registry.setEnabledConnectorIds(nextIds);
+      } else {
+        if (feedbackEl) {
+          feedbackEl.textContent = "";
+          feedbackEl.hidden = true;
+        }
+        await registry.setEnabledConnectorIds([]);
+      }
+      await onUpdated?.();
+    });
+  }
+
+  if (listEl) {
+    listEl.addEventListener("change", async (e) => {
+      const cb = e.target?.closest?.("input.connector-toggle-input");
+      if (!cb) return;
+      if (cb.checked) {
+        const connector = registry.get(cb.value);
+        if (connector) {
+          // Invoke requestPermissions() synchronously before await to keep browser user gesture.
+          const granted = await connector.requestPermissions();
+          if (!granted && !(await connector.hasPermissions())) {
+            cb.checked = false;
+            syncCheckAllToggleState(checkAllEl, listEl, getChecks());
+            const declinedMsg = isSafari
+              ? `Host permission for ${connector.displayName} was declined (in Safari, check Safari → Settings → Websites → Extensions).`
+              : `Host permission for ${connector.displayName} was declined.`;
+            if (statusEl) statusEl.textContent = declinedMsg;
+            if (feedbackEl) {
+              feedbackEl.textContent = declinedMsg;
+              feedbackEl.hidden = false;
+            }
+            return;
+          }
+        }
+      }
+      if (feedbackEl) {
+        feedbackEl.textContent = "";
+        feedbackEl.hidden = true;
+      }
+      const checkedIds = Array.from(listEl.querySelectorAll("input.connector-toggle-input"))
+        .filter((c) => c.checked)
+        .map((c) => c.value);
+      syncCheckAllToggleState(checkAllEl, listEl, getChecks());
+      await registry.setEnabledConnectorIds(checkedIds);
+      await onUpdated?.();
+    });
+  }
+}
 
 export function bindMapPermissionsToggle({ checkboxEl, browserAPI, logDiag }) {
   if (!checkboxEl || !browserAPI?.permissions) return;

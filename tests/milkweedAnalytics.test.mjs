@@ -583,3 +583,60 @@ test("monarchMilkweedPage.js uses no innerHTML, adds left Milkweed page, renders
   assert.equal(nativeTxFeed.getAttribute("data-milkweed-hidden-hub-native"), null);
   assert.equal(doc.title, "Transactions | Monarch");
 });
+
+test("Maps tab groups in-person purchases by place and ranks by spend", async () => {
+  const { groupPurchasePlaces } = await import("../extension/src/popup/mapsView.js");
+  const places = groupPurchasePlaces([
+    { merchant: "Tatte", label: "Boston, MA", lat: 42.3601, lng: -71.0589, spend: 10 },
+    { merchant: "Flour", label: "Boston, MA", lat: 42.3601, lng: -71.0589, spend: 20 },
+    { merchant: "Costco", label: "Danvers, MA", lat: 42.5751, lng: -70.9301, spend: 300 },
+    { merchant: "Netflix", label: "Online", lat: 37.3, lng: -122, spend: 15, isOnline: true },
+    { merchant: "Refund", label: "Boston, MA", lat: 42.3601, lng: -71.0589, spend: 0 },
+    { merchant: "Nowhere", label: "?", lat: null, lng: null, spend: 5 },
+  ]);
+  assert.equal(places.length, 2);
+  assert.equal(places[0].label, "Danvers, MA");
+  assert.equal(places[1].count, 2);
+  assert.equal(places[1].spend, 30);
+  assert.deepEqual(places[1].topMerchants, ["Flour", "Tatte"]);
+});
+
+test("Maps tab supports 5 years / All time ranges and rotates sort through distance near/far, qty high/low, amount high/low", async () => {
+  const {
+    RANGES,
+    PROVIDERS,
+    MAP_SORT_MODES,
+    nextMapSortMode,
+    sortPurchasePlaces,
+    haversineMiles,
+  } = await import("../extension/src/popup/mapsView.js");
+
+  assert.ok(RANGES.some(([v, l]) => v === "1825" && l === "5 years"));
+  assert.ok(RANGES.some(([v, l]) => v === "all" && l === "All time"));
+  assert.equal(PROVIDERS[0][0], "esri");
+
+  // Full 6-mode rotation wraps cleanly back around
+  const expectedOrder = ["distance_asc", "distance_desc", "count_desc", "count_asc", "spend_desc", "spend_asc"];
+  assert.deepEqual(MAP_SORT_MODES.map((m) => m.key), expectedOrder);
+  let cur = expectedOrder[0];
+  for (let i = 1; i <= expectedOrder.length; i++) {
+    cur = nextMapSortMode(cur);
+    assert.equal(cur, expectedOrder[i % expectedOrder.length]);
+  }
+
+  // Distance, count, and spend sort behavior from current location (Boston center)
+  const origin = { lat: 42.3601, lng: -71.0589 };
+  const sample = [
+    { key: "sf", label: "San Francisco", lat: 37.7749, lng: -122.4194, count: 8, spend: 400 },
+    { key: "cambridge", label: "Cambridge", lat: 42.3736, lng: -71.1097, count: 2, spend: 900 },
+    { key: "ny", label: "New York", lat: 40.7128, lng: -74.006, count: 5, spend: 150 },
+  ];
+  assert.ok(haversineMiles(origin.lat, origin.lng, 42.3736, -71.1097) < 5);
+
+  assert.deepEqual(sortPurchasePlaces(sample, "distance_asc", origin).map((p) => p.key), ["cambridge", "ny", "sf"]);
+  assert.deepEqual(sortPurchasePlaces(sample, "distance_desc", origin).map((p) => p.key), ["sf", "ny", "cambridge"]);
+  assert.deepEqual(sortPurchasePlaces(sample, "count_desc", origin).map((p) => p.key), ["sf", "ny", "cambridge"]);
+  assert.deepEqual(sortPurchasePlaces(sample, "count_asc", origin).map((p) => p.key), ["cambridge", "ny", "sf"]);
+  assert.deepEqual(sortPurchasePlaces(sample, "spend_desc", origin).map((p) => p.key), ["cambridge", "sf", "ny"]);
+  assert.deepEqual(sortPurchasePlaces(sample, "spend_asc", origin).map((p) => p.key), ["ny", "sf", "cambridge"]);
+});

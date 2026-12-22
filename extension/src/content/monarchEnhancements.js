@@ -217,6 +217,20 @@
     customTag: "",
     sampledByTheme: { light: null, dark: null },
   };
+  const DEFAULT_CONNECTOR_SIGNIN_URLS = {
+    amazon: "https://www.amazon.com/your-orders/orders",
+    target: "https://www.target.com/orders",
+    shop_app: "https://shop.com/orders",
+    walmart: "https://www.walmart.com/orders",
+    costco: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases",
+  };
+  const DEFAULT_CONNECTOR_LOGOUT_URLS = {
+    amazon: "https://www.amazon.com/gp/flex/sign-out.html?path=%2Fgp%2Fyourstore%2Fhome&signIn=1&useRedirectOnSuccess=1&action=sign-out",
+    target: "https://www.target.com/account",
+    shop_app: "https://shop.com/account",
+    walmart: "https://www.walmart.com/account",
+    costco: "https://www.costco.com/Logoff",
+  };
   const configPageState = {
     hydrated: false,
     hydrating: false,
@@ -224,11 +238,11 @@
     monarchConnected: true,
     monarchRateLimited: false,
     allConnectors: [
-      { id: "amazon", displayName: "Amazon", enabled: true, signinUrl: "https://www.amazon.com/your-orders/orders" },
-      { id: "target", displayName: "Target & Target Circle", enabled: false, signinUrl: "https://www.target.com/orders" },
-      { id: "shop_app", displayName: "Shop Pay (Shopify DTC)", enabled: false, signinUrl: "https://shop.com/orders" },
-      { id: "walmart", displayName: "Walmart", enabled: false, signinUrl: "https://www.walmart.com/orders" },
-      { id: "costco", displayName: "Costco Wholesale", enabled: false, signinUrl: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases" },
+      { id: "amazon", displayName: "Amazon", enabled: true, signinUrl: DEFAULT_CONNECTOR_SIGNIN_URLS.amazon, logoutUrl: DEFAULT_CONNECTOR_LOGOUT_URLS.amazon },
+      { id: "target", displayName: "Target & Target Circle", enabled: true, signinUrl: DEFAULT_CONNECTOR_SIGNIN_URLS.target, logoutUrl: DEFAULT_CONNECTOR_LOGOUT_URLS.target },
+      { id: "shop_app", displayName: "Shop Pay (Shopify DTC)", enabled: true, signinUrl: DEFAULT_CONNECTOR_SIGNIN_URLS.shop_app, logoutUrl: DEFAULT_CONNECTOR_LOGOUT_URLS.shop_app },
+      { id: "walmart", displayName: "Walmart", enabled: true, signinUrl: DEFAULT_CONNECTOR_SIGNIN_URLS.walmart, logoutUrl: DEFAULT_CONNECTOR_LOGOUT_URLS.walmart },
+      { id: "costco", displayName: "Costco Wholesale", enabled: true, signinUrl: DEFAULT_CONNECTOR_SIGNIN_URLS.costco, logoutUrl: DEFAULT_CONNECTOR_LOGOUT_URLS.costco },
     ],
     retailers: [],
     tags: [],
@@ -6587,6 +6601,29 @@
     rTitle.className = "mw-cfg-card-title";
     rTitle.textContent = "Retail Connectors";
 
+    const rActions = document.createElement("div");
+    rActions.className = "mw-cfg-row-right";
+
+    const allConnsList = configPageState.allConnectors || [];
+    const enabledConnCount = allConnsList.filter((c) => Boolean(c.enabled)).length;
+    const allChecked = allConnsList.length > 0 && enabledConnCount === allConnsList.length;
+    const checkAllBtn = document.createElement("button");
+    checkAllBtn.type = "button";
+    checkAllBtn.className = "mw-cfg-btn mw-cfg-btn-xs";
+    checkAllBtn.textContent = allChecked ? "Uncheck all" : "Check all";
+    checkAllBtn.addEventListener("click", async () => {
+      const res = await sendBackgroundBridgeMessage({
+        type: "MONARCH_RS_SET_CONNECTOR_ENABLED",
+        connectorId: "all",
+        enabled: !allChecked,
+      });
+      if (res?.ok) {
+        if (Array.isArray(res.allConnectors)) configPageState.allConnectors = res.allConnectors;
+        if (Array.isArray(res.retailers)) configPageState.retailers = res.retailers;
+        renderMilkweedConfigPageContents();
+      }
+    });
+
     const recheckBtn = document.createElement("button");
     recheckBtn.type = "button";
     recheckBtn.className = "mw-cfg-btn mw-cfg-btn-xs";
@@ -6595,7 +6632,8 @@
     recheckBtn.addEventListener("click", () => {
       hydrateConfigPageFromBackground({ forceLiveCheck: true });
     });
-    rHead.append(rTitle, recheckBtn);
+    rActions.append(checkAllBtn, recheckBtn);
+    rHead.append(rTitle, rActions);
     retailersCard.appendChild(rHead);
 
     const statusById = new Map();
@@ -6603,7 +6641,7 @@
       if (r?.id) statusById.set(r.id, r);
     }
 
-    for (const conn of configPageState.allConnectors || []) {
+    for (const conn of allConnsList) {
       const live = statusById.get(conn.id) || null;
       const row = document.createElement("div");
       row.className = "mw-cfg-row";
@@ -6645,36 +6683,67 @@
       dot.className = `mw-cfg-dot ${!conn.enabled ? "is-off" : live?.authenticated ? "is-ok" : "is-warn"}`;
       dot.setAttribute("aria-hidden", "true");
 
-      const nameSpan = document.createElement("span");
-      nameSpan.id = lblId;
-      nameSpan.textContent = conn.displayName;
-      left.append(sw, dot, nameSpan);
+      const openHref = live?.signinUrl || conn.signinUrl || DEFAULT_CONNECTOR_SIGNIN_URLS[conn.id] || null;
+      let nameNode;
+      if (openHref) {
+        nameNode = document.createElement("a");
+        nameNode.id = lblId;
+        nameNode.className = "mw-cfg-ext-link";
+        nameNode.setAttribute("href", openHref);
+        nameNode.setAttribute("target", "_blank");
+        nameNode.setAttribute("rel", "noopener noreferrer");
+        nameNode.setAttribute("aria-label", `Open ${conn.displayName}`);
+        nameNode.textContent = conn.displayName;
+      } else {
+        nameNode = document.createElement("span");
+        nameNode.id = lblId;
+        nameNode.textContent = conn.displayName;
+      }
+      left.append(sw, dot, nameNode);
 
       const right = document.createElement("div");
       right.className = "mw-cfg-row-right";
 
-      const meta = document.createElement("span");
-      meta.className = "mw-cfg-meta";
-      if (!conn.enabled) {
-        meta.textContent = "Disabled";
-      } else if (live?.authenticated) {
-        const parts = [live.email || "Connected"];
-        if (typeof live.lastScanCount === "number") parts.push(`${live.lastScanCount} loaded`);
-        meta.textContent = parts.join(" · ");
-      } else {
-        meta.textContent = live?.reason || "Sign in required";
-      }
-      right.appendChild(meta);
+      const txCount =
+        typeof live?.lastScanCount === "number"
+          ? live.lastScanCount
+          : typeof conn.lastScanCount === "number"
+            ? conn.lastScanCount
+            : 0;
+      const acctEmail = live?.email || conn.email || null;
 
-      if (conn.signinUrl) {
-        const openA = document.createElement("a");
-        openA.className = "mw-cfg-ext-link";
-        openA.setAttribute("href", conn.signinUrl);
-        openA.setAttribute("target", "_blank");
-        openA.setAttribute("rel", "noopener noreferrer");
-        openA.textContent = "Open ↗";
-        openA.setAttribute("aria-label", `Open ↗ ${conn.displayName}`);
-        right.appendChild(openA);
+      if (!conn.enabled) {
+        const meta = document.createElement("span");
+        meta.className = "mw-cfg-meta";
+        meta.textContent = `Disabled · ${txCount} ${txCount === 1 ? "transaction" : "transactions"}`;
+        right.appendChild(meta);
+      } else if (live?.authenticated) {
+        const accountLabel = acctEmail || "Connected";
+        const logoutHref = live?.logoutUrl || conn.logoutUrl || DEFAULT_CONNECTOR_LOGOUT_URLS[conn.id] || null;
+        if (logoutHref) {
+          const outA = document.createElement("a");
+          outA.className = "mw-cfg-ext-link";
+          outA.setAttribute("href", logoutHref);
+          outA.setAttribute("target", "_blank");
+          outA.setAttribute("rel", "noopener noreferrer");
+          outA.title = `Sign out of ${conn.displayName}`;
+          outA.textContent = accountLabel;
+          right.appendChild(outA);
+        } else {
+          const metaAcct = document.createElement("span");
+          metaAcct.className = "mw-cfg-meta";
+          metaAcct.textContent = accountLabel;
+          right.appendChild(metaAcct);
+        }
+        const metaCount = document.createElement("span");
+        metaCount.className = "mw-cfg-meta";
+        metaCount.textContent = `${txCount} ${txCount === 1 ? "transaction" : "transactions"}`;
+        right.appendChild(metaCount);
+      } else {
+        const meta = document.createElement("span");
+        meta.className = "mw-cfg-meta";
+        meta.textContent = `${live?.reason || "Sign in required"} · ${txCount} ${txCount === 1 ? "transaction" : "transactions"}`;
+        right.appendChild(meta);
       }
 
       row.append(left, right);

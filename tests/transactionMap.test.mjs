@@ -240,13 +240,15 @@ test("transactionMapBridge fetches transactions, proxies tiles with LRU cache, r
     assert.equal(progressEvents[0].payload.type, "MILKWEED_MAP_GEOCODE_PROGRESS");
     assert.ok(storeData.milkweed_geocode_cache_v1[localItem.cacheKey]?.found);
 
-    // 3. Tile proxy returns data URL and caches on second request
+    // 3. Tile proxy fetches OpenStreetMap tiles (no CARTO) and caches on second request
     const tile1 = await handleMonarchMapMessage(
       { type: "MONARCH_MAP_FETCH_TILE", z: 10, x: 309, y: 378, style: "dark" },
       { browserAPI: mockApi, fetchFn: mockFetch }
     );
     assert.equal(tile1.ok, true);
     assert.match(tile1.dataUrl, /^data:image\/png;base64,/);
+    assert.ok(fetchedUrls.some((u) => u.startsWith("https://tile.openstreetmap.org/10/309/378.png")));
+    assert.ok(!fetchedUrls.some((u) => u.includes("cartocdn.com")), "Must use OpenStreetMap instead of Carto");
     const tile2 = await handleMonarchMapMessage(
       { type: "MONARCH_MAP_FETCH_TILE", z: 10, x: 309, y: 378, style: "dark" },
       { browserAPI: mockApi, fetchFn: mockFetch }
@@ -269,6 +271,22 @@ test("transactionMapBridge fetches transactions, proxies tiles with LRU cache, r
     );
     assert.equal(deniedTile.ok, false);
     assert.equal(deniedTile.needsPermission, true);
+
+    // 6. Supports "all" (All time) range and Esri ArcGIS tile provider
+    permGranted = true;
+    const allRes = await handleMonarchMapMessage(
+      { type: "MONARCH_MAP_FETCH_TRANSACTIONS", daysBack: "all", forceRefresh: true },
+      { browserAPI: mockApi, fetchFn: mockFetch, nominatimIntervalMs: 0, senderTabId: 7 }
+    );
+    assert.equal(allRes.ok, true);
+    assert.equal(allRes.startDate, "2000-01-01");
+
+    const esriTile = await handleMonarchMapMessage(
+      { type: "MONARCH_MAP_FETCH_TILE", z: 10, x: 309, y: 378, style: "dark", provider: "esri" },
+      { browserAPI: mockApi, fetchFn: mockFetch }
+    );
+    assert.equal(esriTile.ok, true);
+    assert.ok(fetchedUrls.some((u) => u.includes("server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/10/378/309")));
   } finally {
     MonarchClient.prototype.fetchTransactionsInRange = origFetchRange;
   }

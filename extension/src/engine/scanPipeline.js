@@ -84,7 +84,10 @@ export async function runReconciliationScan({
   throwIfAborted(signal);
   // Fetch receipts with a +28d settlement buffer so orders placed just before the lookback window
   // whose Discover/Amex charges settled inside the window can still match cleanly.
-  const receiptLookbackDays = Math.min(1825, lookbackDays + 28);
+  const receiptLookbackDays = Math.min(1855, lookbackDays + 28);
+  onProgress?.(
+    `Pipeline: config — monarchWindow=${lookbackDays}d, receiptWindow=${receiptLookbackDays}d, tolerance=±$${Number(tolerance).toFixed(2)}.`
+  );
   const directReceipts = await registry.fetchAllReceipts({ lookbackDays: receiptLookbackDays, onProgress, signal });
   throwIfAborted(signal);
 
@@ -123,6 +126,9 @@ export async function runReconciliationScan({
     .map(r => (r.merchantName || "").toLowerCase().trim())
     .filter(Boolean);
   const patterns = Array.from(new Set([...basePatterns, ...discoveredMerchants]));
+  onProgress?.(
+    `Pipeline: merged receipts=${receipts.length} (direct=${directReceipts.length}, official=${officialReceipts.length}, imported=${importedReceipts.length}), merchantPatterns=${patterns.length}.`
+  );
 
   const transactions = await monarchClient.fetchUntaggedRetailTransactions({
     daysBack: lookbackDays,
@@ -138,8 +144,12 @@ export async function runReconciliationScan({
   const reconciledLedger =
     monarchClient?.lastReconciledOrders || (await readReconciledOrdersLedger(globalThis.browser || globalThis.chrome));
   const activeReceipts = [];
+  let alreadySyncedReceipts = 0;
   for (const r of receipts) {
-    if (isReceiptAlreadyReconciled(r, reconciledLedger)) continue;
+    if (isReceiptAlreadyReconciled(r, reconciledLedger)) {
+      alreadySyncedReceipts += 1;
+      continue;
+    }
     const prevEntry = lookupReconciledOrder(reconciledLedger, {
       sourcePlatform: r?.sourcePlatform,
       orderId: r?.orderId,
@@ -149,14 +159,21 @@ export async function runReconciliationScan({
     }
     activeReceipts.push(r);
   }
+  onProgress?.(
+    `Reconciler: ${activeReceipts.length} pending receipt(s)${alreadySyncedReceipts > 0 ? ` (${alreadySyncedReceipts} already synced)` : ""}.`
+  );
 
   onProgress?.("Matcher: running Tier 1–4 reconciliation + closest near-match analysis...");
+  const matchT0 = Date.now();
 
   const tier1 = matchDirect(activeReceipts, transactions, tolerance, 14, learnedRules);
   const tier2 = matchSplitShipments(activeReceipts, transactions, tier1.matchedOrderIds, tier1.matchedTxIds, tolerance, 28, learnedRules);
   const tierTip = matchDeliveryTips(activeReceipts, transactions, tier2.matchedOrderIds, tier2.matchedTxIds, tolerance, tier1.tipConsumedOrderIds, learnedRules);
   const tierRefund = matchRefunds(activeReceipts, transactions, tierTip.matchedOrderIds, tierTip.matchedTxIds, tolerance, learnedRules);
   const matches = [...tier1.matches, ...tier2.matches, ...tierTip.matches, ...tierRefund.matches];
+  onProgress?.(
+    `Matcher: tiers complete in ${Date.now() - matchT0}ms — direct=${tier1.matches.length}, split=${tier2.matches.length}, tip=${tierTip.matches.length}, refund=${tierRefund.matches.length}.`
+  );
 
   // A platform counts as signed in if the popup confirmed it recently or it returned any receipts.
   const authed = new Set(authedPlatforms || []);

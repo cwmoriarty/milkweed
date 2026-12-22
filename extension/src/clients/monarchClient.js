@@ -949,6 +949,7 @@ export class MonarchClient {
     if (!cachedWin && Array.isArray(allResults)) {
       this._txWindowCache.set(cacheKey, { rows: allResults, truncated });
     }
+    onProgress?.(`Monarch: fetched ${Array.isArray(allResults) ? allResults.length : 0} transaction(s) in window.`);
     if (truncated) {
       this.lastFetchTruncated = true;
       onProgress?.(`Warning: stopped at ${maxTransactions.toLocaleString()} Monarch transactions; older charges in this window were not checked.`);

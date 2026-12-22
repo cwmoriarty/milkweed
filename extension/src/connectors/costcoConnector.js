@@ -9,10 +9,11 @@
 
 import { BaseConnector } from "./baseConnector.js";
 import { NormalizedReceipt, NormalizedItem, parseValidDate } from "../engine/models.js";
-import { logDiag, throwIfAborted, fetchWithTimeout } from "../utils/diag.js";
+import { logDiag, throwIfAborted, fetchWithTimeout, redactDiagMessage } from "../utils/diag.js";
 import {
   normalizeAccountEmail,
   extractEmailFromJwt,
+  findEmailInText,
   cacheConnectorEmail,
   getCachedConnectorEmail,
 } from "../utils/accountEmail.js";
@@ -308,6 +309,23 @@ export class CostcoConnector extends BaseConnector {
     this._autoProxyTabPromise = null;
     this._autoTabGen = 0;
     this._lastAuthDiag = null;
+    this._lastGqlDiag = null;
+  }
+
+  _isJwtTokenFresh(token) {
+    const clean = String(token || "").trim().replace(/^"|"$/g, "");
+    if (!/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(clean)) return true;
+    try {
+      const payloadB64 = clean.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+      const padded = payloadB64 + "=".repeat((4 - (payloadB64.length % 4)) % 4);
+      const payload = JSON.parse(atob(padded));
+      if (typeof payload?.exp === "number") {
+        return payload.exp * 1000 > Date.now() + 30_000;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   async _queryCostcoTabs() {
@@ -337,7 +355,9 @@ export class CostcoConnector extends BaseConnector {
     let hasSessionCookie = false;
     let hasAutoTabCandidateCookie = false;
     let idToken = null;
+    let hasExpiredTokenCookie = false;
     let clientID = null;
+    let email = null;
 
     for (const filter of [{ domain: "costco.com" }, { url: "https://www.costco.com/" }]) {
       try {
@@ -346,6 +366,10 @@ export class CostcoConnector extends BaseConnector {
           const name = String(c?.name || "").trim();
           const val = String(c?.value || "").trim();
           if (!name || !val) continue;
+
+          if (!email) {
+            email = extractEmailFromJwt(val) || findEmailInText(val);
+          }
 
           const isAnonymousWcsCookie =
             /^WC_(?:AUTHENTICATION|USERACTIVITY)_-1002$/i.test(name) ||
@@ -368,19 +392,24 @@ export class CostcoConnector extends BaseConnector {
             (name.includes("idToken") || name.includes("costcoAuth") || name.includes("userToken") || name === "jwt_token") &&
             val.length > 20
           ) {
-            idToken = val;
+            if (this._isJwtTokenFresh(val)) {
+              idToken = val;
+            } else {
+              hasExpiredTokenCookie = true;
+              hasAutoTabCandidateCookie = true;
+            }
           }
           if (!clientID && /C_WCS_CLIENT_ID|clientID|client_id/i.test(name) && val.length >= 8) {
             clientID = val;
           }
         }
-        if (hasSessionCookie && clientID) break;
+        if (hasSessionCookie && clientID && email) break;
       } catch (e) {
         logDiag("costcoConnector:cookies", e);
       }
     }
 
-    return { hasSessionCookie, hasAutoTabCandidateCookie, idToken, clientID };
+    return { hasSessionCookie, hasAutoTabCandidateCookie, hasExpiredTokenCookie, idToken, clientID, email };
   }
 
   async _ensureAutoProxyTab() {
@@ -460,20 +489,26 @@ export class CostcoConnector extends BaseConnector {
    * from an open `costco.com` tab (or temporary background helper tab during scans),
    * with cookie fallback.
    */
-  async _getSessionCredentials({ allowAutoTab = false } = {}) {
+  async _getSessionCredentials({ allowAutoTab = false, ignoreCookies = false } = {}) {
     let idToken = null;
     let clientID = null;
     let warehouseNumber = null;
     let accountEmail = null;
+    let credSource = "none";
+    let sessionDiag = null;
     this._lastAuthDiag = null;
 
-    const syncFromTabs = async (tabs) => {
+    const syncFromTabs = async (tabs, srcLabel) => {
       for (const tab of tabs) {
         if (!tab?.id) continue;
         try {
           const res = await this._sendTabMessageWithEnsure(tab.id, { type: "COSTCO_SESSION_SYNC" });
+          if (res?.diag) sessionDiag = res.diag;
           if (res?.ok) {
-            if (!idToken && res.idToken) idToken = res.idToken;
+            if (!idToken && res.idToken) {
+              idToken = res.idToken;
+              credSource = srcLabel;
+            }
             if (!clientID && res.clientID) clientID = res.clientID;
             if (!warehouseNumber && res.warehouseNumber) warehouseNumber = res.warehouseNumber;
             if (!accountEmail && res.accountEmail) accountEmail = normalizeAccountEmail(res.accountEmail);
@@ -486,10 +521,13 @@ export class CostcoConnector extends BaseConnector {
     };
 
     const existingTabs = await this._queryCostcoTabs();
-    await syncFromTabs(existingTabs);
+    await syncFromTabs(existingTabs, "open-tab");
 
     const cookieSnap = await this._inspectCostcoCookies();
-    if (!idToken && cookieSnap.idToken) idToken = cookieSnap.idToken;
+    if (!ignoreCookies && !idToken && cookieSnap.idToken) {
+      idToken = cookieSnap.idToken;
+      credSource = "cookie";
+    }
     if (!clientID && cookieSnap.clientID) clientID = cookieSnap.clientID;
 
     if (!idToken && allowAutoTab) {
@@ -509,7 +547,7 @@ export class CostcoConnector extends BaseConnector {
             continue;
           }
           sawSigninRedirect = false;
-          await syncFromTabs([liveTab || autoTab]);
+          await syncFromTabs([liveTab || autoTab], "auto-tab");
           if (idToken) break;
           await new Promise((r) => setTimeout(r, 300));
         }
@@ -532,6 +570,17 @@ export class CostcoConnector extends BaseConnector {
       clientID: clientID || COSTCO_DEFAULT_WCS_CLIENT_ID,
       warehouseNumber: warehouseNumber || COSTCO_DEFAULT_ECOM_WAREHOUSE,
       accountEmail: resolvedEmail,
+      diag: {
+        credSource,
+        openTabCount: existingTabs.length,
+        hasSessionCookie: Boolean(cookieSnap.hasSessionCookie),
+        hasExpiredTokenCookie: Boolean(cookieSnap.hasExpiredTokenCookie),
+        hasCustomClientId: Boolean(clientID),
+        msalStatus: sessionDiag?.msalStatus ?? null,
+        msalError: sessionDiag?.msalError ? redactDiagMessage(sessionDiag.msalError) : null,
+        hadExpiredLsJwt: Boolean(sessionDiag?.hadExpiredJwt),
+        hasRefreshToken: Boolean(sessionDiag?.hasRefreshToken),
+      },
     };
   }
 
@@ -578,10 +627,28 @@ export class CostcoConnector extends BaseConnector {
           const parsed = JSON.parse(proxyRes.text);
           if (parsed && typeof parsed === "object") {
             this.preferTabProxy = true;
+            const gqlErr = Array.isArray(parsed.errors) && parsed.errors[0]?.message
+              ? redactDiagMessage(parsed.errors[0].message)
+              : null;
+            this._lastGqlDiag = { via: `tab#${tab.id}`, status: proxyRes.status || 200, gqlError: gqlErr };
             return parsed;
           }
+        } else if (proxyRes) {
+          let errSnippet = "";
+          try {
+            const p = proxyRes.text ? JSON.parse(proxyRes.text) : null;
+            errSnippet = p?.errors?.[0]?.message || p?.error || p?.message || "";
+          } catch (_) {
+            errSnippet = String(proxyRes.text || "").slice(0, 120);
+          }
+          this._lastGqlDiag = {
+            via: `tab#${tab.id}`,
+            status: proxyRes.status ?? 0,
+            gqlError: redactDiagMessage(proxyRes.error || errSnippet || `HTTP ${proxyRes.status ?? 0}`),
+          };
         }
       } catch (e) {
+        this._lastGqlDiag = { via: `tab#${tab.id}`, status: 0, gqlError: redactDiagMessage(e?.message || e) };
         logDiag("costcoConnector:tabGqlProxy", e);
       }
     }
@@ -616,11 +683,30 @@ export class CostcoConnector extends BaseConnector {
       if (resp?.ok && !String(resp.url || "").includes("/LogonForm")) {
         const directData = await resp.json();
         if (directData && typeof directData === "object") {
+          const gqlErr = Array.isArray(directData.errors) && directData.errors[0]?.message
+            ? redactDiagMessage(directData.errors[0].message)
+            : null;
+          this._lastGqlDiag = { via: "direct", status: resp.status || 200, gqlError: gqlErr };
           return directData;
         }
+      } else {
+        const errBody = typeof resp?.text === "function" ? await resp.text().catch(() => "") : "";
+        let msg = "";
+        try {
+          const parsedErr = errBody ? JSON.parse(errBody) : null;
+          msg = parsedErr?.errors?.[0]?.message || parsedErr?.error || parsedErr?.message || "";
+        } catch (_) {
+          msg = errBody.slice(0, 120);
+        }
+        this._lastGqlDiag = {
+          via: "direct",
+          status: resp?.status ?? 0,
+          gqlError: redactDiagMessage(msg || (String(resp?.url || "").includes("/LogonForm") ? "signin_redirect" : `HTTP ${resp?.status ?? 0}`)),
+        };
       }
     } catch (e) {
       if (signal?.aborted || e?.name === "AbortError") throw e;
+      this._lastGqlDiag = { via: "direct", status: 0, gqlError: redactDiagMessage(e?.message || e) };
       logDiag("costcoConnector:directGql", e);
     }
 
@@ -633,24 +719,31 @@ export class CostcoConnector extends BaseConnector {
     return null;
   }
 
-  async checkAuthStatus() {
+  async checkAuthStatus({ allowEmailTabLookup = false } = {}) {
     try {
       const creds = await this._getSessionCredentials({ allowAutoTab: false });
-      const cachedEmail = creds.accountEmail || (await getCachedConnectorEmail(this.id));
+      const { hasSessionCookie, email: cookieEmail } = await this._inspectCostcoCookies();
+      let resolvedEmail = creds.accountEmail || cookieEmail || (await getCachedConnectorEmail(this.id));
+      if (!resolvedEmail && allowEmailTabLookup && (creds.idToken || hasSessionCookie)) {
+        const refreshed = await this._getSessionCredentials({ allowAutoTab: true });
+        resolvedEmail = refreshed.accountEmail || resolvedEmail;
+      }
+      if (resolvedEmail) {
+        await cacheConnectorEmail(this.id, resolvedEmail);
+      }
       if (creds.idToken) {
         return {
           authenticated: true,
-          email: cachedEmail || undefined,
-          userIdentifier: cachedEmail || "Costco Member Session",
+          email: resolvedEmail || undefined,
+          userIdentifier: resolvedEmail || "Costco Member Session",
         };
       }
 
-      const { hasSessionCookie } = await this._inspectCostcoCookies();
       if (hasSessionCookie) {
         return {
           authenticated: true,
-          email: cachedEmail || undefined,
-          userIdentifier: cachedEmail || "Costco Member Session",
+          email: resolvedEmail || undefined,
+          userIdentifier: resolvedEmail || "Costco Member Session",
         };
       }
 
@@ -658,8 +751,8 @@ export class CostcoConnector extends BaseConnector {
       if (tabs.some((t) => /myaccount/i.test(String(t.url || "")))) {
         return {
           authenticated: true,
-          email: cachedEmail || undefined,
-          userIdentifier: cachedEmail || "Costco Account Tab Open",
+          email: resolvedEmail || undefined,
+          userIdentifier: resolvedEmail || "Costco Account Tab Open",
         };
       }
       await cacheConnectorEmail(this.id, null);
@@ -667,6 +760,10 @@ export class CostcoConnector extends BaseConnector {
     } catch (e) {
       logDiag("costcoConnector:checkAuth", e);
       return { authenticated: false };
+    } finally {
+      if (allowEmailTabLookup) {
+        await this.cleanupAutoProxyTab();
+      }
     }
   }
 
@@ -916,47 +1013,109 @@ export class CostcoConnector extends BaseConnector {
     return out;
   }
 
-  async _scrapeOpenTabOrders(signal = null) {
+  async _scrapeOpenTabOrders(signal = null, onProgress = null) {
     const tabs = await this._queryCostcoTabs();
+    if (this._autoProxyTabId != null && !tabs.some((t) => t.id === this._autoProxyTabId)) {
+      tabs.push({ id: this._autoProxyTabId, url: this.ordersUrl });
+    }
     const collected = [];
     for (const tab of tabs) {
       throwIfAborted(signal);
       try {
         const res = await this._sendTabMessageWithEnsure(tab.id, { type: "COSTCO_DOM_SCRAPE" });
+        if (res?.diag) {
+          onProgress?.(
+            `Costco (DOM tab #${tab.id}): cards=${res.diag.candidateCards ?? 0}, extracted=${res.orders?.length || 0}.`
+          );
+        }
         if (res?.ok && Array.isArray(res.orders) && res.orders.length > 0) {
           collected.push(...this._normalizeRawOrders(res.orders));
         }
       } catch (e) {
         logDiag("costcoConnector:domScrape", e);
+        onProgress?.(`Costco (DOM tab #${tab.id}): error — ${redactDiagMessage(e?.message || e)}`);
       }
+    }
+    if (tabs.length === 0) {
+      onProgress?.("Costco (DOM fallback): 0 open costco.com tabs available.");
     }
     return collected;
   }
 
   async _queryListReceiptsRange(headers, startDateObj, endDateObj, signal) {
-    // Costco's `query receipts($startDate, $endDate)` serves up to ~3 years + 1 month in a single call.
-    const candidates = [
-      { startDate: fmtIsoDate(startDateObj), endDate: fmtIsoDate(endDateObj) },
-    ];
-    const maxFloor = new Date(endDateObj);
-    maxFloor.setDate(1);
-    maxFloor.setFullYear(endDateObj.getFullYear() - 3);
-    maxFloor.setMonth(maxFloor.getMonth() - 1);
-    if (startDateObj < maxFloor) {
-      candidates.push({ startDate: fmtIsoDate(maxFloor), endDate: fmtIsoDate(endDateObj) });
+    // Costco's `query receipts($startDate, $endDate)` serves up to ~3 years + 1 month per call.
+    // Query [start, end] when <= ~3y (trying ISO then slash date), or chunk backward in 365-day windows.
+    const seenBarcodes = new Set();
+    const combined = [];
+    const mergeRows = (list) => {
+      for (const r of list || []) {
+        const key = String(r?.transactionBarcode || r?.transactionNumber || "");
+        if (key && seenBarcodes.has(key)) continue;
+        if (key) seenBarcodes.add(key);
+        combined.push(r);
+      }
+    };
+
+    const spanDays = Math.ceil((endDateObj.getTime() - startDateObj.getTime()) / 86_400_000);
+    if (spanDays <= 1095) {
+      for (const fmt of [fmtIsoDate, fmtSlashDate]) {
+        const json = await this._postCostcoGraphql(
+          headers,
+          {
+            query: COSTCO_LIST_RECEIPTS_GQL,
+            variables: { startDate: fmt(startDateObj), endDate: fmt(endDateObj) },
+          },
+          signal
+        );
+        if (Array.isArray(json?.data?.receipts)) {
+          return json.data.receipts;
+        }
+      }
+      return null;
     }
 
-    for (const vars of candidates) {
-      const json = await this._postCostcoGraphql(
+    let hadSuccess = false;
+    let windowEnd = new Date(endDateObj);
+    let preferSlash = false;
+    while (windowEnd >= startDateObj) {
+      throwIfAborted(signal);
+      const windowStart = new Date(windowEnd);
+      windowStart.setDate(windowStart.getDate() - 364);
+      const effectiveStart = windowStart < startDateObj ? new Date(startDateObj) : windowStart;
+      let json = await this._postCostcoGraphql(
         headers,
-        { query: COSTCO_LIST_RECEIPTS_GQL, variables: vars },
+        {
+          query: COSTCO_LIST_RECEIPTS_GQL,
+          variables: {
+            startDate: (preferSlash ? fmtSlashDate : fmtIsoDate)(effectiveStart),
+            endDate: (preferSlash ? fmtSlashDate : fmtIsoDate)(windowEnd),
+          },
+        },
         signal
       );
-      if (Array.isArray(json?.data?.receipts)) {
-        return json.data.receipts;
+      if (!Array.isArray(json?.data?.receipts) && !hadSuccess && !preferSlash) {
+        const slashJson = await this._postCostcoGraphql(
+          headers,
+          {
+            query: COSTCO_LIST_RECEIPTS_GQL,
+            variables: { startDate: fmtSlashDate(effectiveStart), endDate: fmtSlashDate(windowEnd) },
+          },
+          signal
+        );
+        if (Array.isArray(slashJson?.data?.receipts)) {
+          json = slashJson;
+          preferSlash = true;
+        }
       }
+      if (Array.isArray(json?.data?.receipts)) {
+        hadSuccess = true;
+        mergeRows(json.data.receipts);
+      }
+      windowEnd = new Date(effectiveStart);
+      windowEnd.setDate(windowEnd.getDate() - 1);
     }
-    return null;
+
+    return hadSuccess ? combined : null;
   }
 
   async _queryWarehouseSummaryChunk(headers, startDateObj, endDateObj, signal) {
@@ -984,27 +1143,51 @@ export class CostcoConnector extends BaseConnector {
         signal
       );
     }
+    if (!whJson?.data?.receiptsWithCounts) {
+      const upperVars = {
+        startDate: fmtIsoDate(startDateObj),
+        endDate: fmtIsoDate(endDateObj),
+        documentType: "RECEIPT",
+        documentSubType: "ALL",
+      };
+      whJson = await this._postCostcoGraphql(
+        headers,
+        { query: COSTCO_RECEIPT_SUMMARY_GQL, variables: upperVars },
+        signal
+      );
+    }
     return whJson;
   }
 
-  async _queryFuelReceiptDetail(headers, barcode, signal) {
+  async _queryReceiptDetail(headers, barcode, documentType = "fuel", signal = null) {
     if (!barcode) return null;
-    const detailJson = await this._postCostcoGraphql(
-      headers,
-      {
-        query: COSTCO_RECEIPT_DETAIL_GQL,
-        variables: { barcode: String(barcode), documentType: "fuel" },
-      },
-      signal
-    );
-    const list = detailJson?.data?.receiptsWithCounts?.receipts;
-    return Array.isArray(list) && list.length > 0 ? list[0] : null;
+    const candidates = Array.from(new Set([documentType, "fuel", "warehouse", "all"].filter(Boolean)));
+    for (const docType of candidates) {
+      const detailJson = await this._postCostcoGraphql(
+        headers,
+        {
+          query: COSTCO_RECEIPT_DETAIL_GQL,
+          variables: { barcode: String(barcode), documentType: String(docType) },
+        },
+        signal
+      );
+      const list = detailJson?.data?.receiptsWithCounts?.receipts;
+      if (Array.isArray(list) && list.length > 0) {
+        return list[0];
+      }
+    }
+    return null;
   }
 
-  async _queryOnlinePage(headers, startDateObj, endDateObj, pageNumber, pageSize, warehouseNumber, signal) {
+  async _queryFuelReceiptDetail(headers, barcode, signal) {
+    return this._queryReceiptDetail(headers, barcode, "fuel", signal);
+  }
+
+  async _queryOnlinePage(headers, startDateObj, endDateObj, pageNumber, pageSize, warehouseNumber, signal, useSlashDate = false) {
+    const fmt = useSlashDate ? fmtSlashDate : fmtIsoDate;
     const vars = {
-      startDate: fmtIsoDate(startDateObj),
-      endDate: fmtIsoDate(endDateObj),
+      startDate: fmt(startDateObj),
+      endDate: fmt(endDateObj),
       pageNumber,
       pageSize,
       warehouseNumber,
@@ -1019,12 +1202,14 @@ export class CostcoConnector extends BaseConnector {
 
   async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
     const receiptsById = new Map();
-    const addReceipts = (list) => {
+    const counts = { warehouse: 0, detail: 0, online: 0, dom: 0 };
+    const addReceipts = (list, bucket = null) => {
       let added = 0;
       for (const r of list || []) {
         if (r?.orderId && !receiptsById.has(r.orderId)) {
           receiptsById.set(r.orderId, r);
           added += 1;
+          if (bucket && bucket in counts) counts[bucket] += 1;
         }
       }
       return added;
@@ -1037,24 +1222,57 @@ export class CostcoConnector extends BaseConnector {
     onProgress?.(`Costco: querying warehouse & online orders (${fmtSlashDate(start)} – ${fmtSlashDate(end)})...`);
 
     try {
-      const creds = await this._getSessionCredentials({ allowAutoTab: true });
+      const hasPerm = await this.hasPermissions();
+      let creds = await this._getSessionCredentials({ allowAutoTab: true });
+      const cd = creds.diag || {};
+      onProgress?.(
+        `Costco: auth check — permission=${hasPerm}, source=${cd.credSource || "none"}, hasIdToken=${Boolean(creds.idToken)}, openTabs=${cd.openTabCount ?? 0}, cookieSession=${Boolean(cd.hasSessionCookie)}${cd.hasExpiredTokenCookie ? " (expired cookie JWT ignored)" : ""}${cd.msalStatus != null ? `, msalHTTP=${cd.msalStatus}` : ""}${cd.msalError ? ` (${cd.msalError})` : ""}.`
+      );
+      if (!hasPerm) {
+        onProgress?.("Costco: host permission denied for costco.com — enable in Retailers settings.");
+        return [];
+      }
+
       if (creds.idToken) {
-        const headers = this._buildGraphqlHeaders(creds);
+        let headers = this._buildGraphqlHeaders(creds);
+
+        // Probe & auto-refresh once on 401 if cookie/stale token was rejected
+        const testFirstList = await this._queryListReceiptsRange(headers, start, end, signal);
+        let preloadedDirectWhList = testFirstList;
+        if (testFirstList === null && this._lastGqlDiag?.status === 401 && creds.diag?.credSource !== "auto-tab") {
+          onProgress?.("Costco: GraphQL returned HTTP 401 — retrying with fresh MSAL / background tab token...");
+          const freshCreds = await this._getSessionCredentials({ allowAutoTab: true, ignoreCookies: true });
+          if (freshCreds.idToken && freshCreds.idToken !== creds.idToken) {
+            creds = freshCreds;
+            headers = this._buildGraphqlHeaders(creds);
+            preloadedDirectWhList = await this._queryListReceiptsRange(headers, start, end, signal);
+          }
+        }
 
         // 1. Warehouse + Gas Station receipts:
-        //    a) `query receipts($startDate, $endDate)` returns all itemized in-warehouse merchandise receipts
-        //    b) `query receiptsWithCounts(...)` discovers Gas Station barcodes (+ serves full rows on summary mocks)
+        //    a) `query receipts($startDate, $endDate)` chunked across lookback for itemized in-warehouse receipts
+        //    b) `query receiptsWithCounts(...)` discovers Gas Station & any missing warehouse receipt barcodes
         const fetchWarehouse = async () => {
           try {
-            const directWhList = await this._queryListReceiptsRange(headers, start, end, signal);
-            if (Array.isArray(directWhList) && directWhList.length > 0) {
-              addReceipts(this._normalizeRawOrders(directWhList));
+            const directWhList = preloadedDirectWhList;
+            if (Array.isArray(directWhList)) {
+              onProgress?.(`Costco (query receipts): returned ${directWhList.length} warehouse receipt(s).`);
+              if (directWhList.length > 0) {
+                addReceipts(this._normalizeRawOrders(directWhList), "warehouse");
+              }
+            } else {
+              const d = this._lastGqlDiag;
+              onProgress?.(
+                `Costco (query receipts): failed (${d ? `${d.via} HTTP ${d.status}${d.gqlError ? `: ${d.gqlError}` : ""}` : "null response"}).`
+              );
             }
 
-            const seenFuelBarcodes = new Set();
+            const seenDetailBarcodes = new Set();
             let windowEnd = new Date(end);
             let consecutiveErrors = 0;
             let chunkIndex = 0;
+            let totalSummaryRows = 0;
+            let totalDetailTargets = 0;
             while (windowEnd >= start) {
               throwIfAborted(signal);
               const windowStart = new Date(windowEnd);
@@ -1065,14 +1283,16 @@ export class CostcoConnector extends BaseConnector {
               const rwc = whJson?.data?.receiptsWithCounts;
               if (rwc) {
                 consecutiveErrors = 0;
-                const summaryRows = Array.isArray(rwc.receipts)
-                  ? rwc.receipts
-                  : Array.isArray(rwc.inWarehouse?.receipts)
-                    ? rwc.inWarehouse.receipts
-                    : [];
+                const summaryRows = [
+                  ...(Array.isArray(rwc.receipts) ? rwc.receipts : []),
+                  ...(Array.isArray(rwc.inWarehouse?.receipts) ? rwc.inWarehouse.receipts : []),
+                  ...(Array.isArray(rwc.gasStation?.receipts) ? rwc.gasStation.receipts : []),
+                  ...(Array.isArray(rwc.gasAndCarWash?.receipts) ? rwc.gasAndCarWash.receipts : []),
+                ];
+                totalSummaryRows += summaryRows.length;
 
                 const fullRows = [];
-                const fuelBarcodes = [];
+                const detailTargets = [];
                 for (const row of summaryRows) {
                   if (!row || typeof row !== "object") continue;
                   const isFuel =
@@ -1081,24 +1301,43 @@ export class CostcoConnector extends BaseConnector {
                     /gas|fuel/i.test(String(row.receiptType || row.documentType || ""));
                   if (row.total != null) {
                     fullRows.push(row);
-                  } else if (isFuel && row.transactionBarcode && !seenFuelBarcodes.has(row.transactionBarcode)) {
-                    seenFuelBarcodes.add(row.transactionBarcode);
-                    fuelBarcodes.push(row.transactionBarcode);
+                  } else if (
+                    row.transactionBarcode &&
+                    !receiptsById.has(String(row.transactionBarcode)) &&
+                    !seenDetailBarcodes.has(row.transactionBarcode)
+                  ) {
+                    seenDetailBarcodes.add(row.transactionBarcode);
+                    detailTargets.push({
+                      barcode: row.transactionBarcode,
+                      docType: isFuel ? "fuel" : (row.documentType || "warehouse"),
+                    });
                   }
                 }
+                totalDetailTargets += detailTargets.length;
 
                 if (fullRows.length > 0) {
-                  addReceipts(this._normalizeRawOrders(fullRows));
+                  addReceipts(this._normalizeRawOrders(fullRows), "warehouse");
                 }
-                for (const barcode of fuelBarcodes) {
+                const detailConcurrency = 4;
+                for (let i = 0; i < detailTargets.length; i += detailConcurrency) {
                   throwIfAborted(signal);
-                  const fuelDetail = await this._queryFuelReceiptDetail(headers, barcode, signal);
-                  if (fuelDetail) {
-                    addReceipts(this._normalizeRawOrders([fuelDetail]));
+                  const batch = detailTargets.slice(i, i + detailConcurrency);
+                  const resolved = await Promise.all(
+                    batch.map((t) => this._queryReceiptDetail(headers, t.barcode, t.docType, signal))
+                  );
+                  const valid = resolved.filter(Boolean);
+                  if (valid.length > 0) {
+                    addReceipts(this._normalizeRawOrders(valid), "detail");
                   }
                 }
               } else {
                 consecutiveErrors += 1;
+                if (chunkIndex === 0) {
+                  const d = this._lastGqlDiag;
+                  onProgress?.(
+                    `Costco (receiptsWithCounts summary): null/error on latest chunk (${d ? `${d.via} HTTP ${d.status}${d.gqlError ? `: ${d.gqlError}` : ""}` : "no response"}).`
+                  );
+                }
                 if (chunkIndex >= 4 && consecutiveErrors >= 4) break;
               }
 
@@ -1112,9 +1351,13 @@ export class CostcoConnector extends BaseConnector {
               windowEnd = new Date(effectiveStart);
               windowEnd.setDate(windowEnd.getDate() - 1);
             }
+            onProgress?.(
+              `Costco (receiptsWithCounts): scanned ${chunkIndex} chunk(s), summaryRows=${totalSummaryRows}, detailLookups=${totalDetailTargets}, hydrated=${counts.detail}.`
+            );
           } catch (e) {
             if (signal?.aborted) throw e;
             logDiag("costcoConnector:warehouseGql", e);
+            onProgress?.(`Costco (warehouse stream): error — ${redactDiagMessage(e?.message || e)}`);
           }
         };
 
@@ -1124,6 +1367,8 @@ export class CostcoConnector extends BaseConnector {
             let windowEnd = new Date(end);
             let consecutiveErrors = 0;
             let chunkIndex = 0;
+            let totalOnlineReported = 0;
+            let totalOnlineRows = 0;
             while (windowEnd >= start) {
               throwIfAborted(signal);
               const windowStart = new Date(windowEnd);
@@ -1133,34 +1378,63 @@ export class CostcoConnector extends BaseConnector {
               const pageSize = 50;
               const maxPagesPerChunk = 30;
               let chunkHadData = false;
+              let chunkFetchedCount = 0;
+              let useSlashDate = false;
 
               for (let pageNumber = 1; pageNumber <= maxPagesPerChunk; pageNumber++) {
                 throwIfAborted(signal);
-                const onlineJson = await this._queryOnlinePage(
+                let onlineJson = await this._queryOnlinePage(
                   headers,
                   effectiveStart,
                   windowEnd,
                   pageNumber,
                   pageSize,
                   creds.warehouseNumber,
-                  signal
+                  signal,
+                  useSlashDate
                 );
+                if (!onlineJson?.data?.getOnlineOrders && pageNumber === 1 && !useSlashDate) {
+                  const slashJson = await this._queryOnlinePage(
+                    headers,
+                    effectiveStart,
+                    windowEnd,
+                    pageNumber,
+                    pageSize,
+                    creds.warehouseNumber,
+                    signal,
+                    true
+                  );
+                  if (slashJson?.data?.getOnlineOrders) {
+                    onlineJson = slashJson;
+                    useSlashDate = true;
+                  }
+                }
                 const onlineBlock = onlineJson?.data?.getOnlineOrders;
                 if (!onlineBlock) {
                   if (pageNumber === 1) consecutiveErrors += 1;
+                  if (chunkIndex === 0 && pageNumber === 1) {
+                    const d = this._lastGqlDiag;
+                    onProgress?.(
+                      `Costco (getOnlineOrders): null/error on latest chunk (${d ? `${d.via} HTTP ${d.status}${d.gqlError ? `: ${d.gqlError}` : ""}` : "no response"}).`
+                    );
+                  }
                   break;
                 }
                 chunkHadData = true;
                 consecutiveErrors = 0;
 
                 const bcOrders = Array.isArray(onlineBlock.bcOrders) ? onlineBlock.bcOrders : [];
-                const added = addReceipts(this._normalizeRawOrders(bcOrders));
+                totalOnlineReported = Math.max(totalOnlineReported, Number(onlineBlock.totalNumberOfRecords || 0));
+                if (bcOrders.length === 0) break;
+                chunkFetchedCount += bcOrders.length;
+                totalOnlineRows += bcOrders.length;
+                const added = addReceipts(this._normalizeRawOrders(bcOrders), "online");
 
                 const totalRecords = Number(onlineBlock.totalNumberOfRecords || 0);
+                // Do not stop just because bcOrders.length < pageSize: server may return 10 or 20 per page.
                 if (
-                  bcOrders.length < pageSize ||
                   added === 0 ||
-                  (totalRecords > 0 && pageNumber * pageSize >= totalRecords)
+                  (totalRecords > 0 && chunkFetchedCount >= totalRecords)
                 ) {
                   break;
                 }
@@ -1172,13 +1446,20 @@ export class CostcoConnector extends BaseConnector {
               windowEnd = new Date(effectiveStart);
               windowEnd.setDate(windowEnd.getDate() - 1);
             }
+            onProgress?.(
+              `Costco (getOnlineOrders): scanned ${chunkIndex} chunk(s), reportedRecords=${totalOnlineReported}, rows=${totalOnlineRows}.`
+            );
           } catch (e) {
             if (signal?.aborted) throw e;
             logDiag("costcoConnector:onlineGql", e);
+            onProgress?.(`Costco (online stream): error — ${redactDiagMessage(e?.message || e)}`);
           }
         };
 
         await Promise.all([fetchWarehouse(), fetchOnline()]);
+        onProgress?.(
+          `Costco: breakdown — ${counts.warehouse} warehouse, ${counts.detail} gas/detail, ${counts.online} online.`
+        );
       } else {
         logDiag("costcoConnector:noIdToken", "No Costco idToken found in open costco.com tabs or cookies");
         if (this._lastAuthDiag === "signin_redirect") {
@@ -1188,20 +1469,30 @@ export class CostcoConnector extends BaseConnector {
         }
       }
 
-      // 3. Zero-404 fallback: scrape visible orders from an already-open Costco Orders & Purchases tab
+      // 3. Zero-404 fallback: scrape visible orders from an already-open or helper Costco Orders & Purchases tab
       if (receiptsById.size === 0) {
-        const domReceipts = await this._scrapeOpenTabOrders(signal);
-        addReceipts(domReceipts);
+        const domReceipts = await this._scrapeOpenTabOrders(signal, onProgress);
+        addReceipts(domReceipts, "dom");
       }
     } catch (e) {
       if (signal?.aborted) throw e;
       logDiag("costcoConnector:fetchRecent", e);
+      onProgress?.(`Costco: non-fatal error — ${redactDiagMessage(e?.message || e)}`);
     } finally {
       await this.cleanupAutoProxyTab();
     }
 
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - (lookbackDays + 5));
-    return Array.from(receiptsById.values()).filter((r) => r.orderDate && r.orderDate >= cutoff);
+    const all = Array.from(receiptsById.values());
+    const undated = all.filter((r) => !r.orderDate).length;
+    const inWindow = all.filter((r) => r.orderDate && r.orderDate >= cutoff);
+    if (undated > 0) {
+      onProgress?.(`Costco: skipped ${undated} receipt(s) without a readable date.`);
+    }
+    if (all.length > 0 && inWindow.length !== all.length) {
+      onProgress?.(`Costco: ${inWindow.length} of ${all.length} parsed receipt(s) fall within lookback.`);
+    }
+    return inWindow;
   }
 }

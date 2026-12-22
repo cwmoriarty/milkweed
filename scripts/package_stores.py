@@ -78,6 +78,11 @@ def write_zip(out_path: pathlib.Path, manifest_obj: dict):
 def detect_local_chrome_cws_public_key() -> str | None:
     """Read the public `key` from an installed CWS Milkweed build so local unpacked builds keep the same ID and storage."""
     chrome_root = pathlib.Path(os.path.expanduser("~/Library/Application Support/Google/Chrome"))
+    saved = ROOT / "scripts" / "chrome_cws_public_key.txt"
+    if saved.exists():
+        text = saved.read_text(encoding="utf-8").strip()
+        if len(text) >= 128:
+            return text
     if not chrome_root.exists():
         return None
     candidates = sorted(
@@ -89,6 +94,7 @@ def detect_local_chrome_cws_public_key() -> str | None:
             data = json.loads(mf.read_text(encoding="utf-8"))
             key = data.get("key")
             if isinstance(key, str) and len(key) >= 128:
+                (ROOT / "scripts" / "chrome_cws_public_key.txt").write_text(key + "\n", encoding="utf-8")
                 return key
         except Exception:
             continue

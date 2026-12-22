@@ -16,7 +16,7 @@ Milkweed ("the Extension") reconciles retail purchase receipts with your own Mon
     - Costco: `https://www.costco.com/*`, `https://ecom-api.costco.com/*`, `https://signin.costco.com/*`
   - Optional Transaction Map tiles & place lookup (disabled by default in Chrome and Firefox until granted; managed through Safari's per-site extension settings in Safari):
     - OpenStreetMap Nominatim (`https://nominatim.openstreetmap.org/*`) — sends only deduplicated merchant/city place search terms when you run Location Search on the Map tab (never account numbers, amounts, dates, or session tokens); results are cached locally on your device.
-    - Street map tiles (`https://a.basemaps.cartocdn.com/*`, `https://b.basemaps.cartocdn.com/*`, `https://c.basemaps.cartocdn.com/*`, `https://d.basemaps.cartocdn.com/*`, `https://tile.openstreetmap.org/*`) — loads map tile images through the extension background worker.
+    - Street map tiles (`https://tile.openstreetmap.org/*`) — loads OpenStreetMap tile images through the extension background worker.
 - **No External Servers or Relays**: Your financial records, purchase history, and session tokens never pass through any developer-operated server, proxy, or external AI service.
 
 ## 2. Local Storage and Authentication

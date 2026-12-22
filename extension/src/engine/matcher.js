@@ -11,7 +11,7 @@ import { MatchTier, MatchResult, TransactionUpdate } from "./models.js";
 import { mapItemToCategory } from "./categoryMapper.js";
 
 const PLATFORM_KEYWORDS = {
-  amazon: ["amazon", "amzn", "prime", "kindle", "audible", "whole foods", "amazon fresh", "aws"],
+  amazon: ["amazon", "amzn", "amz*", "prime", "kindle", "audible", "whole foods", "amazon fresh", "aws"],
   target: ["target", "tgt", "shipt"],
   walmart: ["walmart", "wal-mart", "wm supercenter"],
   costco: ["costco"],

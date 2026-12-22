@@ -609,9 +609,20 @@
     }
   }
 
-  function extractSafeAmazonEmail(doc) {
-    const visibleText = String(doc?.body?.textContent || "");
-    const matches = visibleText.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi) || [];
+  function extractSafeAmazonEmail(doc, rawHtml = "") {
+    const attrParts = [];
+    try {
+      for (const inp of doc?.querySelectorAll?.("input[value]") || []) {
+        const v = String(inp?.getAttribute?.("value") || "");
+        if (v.includes("@")) attrParts.push(v);
+      }
+    } catch (_) {}
+    const combinedText = [
+      String(doc?.body?.textContent || ""),
+      ...attrParts,
+      String(rawHtml || "").match(/"email"\s*:\s*"([^"@]+@[^"]+)"/i)?.[1] || "",
+    ].join(" ");
+    const matches = combinedText.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi) || [];
     for (const addr of matches) {
       const lower = addr.toLowerCase();
       const domain = lower.split("@")[1] || "";
@@ -781,7 +792,10 @@
 
         const cleanHtml = paymentsJsonSnippet + compactCleanHtml(doc);
         const rawOrderIdHits = (rawHtml.match(ORDER_ID_GLOBAL_RE) || []).length;
-        const accountEmail = targetUrl.includes("/gp/cpc/homepage") ? extractSafeAmazonEmail(doc) : null;
+        const accountEmail =
+          targetUrl.includes("/gp/cpc/homepage") || isOrdersListTarget
+            ? extractSafeAmazonEmail(doc, rawHtml)
+            : null;
 
         return {
           ok: resp.ok,

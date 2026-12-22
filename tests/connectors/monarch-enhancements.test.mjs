@@ -3677,14 +3677,21 @@ test("Milkweed icon mounts right next to Monarch butterfly logo and replaces 'In
   const configPage = ctx.document.getElementById("milkweed-monarch-config-page");
   assert.ok(configPage, "Milkweed Config Page must mount inside the Settings detail pane");
   assert.equal(configPage.parentElement, settingsDetailPane);
-  assert.match(configPage.textContent, /cwm@cwmoriarty\.com · 24 loaded/);
+  assert.match(configPage.textContent, /cwm@cwmoriarty\.com/);
+  assert.match(configPage.textContent, /24 transactions/);
+  assert.match(configPage.textContent, /Check all/);
+  assert.doesNotMatch(configPage.textContent, /Open ↗/);
   assert.ok(
     configPage.querySelector('a[href="https://www.costco.com/myaccount/#/app/uga/ordersandpurchases"]'),
-    "Costco Open link must use current SPA orders URL"
+    "Costco name link must use current SPA orders URL"
   );
   assert.ok(
     configPage.querySelector('a[href="https://www.amazon.com/your-orders/orders"]'),
-    "Amazon Open link must use /your-orders/orders"
+    "Amazon name link must use /your-orders/orders"
+  );
+  assert.ok(
+    configPage.querySelector('a[href*="sign-out.html"]'),
+    "Amazon email must link to Amazon sign-out URL"
   );
 
   // 4. Exercise config controls: enable Target connector, verify failed toggle rollback on Costco, toggle Kill Goldi, change Lookback + Extra tag

@@ -1313,28 +1313,37 @@
     const minY = Math.max(0, Math.floor(topWorld / drawSize));
     const maxY = Math.min(maxTile - 1, Math.floor((topWorld + height) / drawSize));
 
-    for (let ty = minY; ty <= maxY; ty++) {
-      for (let tx = minX; tx <= maxX; tx++) {
-        const wrappedX = ((tx % maxTile) + maxTile) % maxTile;
-        const dx = Math.floor(tx * drawSize - leftWorld);
-        const dy = Math.floor(ty * drawSize - topWorld);
-        const dw = Math.ceil(drawSize) + 1;
-        const rec = requestMapTile(tileZ, wrappedX, ty, style);
-        if (rec && rec.status === "ready" && rec.img) {
-          ctx.drawImage(rec.img, dx, dy, dw, dw);
-        } else if (tileZ > 0) {
-          // Draw parent tile crop as immediate placeholder while child tile fetches
-          const pz = tileZ - 1;
-          const px = wrappedX >> 1;
-          const py = ty >> 1;
-          const parent = state.tiles.get(`${style}/${pz}/${px}/${py}`);
-          if (parent && parent.status === "ready" && parent.img) {
-            const sx = (wrappedX & 1) * (TILE_SIZE / 2);
-            const sy = (ty & 1) * (TILE_SIZE / 2);
-            ctx.drawImage(parent.img, sx, sy, TILE_SIZE / 2, TILE_SIZE / 2, dx, dy, dw, dw);
+    const useDarkTileFilter = state.dark && "filter" in ctx;
+    if (useDarkTileFilter) {
+      ctx.save();
+      ctx.filter = "invert(0.92) hue-rotate(180deg) brightness(0.95) contrast(0.9)";
+    }
+    try {
+      for (let ty = minY; ty <= maxY; ty++) {
+        for (let tx = minX; tx <= maxX; tx++) {
+          const wrappedX = ((tx % maxTile) + maxTile) % maxTile;
+          const dx = Math.floor(tx * drawSize - leftWorld);
+          const dy = Math.floor(ty * drawSize - topWorld);
+          const dw = Math.ceil(drawSize) + 1;
+          const rec = requestMapTile(tileZ, wrappedX, ty, style);
+          if (rec && rec.status === "ready" && rec.img) {
+            ctx.drawImage(rec.img, dx, dy, dw, dw);
+          } else if (tileZ > 0) {
+            // Draw parent tile crop as immediate placeholder while child tile fetches
+            const pz = tileZ - 1;
+            const px = wrappedX >> 1;
+            const py = ty >> 1;
+            const parent = state.tiles.get(`${style}/${pz}/${px}/${py}`);
+            if (parent && parent.status === "ready" && parent.img) {
+              const sx = (wrappedX & 1) * (TILE_SIZE / 2);
+              const sy = (ty & 1) * (TILE_SIZE / 2);
+              ctx.drawImage(parent.img, sx, sy, TILE_SIZE / 2, TILE_SIZE / 2, dx, dy, dw, dw);
+            }
           }
         }
       }
+    } finally {
+      if (useDarkTileFilter) ctx.restore();
     }
   }
 
@@ -1707,7 +1716,7 @@
     title.textContent =
       state.selectedDate
         ? `Daily activity · Filtered to ${state.selectedDate}`
-        : `Daily activity (${state.startDate || `${state.daysBack}d`} – ${state.endDate || "today"})`;
+        : `Daily activity (${state.startDate || (state.daysBack === "all" ? "all time" : `${state.daysBack}d`)} – ${state.endDate || "today"})`;
 
     const legend = document.createElement("div");
     legend.className = "mw-map-cal-legend";
@@ -1740,7 +1749,7 @@
     card.appendChild(head);
 
     const endD = state.endDate ? new Date(`${state.endDate}T12:00:00Z`) : new Date();
-    const spanDays = Math.min(state.daysBack, 370);
+    const spanDays = state.daysBack === "all" ? 370 : Math.min(Number(state.daysBack) || 180, 370);
     const startD = new Date(endD.getTime() - spanDays * 86_400_000);
     // Align to Sunday start so rows match Sun–Sat cleanly
     startD.setUTCDate(startD.getUTCDate() - startD.getUTCDay());
@@ -2241,6 +2250,8 @@
       { v: "180", l: "6 months" },
       { v: "365", l: "1 year" },
       { v: "1095", l: "3 years" },
+      { v: "1825", l: "5 years" },
+      { v: "all", l: "All time" },
     ]) {
       const o = document.createElement("option");
       o.value = opt.v;
@@ -2250,7 +2261,7 @@
     }
     rangeSel.value = String(state.daysBack);
     rangeSel.addEventListener("change", () => {
-      state.daysBack = Number.parseInt(rangeSel.value, 10) || 180;
+      state.daysBack = rangeSel.value === "all" ? "all" : (Number.parseInt(rangeSel.value, 10) || 180);
       state.selectedDate = "";
       state.cameraInitialized = false;
       loadTransactionsForMap({ forceRefresh: false });
@@ -2499,7 +2510,7 @@
 
       const credit = document.createElement("div");
       credit.className = "mw-map-credit";
-      credit.textContent = state.hasTilePermission ? "© OpenStreetMap · © CARTO" : "Offline basemap";
+      credit.textContent = state.hasTilePermission ? "© OpenStreetMap" : "Offline basemap";
 
       stage.append(mapCanvasEl, tooltipEl, zoomControls, credit);
       wireCanvasInteractions(mapCanvasEl, tooltipEl);
@@ -2514,7 +2525,7 @@
     mapCanvasEl.classList?.toggle?.("is-picking", Boolean(state.pickOnMapMode));
     const creditEl = stage.querySelector?.(".mw-map-credit");
     if (creditEl) {
-      creditEl.textContent = state.hasTilePermission ? "© OpenStreetMap · © CARTO" : "Offline basemap";
+      creditEl.textContent = state.hasTilePermission ? "© OpenStreetMap" : "Offline basemap";
     }
     const existingPickBanner = stage.querySelector?.(".mw-map-pick-banner");
     if (existingPickBanner) existingPickBanner.remove?.();

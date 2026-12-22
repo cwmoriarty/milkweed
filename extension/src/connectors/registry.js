@@ -55,7 +55,7 @@ export class ConnectorRegistry {
 
   /**
    * Get list of enabled connector IDs from browser storage.
-   * Default: Amazon enabled (other retailers use optional_host_permissions granted on toggle).
+   * Default: all registered retail connectors enabled.
    */
   async getEnabledConnectorIds() {
     try {
@@ -67,7 +67,7 @@ export class ConnectorRegistry {
     } catch (e) {
       logDiag("registry.getEnabledConnectorIds", e);
     }
-    return ["amazon"];
+    return this.getAll().map(c => c.id);
   }
 
   /**
@@ -115,7 +115,11 @@ export class ConnectorRegistry {
 
     const results = await Promise.allSettled(
       active.map(async c => {
-        onProgress?.(`${c.displayName}: starting receipt fetch (${lookbackDays}d lookback)...`);
+        const startedAt = Date.now();
+        const hasPerm = typeof c.hasPermissions === "function" ? await c.hasPermissions() : true;
+        onProgress?.(
+          `${c.displayName}: starting receipt fetch (${lookbackDays}d lookback, hostPermission=${hasPerm})...`
+        );
         throwIfAborted(signal);
         const childAbort = new AbortController();
         const onParentAbort = () => childAbort.abort();
@@ -137,7 +141,9 @@ export class ConnectorRegistry {
             timer?.unref?.();
           });
           const list = await Promise.race([fetchPromise, timeoutPromise]);
-          onProgress?.(`${c.displayName}: finished (${Array.isArray(list) ? list.length : 0} receipt(s) in window).`);
+          const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
+          const count = Array.isArray(list) ? list.length : 0;
+          onProgress?.(`${c.displayName}: finished (${count} receipt(s) in window, ${elapsedSec}s).`);
           return list;
         } finally {
           if (timer) clearTimeout(timer);

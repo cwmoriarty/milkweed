@@ -846,6 +846,9 @@ export class ShopAppConnector extends BaseConnector {
       let reachedCutoff = false;
       let rawNodeCount = 0;
 
+      let lastStatus = null;
+      let lastVia = null;
+
       for (let page = 0; page < maxPagesPerStream && ordersById.size < orderLimit; page++) {
         throwIfAborted(signal);
         const payload = buildPayload(cursor);
@@ -861,7 +864,16 @@ export class ShopAppConnector extends BaseConnector {
           },
           { allowAutoTab: true, signal }
         );
-        if (!webResp.ok || !webResp.data) break;
+        lastStatus = webResp?.status ?? 0;
+        lastVia = webResp?.via || lastVia;
+        if (!webResp.ok || !webResp.data) {
+          if (page === 0) {
+            onProgress?.(
+              `Shop Pay (${endpointPath}${labelSuffix}): HTTP ${lastStatus}${webResp?.origin ? ` on ${webResp.origin}` : ""}${this._lastTabProxyError ? ` (${this._lastTabProxyError})` : ""}.`
+            );
+          }
+          break;
+        }
         streamSucceeded = true;
         resolvedOrigin = webResp.origin || resolvedOrigin;
 
@@ -897,14 +909,20 @@ export class ShopAppConnector extends BaseConnector {
         cursor = nextCursor;
       }
 
-      return { succeeded: streamSucceeded, reachedCutoff, rawNodeCount };
+      return { succeeded: streamSucceeded, reachedCutoff, rawNodeCount, lastStatus, lastVia };
     };
 
     try {
       // 1. Primary live Shop web endpoints:
       //    - POST /web/api/orders (active + recent overview; server-capped at ~100 nodes / 99 orders)
       //    - POST /web/api/order-history (full Account Order History feed; paginates unbounded past 100 orders)
-      onProgress?.(`Shop Pay: querying /web/api/orders feed (up to ${orderLimit} orders)...`);
+      const [hasPerm, shopTabs] = await Promise.all([
+        this.hasPermissions(),
+        this._queryShopTabs(),
+      ]);
+      onProgress?.(
+        `Shop Pay: querying /web/api/orders feed (up to ${orderLimit} orders, permission=${hasPerm}, openTabs=${shopTabs.length})...`
+      );
       try {
         const allRes = await paginateShopStream(
           "/web/api/orders",
@@ -933,21 +951,35 @@ export class ShopAppConnector extends BaseConnector {
               `Shop Pay: continuing past ${ordersById.size} recent orders via /web/api/order-history...`
             );
           }
-          const histRes = await paginateShopStream(
+          let histPageSize = lookbackDays >= 365 ? "25" : "10";
+          let histRes = await paginateShopStream(
             "/web/api/order-history",
             (cursor) => ({
-              pageSize: "10",
+              pageSize: histPageSize,
               archived: "false",
               locale: "en",
               ...(cursor ? { after: cursor } : {}),
             }),
             ", history"
           );
+          if (!histRes.succeeded && histPageSize !== "10") {
+            histPageSize = "10";
+            histRes = await paginateShopStream(
+              "/web/api/order-history",
+              (cursor) => ({
+                pageSize: histPageSize,
+                archived: "false",
+                locale: "en",
+                ...(cursor ? { after: cursor } : {}),
+              }),
+              ", history"
+            );
+          }
           if (histRes.succeeded && ordersById.size < orderLimit) {
             await paginateShopStream(
               "/web/api/order-history",
               (cursor) => ({
-                pageSize: "10",
+                pageSize: histPageSize,
                 archived: "true",
                 locale: "en",
                 ...(cursor ? { after: cursor } : {}),
@@ -959,7 +991,7 @@ export class ShopAppConnector extends BaseConnector {
 
         rawOrders = Array.from(ordersById.values());
         if (rawOrders.length > 0) {
-          onProgress?.(`Shop Pay: loaded ${rawOrders.length} total order(s).`);
+          onProgress?.(`Shop Pay: loaded ${rawOrders.length} total order(s) via ${resolvedOrigin}${allRes?.lastVia ? ` (${allRes.lastVia})` : ""}.`);
         }
       } catch (e) {
         if (signal?.aborted) throw e;
@@ -1053,6 +1085,14 @@ export class ShopAppConnector extends BaseConnector {
       await this.cleanupAutoProxyTab();
     }
 
-    return receipts.filter(r => r.orderDate && r.orderDate >= cutoff);
+    const inWindow = receipts.filter(r => r.orderDate && r.orderDate >= cutoff);
+    const undated = receipts.filter(r => !r.orderDate).length;
+    if (undated > 0) {
+      onProgress?.(`Shop Pay: skipped ${undated} order(s) without a readable date.`);
+    }
+    if (receipts.length > 0) {
+      onProgress?.(`Shop Pay: parsed=${receipts.length}, inWindow=${inWindow.length} (cutoff=${cutoff.toISOString().slice(0, 10)}).`);
+    }
+    return inWindow;
   }
 }

@@ -423,16 +423,43 @@ export class AmazonClient {
   async fetchAccountEmailDirect() {
     try {
       const resp = await fetchWithTimeout(`${this.baseUrl}/gp/cpc/homepage`, { credentials: "include" }, 8000);
-      if (!resp?.ok || this._isSigninUrl(resp.url)) return null;
-      const html = await resp.text();
-      if (this._isSigninHtml(resp.url, html)) return null;
-      const doc = parseHtmlDocument(html);
-      const visibleText = doc?.body?.textContent || doc?.textContent || "";
-      return findEmailInText(visibleText);
+      if (resp?.ok && !this._isSigninUrl(resp.url)) {
+        const html = await resp.text();
+        if (!this._isSigninHtml(resp.url, html)) {
+          const doc = parseHtmlDocument(html);
+          const inputEmails = [];
+          for (const inp of doc?.querySelectorAll?.("input[value]") || []) {
+            const v = String(inp?.getAttribute?.("value") || "");
+            if (v.includes("@")) inputEmails.push(v);
+          }
+          const jsonEmail = String(html || "").match(/"email"\s*:\s*"([^"@]+@[^"]+)"/i)?.[1] || "";
+          const visibleText = [
+            doc?.body?.textContent || doc?.textContent || "",
+            ...inputEmails,
+            jsonEmail,
+          ].join(" ");
+          const found = findEmailInText(visibleText);
+          if (found) return found;
+        }
+      }
     } catch (e) {
       logDiag("amazonClient.fetchAccountEmailDirect", e);
-      return null;
     }
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (browserAPI?.cookies?.getAll) {
+      for (const filter of [{ domain: "amazon.com" }, { url: "https://www.amazon.com/" }]) {
+        try {
+          const cookies = await browserAPI.cookies.getAll(filter);
+          for (const c of cookies || []) {
+            const found = findEmailInText(String(c?.value || ""));
+            if (found) return found;
+          }
+        } catch (e) {
+          logDiag("amazonClient.emailCookies", e);
+        }
+      }
+    }
+    return null;
   }
 
   /**
@@ -448,7 +475,13 @@ export class AmazonClient {
       if (!res?.ok) return null;
       if (res.accountEmail) return normalizeAccountEmail(res.accountEmail);
       const doc = parseHtmlDocument(res.html || "");
-      return findEmailInText(doc?.body?.textContent || doc?.textContent || "");
+      const inputEmails = [];
+      for (const inp of doc?.querySelectorAll?.("input[value]") || []) {
+        const v = String(inp?.getAttribute?.("value") || "");
+        if (v.includes("@")) inputEmails.push(v);
+      }
+      const jsonEmail = String(res.html || "").match(/"email"\s*:\s*"([^"@]+@[^"]+)"/i)?.[1] || "";
+      return findEmailInText([doc?.body?.textContent || doc?.textContent || "", ...inputEmails, jsonEmail].join(" "));
     } catch (e) {
       logDiag("amazonClient.fetchAccountEmail", e);
       return null;
@@ -523,7 +556,8 @@ export class AmazonClient {
     const digitalPromise = includeDigital
       ? (async () => {
           const allDigital = [];
-          for (let dPage = 0; dPage < (lookbackDays > 90 ? 10 : 3); dPage++) {
+          const maxDigitalPages = lookbackDays >= 1095 ? 40 : lookbackDays > 90 ? 20 : 4;
+          for (let dPage = 0; dPage < maxDigitalPages; dPage++) {
             if (signal?.aborted) break;
             const dUrl =
               dPage === 0
@@ -572,7 +606,7 @@ export class AmazonClient {
     };
 
     // 1. Fetch Physical Orders across relevant years with parallel batch pagination
-    const maxPagesPerYear = lookbackDays > 90 ? 60 : 8;
+    const maxPagesPerYear = lookbackDays >= 365 ? 60 : lookbackDays >= 90 ? 15 : 8;
     try {
       for (const year of years) {
         throwIfAborted(signal);

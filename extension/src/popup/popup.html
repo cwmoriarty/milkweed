@@ -26,6 +26,7 @@
           <button id="retailers-status" type="button" class="status-pill status-pill-btn" aria-pressed="false" title="Open Retailers config &amp; debug">
             Retailers (0) <span class="status-dot dot-neutral"></span>
           </button>
+          <button id="maps-tab-btn" type="button" class="status-pill status-pill-btn" aria-pressed="false" title="Places you've purchased from">Maps</button>
         </div>
         <button id="settings-gear-btn" type="button" class="gear-btn" aria-expanded="false" aria-controls="view-settings" title="Settings" aria-label="Settings">
           <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -83,13 +84,12 @@
     </div>
     <div class="subpage-body">
       <div class="subpage-card">
-        <h3 class="subpage-label">Connectors</h3>
-        <div id="retailer-toggles" class="retailer-toggles">
-          <label class="retailer-checkbox"><input type="checkbox" id="connector-amazon" value="amazon" checked> Amazon</label>
-          <label class="retailer-checkbox"><input type="checkbox" id="connector-target" value="target"> Target &amp; Circle</label>
-          <label class="retailer-checkbox"><input type="checkbox" id="connector-shop_app" value="shop_app"> Shop Pay (Shopify DTC)</label>
-          <label class="retailer-checkbox"><input type="checkbox" id="connector-walmart" value="walmart"> Walmart</label>
-          <label class="retailer-checkbox"><input type="checkbox" id="connector-costco" value="costco"> Costco Wholesale</label>
+        <div class="retailers-card-head">
+          <h3 class="subpage-label">Connectors</h3>
+          <label class="retailer-check-all" for="connectors-check-all">
+            <input type="checkbox" id="connectors-check-all" checked>
+            Check all
+          </label>
         </div>
         <div id="retailers-feedback" class="subpage-hint" role="status" aria-live="polite" hidden></div>
         <div id="retailer-status-list" class="retailer-status-list"></div>
@@ -103,6 +103,16 @@
         <pre id="retailer-debug-output" class="debug-box">Loading retailer diagnostics...</pre>
       </div>
     </div>
+  </section>
+
+  <!-- Maps Page -->
+  <section id="view-maps" class="subpage-view" aria-label="Maps" hidden>
+    <div class="subpage-header">
+      <button type="button" class="subpage-back-btn" data-go-main="1">← Back</button>
+      <h2 tabindex="-1">Maps</h2>
+      <span></span>
+    </div>
+    <div id="maps-mount" class="maps-mount"></div>
   </section>
 
   <!-- General Settings Page (toggled by top-right gear button) -->
@@ -240,11 +250,27 @@
       <div id="quick-action-bar" class="quick-action-bar" hidden></div>
 
       <div id="scan-verbose-wrap" class="scan-verbose-wrap" hidden>
-        <div class="scan-verbose-toolbar">
-          <span class="scan-verbose-title">Scan output</span>
-          <button id="copy-scan-log-btn" type="button" class="btn btn-secondary btn-xs">Copy text</button>
+        <div class="scan-verbose-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Scan output controls" aria-controls="scan-verbose-log">
+          <div class="scan-verbose-head-left">
+            <span class="scan-verbose-title">Scan output</span>
+            <span id="scan-log-count" class="scan-log-count" aria-live="off"></span>
+          </div>
+          <div class="scan-verbose-controls">
+            <input type="search" id="scan-log-filter-input" class="scan-log-filter-input" placeholder="Filter output" aria-label="Filter scan output">
+            <div id="scan-log-filter-group" class="scan-log-filter-group" role="group" aria-label="Filter category">
+              <button type="button" class="scan-log-chip" data-log-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="scan-log-chip" data-log-filter="retailers" aria-pressed="false">Retailers</button>
+              <button type="button" class="scan-log-chip" data-log-filter="monarch" aria-pressed="false">Monarch</button>
+              <button type="button" class="scan-log-chip" data-log-filter="issues" aria-pressed="false">Issues</button>
+            </div>
+            <div class="scan-log-actions" role="group" aria-label="Copy controls">
+              <button id="copy-scan-log-btn" type="button" class="btn btn-secondary btn-xs">Copy text</button>
+              <button id="copy-all-scan-log-btn" type="button" class="btn btn-ghost btn-xs" hidden>Copy all</button>
+              <span id="scan-log-copy-status" class="scan-log-copy-status" role="status"></span>
+            </div>
+          </div>
         </div>
-        <pre id="scan-verbose-log" class="scan-verbose-log" aria-live="polite"></pre>
+        <pre id="scan-verbose-log" class="scan-verbose-log" tabindex="0" aria-live="polite"></pre>
       </div>
 
       <div id="filter-bar" class="filter-bar" hidden>
@@ -258,8 +284,9 @@
               <th scope="col" class="th-check">
                 <input type="checkbox" id="select-all" checked aria-label="Select all matches">
               </th>
-              <th scope="col">Monarch Charge</th>
-              <th scope="col">Receipt / Order</th>
+              <th scope="col" class="th-num th-cmp">Monarch Charge</th>
+              <th scope="col" class="th-num th-cmp th-cmp-end">Receipt / Order</th>
+              <th scope="col">Details</th>
               <th scope="col">Match type</th>
               <th scope="col">Category</th>
             </tr>

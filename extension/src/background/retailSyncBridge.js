@@ -27,6 +27,14 @@ const RETAILER_SIGNIN_URLS = Object.freeze({
   costco: "https://www.costco.com/myaccount/#/app/uga/ordersandpurchases",
 });
 
+const RETAILER_LOGOUT_URLS = Object.freeze({
+  amazon: "https://www.amazon.com/gp/flex/sign-out.html?path=%2Fgp%2Fyourstore%2Fhome&signIn=1&useRedirectOnSuccess=1&action=sign-out",
+  target: "https://www.target.com/account",
+  shop_app: "https://shop.com/account",
+  walmart: "https://www.walmart.com/account",
+  costco: "https://www.costco.com/Logoff",
+});
+
 function formatSyncFailureReason(err, orderId = "") {
   const raw = String(err?.message || err || "Unknown update error").trim();
   const prefix = orderId ? `Order #${orderId}: ` : "";
@@ -145,9 +153,10 @@ async function checkRetailersSnapshot(browserAPI, { runLiveAuthCheck = true } = 
         displayName: connector.displayName,
         authenticated,
         email: authenticated ? authRes?.email || emails[connector.id] || null : null,
-        lastScanCount: typeof counts[connector.id]?.count === "number" ? counts[connector.id].count : null,
+        lastScanCount: typeof counts[connector.id]?.count === "number" ? counts[connector.id].count : 0,
         reason: authRes?.reason || null,
         signinUrl: RETAILER_SIGNIN_URLS[connector.id] || "",
+        logoutUrl: RETAILER_LOGOUT_URLS[connector.id] || "",
       };
     })
   );
@@ -168,15 +177,25 @@ async function checkRetailersSnapshot(browserAPI, { runLiveAuthCheck = true } = 
   return checks;
 }
 
-async function listAllConnectorsSnapshot() {
+async function listAllConnectorsSnapshot(browserAPI = globalThis.browser || globalThis.chrome) {
   const registry = new ConnectorRegistry();
   const enabledIds = await registry.getEnabledConnectorIds();
   const enabledSet = new Set(enabledIds);
+  let counts = {};
+  let emails = {};
+  try {
+    const stored = await browserAPI?.storage?.local?.get?.(["retailer_account_emails", "retailer_last_scan_counts"]);
+    counts = stored?.retailer_last_scan_counts || {};
+    emails = stored?.retailer_account_emails || {};
+  } catch (_) {}
   return registry.getAll().map((c) => ({
     id: c.id,
     displayName: c.displayName,
     enabled: enabledSet.has(c.id),
+    email: emails[c.id] || null,
+    lastScanCount: typeof counts[c.id]?.count === "number" ? counts[c.id].count : 0,
     signinUrl: RETAILER_SIGNIN_URLS[c.id] || "",
+    logoutUrl: RETAILER_LOGOUT_URLS[c.id] || "",
   }));
 }
 
@@ -445,6 +464,38 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     const connectorId = String(message?.connectorId || "").trim();
     const enabled = Boolean(message?.enabled);
     const registry = new ConnectorRegistry();
+    if (connectorId === "all") {
+      const all = registry.getAll();
+      if (enabled) {
+        for (const c of all) {
+          try {
+            if (!(await c.hasPermissions())) {
+              await c.requestPermissions();
+            }
+          } catch (e) {
+            logDiag("retailSyncBridge.allPerm", e);
+          }
+        }
+        const permitted = [];
+        for (const c of all) {
+          if (c.id === "amazon" || (await c.hasPermissions().catch(() => false))) {
+            permitted.push(c.id);
+          }
+        }
+        await registry.setEnabledConnectorIds(permitted);
+      } else {
+        await registry.setEnabledConnectorIds([]);
+      }
+      if (typeof refreshBadge === "function") {
+        refreshBadge().catch((e) => logDiag("retailSyncBridge.toggleAll.badge", e));
+      }
+      const [allConnectors, retailers] = await Promise.all([
+        listAllConnectorsSnapshot(browserAPI),
+        checkRetailersSnapshot(browserAPI, { runLiveAuthCheck: true }),
+      ]);
+      return { ok: true, allConnectors, retailers };
+    }
+
     const connector = registry.get(connectorId);
     if (!connector) {
       return { ok: false, error: `Unknown connector: ${connectorId}` };
@@ -483,7 +534,6 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     const nextSet = new Set(currentIds);
     if (enabled) nextSet.add(connectorId);
     else nextSet.delete(connectorId);
-    if (nextSet.size === 0) nextSet.add("amazon");
     const nextIds = Array.from(nextSet);
     await registry.setEnabledConnectorIds(nextIds);
 
@@ -492,7 +542,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     }
 
     const [allConnectors, retailers] = await Promise.all([
-      listAllConnectorsSnapshot(),
+      listAllConnectorsSnapshot(browserAPI),
       checkRetailersSnapshot(browserAPI, { runLiveAuthCheck: true }),
     ]);
     return { ok: true, allConnectors, retailers };
@@ -530,7 +580,9 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     const report = {
       version,
       hasStoredMonarchToken: Boolean(data.monarch_token),
-      enabledConnectors: Array.isArray(data.enabled_connectors) ? data.enabled_connectors : ["amazon"],
+      enabledConnectors: Array.isArray(data.enabled_connectors)
+        ? data.enabled_connectors
+        : ["amazon", "target", "shop_app", "walmart", "costco"],
       monarchSyncDiag: redactDiagObject(data.monarch_sync_diag || null),
       monarchClientDiag: redactDiagObject(data.monarch_client_diag || null),
       lastGqlErrorDiag: redactDiagObject(data.monarch_gql_diag || null),

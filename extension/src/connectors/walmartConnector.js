@@ -5,9 +5,9 @@
  */
 
 import { BaseConnector } from "./baseConnector.js";
-import { NormalizedReceipt, NormalizedItem } from "../engine/models.js";
+import { NormalizedReceipt, NormalizedItem, parseValidDate } from "../engine/models.js";
 import { parseHtmlDocument } from "../utils/htmlParser.js";
-import { logDiag, throwIfAborted } from "../utils/diag.js";
+import { logDiag, throwIfAborted, redactDiagMessage } from "../utils/diag.js";
 import {
   normalizeAccountEmail,
   findEmailInText,
@@ -38,6 +38,33 @@ const WALMART_PURCHASE_HISTORY_GQL = `
     }
   }
 `;
+
+function parseWalmartOrderDate(rawValue) {
+  if (rawValue == null) return null;
+  if (rawValue instanceof Date) return isNaN(rawValue.getTime()) ? null : rawValue;
+  const s = String(rawValue).trim();
+  if (!s) return null;
+  const now = new Date();
+  if (/^today$/i.test(s)) return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12);
+  if (/^yesterday$/i.test(s)) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12);
+    d.setDate(d.getDate() - 1);
+    return d;
+  }
+  if (!/\b\d{4}\b/.test(s)) {
+    const slash = s.match(/^(\d{1,2})\/(\d{1,2})$/);
+    const candidate = slash
+      ? new Date(now.getFullYear(), Number(slash[1]) - 1, Number(slash[2]), 12)
+      : new Date(`${s} ${now.getFullYear()}`);
+    if (!isNaN(candidate.getTime())) {
+      if (candidate.getTime() - now.getTime() > 3 * 86_400_000) {
+        candidate.setFullYear(candidate.getFullYear() - 1);
+      }
+      return candidate;
+    }
+  }
+  return parseValidDate(s) || s;
+}
 
 function parseMoney(value, fallback = null) {
   if (value === null || value === undefined) return fallback;
@@ -203,8 +230,8 @@ export class WalmartConnector extends BaseConnector {
             }
           }
 
-          if (!email && /email|user|login|profile/i.test(name)) {
-            email = findEmailInText(val);
+          if (!email) {
+            email = extractEmailFromJwt(val) || findEmailInText(val);
           }
         }
       } catch (e) {
@@ -287,7 +314,11 @@ export class WalmartConnector extends BaseConnector {
       const candidates = [
         initialData?.data?.profile?.email,
         initialData?.data?.profile?.emailAddress,
+        initialData?.data?.customer?.email,
+        initialData?.data?.customer?.emailAddress,
+        initialData?.data?.account?.email,
         initialData?.authFrame?.email,
+        initialData?.authFrame?.user?.email,
         pageProps?.user?.email,
         pageProps?.user?.emailAddress,
         pageProps?.account?.email,
@@ -296,13 +327,15 @@ export class WalmartConnector extends BaseConnector {
         const normalized = normalizeAccountEmail(c);
         if (normalized) return normalized;
       }
+      const fallback = findEmailInText(nextData.textContent || "");
+      if (fallback) return fallback;
     } catch (e) {
       logDiag("walmartConnector.extractEmail", e);
     }
     return null;
   }
 
-  async checkAuthStatus() {
+  async checkAuthStatus({ allowEmailTabLookup = false } = {}) {
     try {
       const { hasRegisteredCookie, isExplicitLoggedOut, email: cookieEmail } =
         await this._inspectWalmartAuthCookies();
@@ -314,16 +347,38 @@ export class WalmartConnector extends BaseConnector {
         let email = cookieEmail || (await getCachedConnectorEmail(this.id));
         if (!email) {
           try {
+            const openTabs = await this._queryWalmartTabs();
             const resp = await this._fetchWithTabProxy(
               `${this.baseUrl}/orders`,
               { headers: { Accept: "text/html" } },
-              { loginUrlSubstring: "/account/login" }
+              { loginUrlSubstring: "/account/login", preferTabProxy: openTabs.length > 0 }
             );
             if (resp?.ok && !this._isLoginOrBlockedUrl(resp.url) && typeof resp.text === "function") {
               email = this._extractEmailFromNextData(await resp.text());
             }
           } catch (e) {
             logDiag("walmartConnector.fetchEmail", e);
+          }
+        }
+        if (!email && allowEmailTabLookup) {
+          const autoTab = await this._ensureAutoProxyTab();
+          if (autoTab?.id) {
+            try {
+              const res = await this._sendTabMessageWithEnsure(autoTab.id, { type: "WALMART_DOM_SCRAPE" });
+              email = normalizeAccountEmail(res?.accountEmail) || null;
+              if (!email) {
+                const tabResp = await this._fetchWithTabProxy(
+                  `${this.baseUrl}/orders`,
+                  { headers: { Accept: "text/html" } },
+                  { loginUrlSubstring: "/account/login", preferTabProxy: true, preferredTabId: autoTab.id }
+                );
+                if (tabResp?.ok && typeof tabResp.text === "function") {
+                  email = this._extractEmailFromNextData(await tabResp.text());
+                }
+              }
+            } catch (e) {
+              logDiag("walmartConnector.autoEmail", e);
+            }
           }
         }
         if (email) await cacheConnectorEmail(this.id, email);
@@ -377,50 +432,180 @@ export class WalmartConnector extends BaseConnector {
     } catch (e) {
       logDiag("walmartConnector.checkAuthStatus", e);
       return { authenticated: false };
+    } finally {
+      if (allowEmailTabLookup) {
+        await this.cleanupAutoProxyTab();
+      }
     }
   }
 
   _extractOrdersFromData(data) {
     if (!data || typeof data !== "object") return [];
-    return (
-      data.orders ||
-      data.orderList ||
-      data.data?.orderHistoryV2?.orders ||
-      data.data?.orderHistory?.orders ||
-      data.data?.purchaseHistory?.orders ||
-      []
-    );
+    const roots = [
+      data,
+      data?.data,
+      data?.props?.pageProps?.initialData,
+      data?.props?.pageProps?.initialState,
+      data?.props?.pageProps,
+      data?.pageProps?.initialData,
+      data?.pageProps,
+    ].filter((r) => r && typeof r === "object");
+
+    for (const root of roots) {
+      const containers = [
+        root.orderHistoryV2,
+        root.data?.orderHistoryV2,
+        root.orderHistory,
+        root.data?.orderHistory,
+        root.purchaseHistoryV2,
+        root.data?.purchaseHistoryV2,
+        root.purchaseHistory,
+        root.data?.purchaseHistory,
+        root,
+      ].filter((c) => c && typeof c === "object");
+
+      for (const c of containers) {
+        if (Array.isArray(c.orders) && c.orders.length > 0) return c.orders;
+        if (Array.isArray(c.orderList) && c.orderList.length > 0) return c.orderList;
+        const groups = c.orderGroups;
+        if (Array.isArray(groups) && groups.length > 0) {
+          const flattened = [];
+          for (const g of groups) {
+            if (Array.isArray(g?.orders)) flattened.push(...g.orders);
+            else if (Array.isArray(g?.purchaseOrders)) flattened.push(...g.purchaseOrders);
+            else if (g && typeof g === "object" && (g.orderId || g.displayId || g.purchaseOrderId || g.id)) {
+              flattened.push(g);
+            }
+          }
+          if (flattened.length > 0) return flattened;
+        }
+      }
+    }
+    return [];
+  }
+
+  _inspectOrdersHtml(html) {
+    const raw = String(html || "");
+    const blockedReason = /Robot or human\?|px-captcha|verify you are human/i.test(raw)
+      ? "px_captcha"
+      : /Sign in or create account|Sign in to your Walmart account/i.test(raw)
+        ? "signin_html"
+        : null;
+    const doc = parseHtmlDocument(raw);
+    const nextData = doc.querySelector("script#__NEXT_DATA__");
+    if (!nextData) {
+      return { orders: [], hasNextData: false, buildId: null, nextDataKeys: [], blockedReason };
+    }
+    try {
+      const parsed = JSON.parse(nextData.textContent);
+      const pp = parsed?.props?.pageProps;
+      const idata = pp?.initialData;
+      const nextDataKeys = Object.keys(idata?.data || idata || pp || {}).slice(0, 12);
+      const orders = this._extractOrdersFromData(parsed);
+      return {
+        orders,
+        hasNextData: true,
+        buildId: typeof parsed?.buildId === "string" ? parsed.buildId : null,
+        nextDataKeys,
+        blockedReason,
+      };
+    } catch (e) {
+      logDiag("walmartConnector:115", e);
+      return { orders: [], hasNextData: true, buildId: null, nextDataKeys: [], blockedReason };
+    }
   }
 
   _extractOrdersFromHtml(html) {
-    const doc = parseHtmlDocument(html);
-    const nextData = doc.querySelector("script#__NEXT_DATA__");
-    if (nextData) {
+    return this._inspectOrdersHtml(html).orders;
+  }
+
+  async _queryWalmartTabs() {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!browserAPI?.tabs?.query) return [];
+    try {
+      const tabs = await browserAPI.tabs.query({ url: this.requiredOrigins });
+      return (tabs || []).filter((t) => t?.id && !this._isLoginOrBlockedUrl(t.url));
+    } catch (e) {
+      logDiag("walmartConnector.queryTabs", e);
+      return [];
+    }
+  }
+
+  async _scrapeOpenWalmartTabs(signal, autoTab = null, onProgress = null) {
+    const tabs = await this._queryWalmartTabs();
+    if (autoTab?.id && !tabs.some((t) => t.id === autoTab.id)) {
+      tabs.push(autoTab);
+    }
+    for (const tab of tabs) {
+      throwIfAborted(signal);
       try {
-        const parsed = JSON.parse(nextData.textContent);
-        return (
-          parsed?.props?.pageProps?.initialData?.data?.orderHistoryV2?.orders ||
-          parsed?.props?.pageProps?.initialData?.orderHistory?.orders ||
-          parsed?.props?.pageProps?.initialData?.data?.orderHistory?.orders ||
-          parsed?.props?.pageProps?.initialData?.data?.purchaseHistory?.orders ||
-          parsed?.props?.pageProps?.orders ||
-          []
+        const res = await this._sendTabMessageWithEnsure(
+          tab.id,
+          { type: "WALMART_DOM_SCRAPE", waitForHydration: Boolean(autoTab && tab.id === autoTab.id) },
+          "src/content/retailerProxy.js",
+          { signal }
         );
-      } catch (e) { logDiag("walmartConnector:115", e); }
+        if (res?.accountEmail) {
+          const em = normalizeAccountEmail(res.accountEmail);
+          if (em) await cacheConnectorEmail(this.id, em);
+        }
+        if (res?.diag) {
+          const d = res.diag;
+          onProgress?.(
+            `Walmart (DOM tab #${tab.id}): links=${d.candidateLinks ?? 0}, nextData=${Boolean(d.hasNextData)}${d.nextDataKeys?.length ? `[${d.nextDataKeys.join(",")}]` : ""}${d.blockedHint ? `, blocked=${d.blockedHint}` : ""}, extracted=${res.orders?.length || 0}.`
+          );
+        }
+        if (res?.ok && Array.isArray(res.orders) && res.orders.length > 0) {
+          return res.orders;
+        }
+      } catch (e) {
+        if (e?.name === "AbortError") throw e;
+        logDiag("walmartConnector.domScrape", e);
+        onProgress?.(`Walmart (DOM tab #${tab.id}): error — ${redactDiagMessage(e?.message || e)}`);
+      }
     }
     return [];
   }
 
   async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
     const receipts = [];
-    let orders = [];
+    const seenOrderIds = new Set();
+    const rawOrders = [];
+    const addRawOrders = (list) => {
+      let added = 0;
+      for (const o of list || []) {
+        if (!o || typeof o !== "object") continue;
+        const oid = String(o.orderId || o.displayId || o.purchaseOrderId || o.receiptId || o.id || "").trim();
+        if (!oid || seenOrderIds.has(oid)) continue;
+        seenOrderIds.add(oid);
+        rawOrders.push(o);
+        added += 1;
+      }
+      return added;
+    };
 
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - lookbackDays);
     const orderLimit =
       lookbackDays >= 1825 ? 600 : lookbackDays >= 1095 ? 400 : lookbackDays >= 365 ? 200 : lookbackDays >= 90 ? 100 : 50;
+    const maxPages = lookbackDays >= 1825 ? 30 : lookbackDays >= 365 ? 15 : 5;
     onProgress?.(`Walmart: querying purchase history (limit ${orderLimit})...`);
 
     try {
       throwIfAborted(signal);
+      const hasPerm = await this.hasPermissions();
+      const [cookieState, openTabs] = await Promise.all([
+        this._inspectWalmartAuthCookies(),
+        this._queryWalmartTabs(),
+      ]);
+      onProgress?.(
+        `Walmart: auth check — permission=${hasPerm}, registeredCookie=${Boolean(cookieState.hasRegisteredCookie)}, loggedOutCookie=${Boolean(cookieState.isExplicitLoggedOut)}, openTabs=${openTabs.length}.`
+      );
+      if (!hasPerm) {
+        onProgress?.("Walmart: host permission denied for www.walmart.com — enable in Retailers settings.");
+        return [];
+      }
+
       const isBlockedUrl = (u) => this._isLoginOrBlockedUrl(u);
       const validateOrdersResp = (wrapped, text) => {
         const ct = String(wrapped.headers?.get?.("content-type") || "").toLowerCase();
@@ -435,7 +620,7 @@ export class WalmartConnector extends BaseConnector {
         return this._hasAuthenticatedOrdersHtml(text);
       };
 
-      // 1. Try Walmart Orchestra PurchaseHistory GraphQL / REST endpoint
+      // 1. Try Walmart Orchestra PurchaseHistory GraphQL endpoint
       const resp = await this._fetchWithTabProxy(
         `${this.baseUrl}/orchestra/cph/graphql/PurchaseHistory`,
         {
@@ -459,36 +644,115 @@ export class WalmartConnector extends BaseConnector {
         const contentType = resp.headers?.get?.("content-type") || "";
         if (contentType.includes("application/json")) {
           const data = await resp.json();
-          orders = this._extractOrdersFromData(data);
+          const added = addRawOrders(this._extractOrdersFromData(data));
+          const gqlErr = Array.isArray(data?.errors) && data.errors[0]?.message ? ` (${redactDiagMessage(data.errors[0].message)})` : "";
+          onProgress?.(
+            `Walmart (PurchaseHistory GQL via ${resp.viaTabProxy ? "tab" : "direct"}): HTTP ${resp.status || 200}, orders=${added}${gqlErr}.`
+          );
         } else {
-          orders = this._extractOrdersFromHtml(await resp.text());
+          const htmlText = await resp.text();
+          const insp = this._inspectOrdersHtml(htmlText);
+          const added = addRawOrders(insp.orders);
+          onProgress?.(
+            `Walmart (PurchaseHistory HTML via ${resp.viaTabProxy ? "tab" : "direct"}): HTTP ${resp.status || 200}, orders=${added}${insp.blockedReason ? `, blocked=${insp.blockedReason}` : ""}.`
+          );
         }
+      } else {
+        onProgress?.(
+          `Walmart (PurchaseHistory GQL): HTTP ${resp?.status ?? 0}${isBlockedUrl(resp?.url) ? " (blocked/signin redirect)" : ""} — falling back to /orders SSR.`
+        );
       }
 
-      // 2. Fallback to /orders SSR page (__NEXT_DATA__) or /orchestra/orders JSON
-      if (orders.length === 0) {
-        throwIfAborted(signal);
-        const fallbackResp = await this._fetchWithTabProxy(
-          `${this.baseUrl}/orders`,
-          { headers: { "Accept": "application/json, text/html" } },
-          { loginUrlSubstring: "/account/login", isBlockedUrl, validateResponse: validateOrdersResp, signal }
-        );
-        if (fallbackResp.ok && !this._isLoginOrBlockedUrl(fallbackResp.url)) {
+      // 2. Fallback to paginated `/orders` SSR pages (`__NEXT_DATA__`) when GraphQL returns 0 orders
+      if (rawOrders.length === 0) {
+        let sawEmptySignedInShell = false;
+        let sawBlockedOrSignin = false;
+        let nextBuildId = null;
+        for (let page = 1; page <= maxPages && rawOrders.length < orderLimit; page++) {
+          throwIfAborted(signal);
+          const pageUrl = page === 1 ? `${this.baseUrl}/orders` : `${this.baseUrl}/orders?page=${page}`;
+          const fallbackResp = await this._fetchWithTabProxy(
+            pageUrl,
+            { headers: { "Accept": "application/json, text/html" } },
+            { loginUrlSubstring: "/account/login", isBlockedUrl, validateResponse: validateOrdersResp, signal }
+          );
+          if (!fallbackResp?.ok || this._isLoginOrBlockedUrl(fallbackResp.url)) {
+            if (this._isLoginOrBlockedUrl(fallbackResp?.url)) sawBlockedOrSignin = true;
+            onProgress?.(
+              `Walmart (/orders page ${page}): stopped at HTTP ${fallbackResp?.status ?? 0}${this._isLoginOrBlockedUrl(fallbackResp?.url) ? " (login/blocked redirect)" : ""}.`
+            );
+            break;
+          }
+
+          let pageOrders = [];
           const ct = fallbackResp.headers?.get?.("content-type") || "";
           if (ct.includes("application/json")) {
-            orders = this._extractOrdersFromData(await fallbackResp.json());
+            pageOrders = this._extractOrdersFromData(await fallbackResp.json());
+            onProgress?.(`Walmart (/orders page ${page} JSON): extracted ${pageOrders.length} order(s).`);
           } else {
             const html = await fallbackResp.text();
             const foundEmail = this._extractEmailFromNextData(html);
             if (foundEmail) await cacheConnectorEmail(this.id, foundEmail);
-            orders = this._extractOrdersFromHtml(html);
+            const insp = this._inspectOrdersHtml(html);
+            pageOrders = insp.orders;
+            if (!nextBuildId && insp.buildId) nextBuildId = insp.buildId;
+            if (insp.blockedReason === "px_captcha" || insp.blockedReason === "signin_html") {
+              sawBlockedOrSignin = true;
+            }
+            if (page === 1 && pageOrders.length === 0 && this._hasAuthenticatedOrdersHtml(html)) {
+              sawEmptySignedInShell = true;
+            }
+            onProgress?.(
+              `Walmart (/orders page ${page} SSR via ${fallbackResp.viaTabProxy ? "tab" : "direct"}): HTTP ${fallbackResp.status || 200}, nextData=${insp.hasNextData}${insp.nextDataKeys.length ? `[${insp.nextDataKeys.join(",")}]` : ""}${insp.blockedReason ? `, blocked=${insp.blockedReason}` : ""}, orders=${pageOrders.length}.`
+            );
           }
+
+          if (pageOrders.length === 0) break;
+          const added = addRawOrders(pageOrders);
+          if (added === 0) break;
+
+          const dated = pageOrders
+            .map((o) => parseWalmartOrderDate(o.orderDate || o.purchaseDate || o.orderedDate || o.createdDate))
+            .filter((d) => d instanceof Date && !isNaN(d.getTime()));
+          if (dated.length > 0 && dated.every((d) => d < cutoff)) break;
+        }
+
+        // 2b. Try Next.js JSON data endpoint if SSR HTML had a buildId but no embedded orders
+        if (rawOrders.length === 0 && nextBuildId) {
+          const nextDataResp = await this._fetchWithTabProxy(
+            `${this.baseUrl}/_next/data/${encodeURIComponent(nextBuildId)}/orders.json`,
+            { headers: { Accept: "application/json" } },
+            { loginUrlSubstring: "/account/login", isBlockedUrl, validateResponse: validateOrdersResp, signal }
+          );
+          if (nextDataResp?.ok) {
+            const ct2 = nextDataResp.headers?.get?.("content-type") || "";
+            if (ct2.includes("application/json")) {
+              const jsonData = await nextDataResp.json();
+              const added = addRawOrders(this._extractOrdersFromData(jsonData));
+              onProgress?.(`Walmart (_next/data JSON): HTTP ${nextDataResp.status || 200}, orders=${added}.`);
+            }
+          } else {
+            onProgress?.(`Walmart (_next/data JSON): HTTP ${nextDataResp?.status ?? 0}.`);
+          }
+        }
+
+        if (rawOrders.length === 0 && sawBlockedOrSignin) {
+          onProgress?.("Walmart: redirected to sign-in or challenge (open walmart.com/orders in a tab and verify).");
+        } else if (rawOrders.length === 0 && sawEmptySignedInShell) {
+          onProgress?.("Walmart: SSR /orders returned an empty shell; trying live tab DOM scrape...");
         }
       }
 
-      // 3. Safari 0-tab fallback: open a temporary background /orders tab if registered cookies exist
-      if (orders.length === 0) {
+      // 3. Open/auto background tab DOM + `/orders` scrape fallback
+      if (rawOrders.length === 0) {
         const autoTab = await this._ensureAutoProxyTab();
+        if (!autoTab) {
+          onProgress?.(
+            `Walmart (auto-tab): skipped (registeredCookie=${Boolean(cookieState.hasRegisteredCookie)}, loggedOut=${Boolean(cookieState.isExplicitLoggedOut)}).`
+          );
+        } else {
+          onProgress?.(`Walmart (auto-tab): created tab #${autoTab.id} (${autoTab.status || "loading"}).`);
+        }
         if (autoTab?.id) {
           throwIfAborted(signal);
           const tabResp = await this._fetchWithTabProxy(
@@ -503,27 +767,37 @@ export class WalmartConnector extends BaseConnector {
               signal,
             }
           );
-          if (tabResp.ok && !this._isLoginOrBlockedUrl(tabResp.url)) {
+          if (tabResp?.ok && !this._isLoginOrBlockedUrl(tabResp.url)) {
             const ct = tabResp.headers?.get?.("content-type") || "";
             if (ct.includes("application/json")) {
-              orders = this._extractOrdersFromData(await tabResp.json());
+              const added = addRawOrders(this._extractOrdersFromData(await tabResp.json()));
+              onProgress?.(`Walmart (auto-tab fetch JSON): HTTP ${tabResp.status || 200}, orders=${added}.`);
             } else {
               const html = await tabResp.text();
               const foundEmail = this._extractEmailFromNextData(html);
               if (foundEmail) await cacheConnectorEmail(this.id, foundEmail);
-              orders = this._extractOrdersFromHtml(html);
+              const insp = this._inspectOrdersHtml(html);
+              const added = addRawOrders(insp.orders);
+              onProgress?.(
+                `Walmart (auto-tab fetch HTML): HTTP ${tabResp.status || 200}, nextData=${insp.hasNextData}${insp.blockedReason ? `, blocked=${insp.blockedReason}` : ""}, orders=${added}.`
+              );
             }
+          } else {
+            onProgress?.(`Walmart (auto-tab fetch): HTTP ${tabResp?.status ?? 0}${isBlockedUrl(tabResp?.url) ? " (blocked/login)" : ""}.`);
           }
+        }
+        if (rawOrders.length === 0) {
+          addRawOrders(await this._scrapeOpenWalmartTabs(signal, autoTab, onProgress));
         }
       }
 
-      for (const o of orders) {
-        const rawLines = o.items || o.orderLines || o.groups?.flatMap?.(g => g.items || []) || [];
+      for (const o of rawOrders) {
+        const rawLines = o.items || o.orderLines || o.lineItems || o.orderItems || o.groups?.flatMap?.(g => g.items || []) || [];
         const items = rawLines.map(li => {
           const relUrl = li.productUrl || li.canonicalUrl || li.productInfo?.canonicalUrl;
-          const qty = Math.max(1, Number(li.quantity) || 1);
+          const qty = Math.max(1, Number(li.quantity ?? li.qty) || 1);
           const directUnit = parseMoney(li.unitPrice ?? li.price, null);
-          const rawLineTotal = parseMoney(li.linePrice ?? li.priceInfo?.linePrice?.value, null);
+          const rawLineTotal = parseMoney(li.linePrice ?? li.priceInfo?.linePrice?.value ?? li.totalPrice, null);
           const unitPrice =
             directUnit !== null
               ? directUnit
@@ -539,7 +813,15 @@ export class WalmartConnector extends BaseConnector {
         });
 
         const totalAmount = parseMoney(
-          o.totalAmount ?? o.orderTotal ?? o.grandTotal ?? o.priceDetails?.grandTotal?.value,
+          o.totalAmount ??
+            o.orderTotal ??
+            o.grandTotal ??
+            o.priceDetails?.grandTotal?.value ??
+            o.priceDetails?.total?.value ??
+            o.totals?.grandTotal ??
+            o.totals?.orderTotal ??
+            o.summary?.grandTotal ??
+            o.total,
           0
         );
         const giftCardAmount = parseMoney(o.giftCardAmount, null);
@@ -551,8 +833,18 @@ export class WalmartConnector extends BaseConnector {
               ? Math.round((totalAmount - giftCardAmount) * 100) / 100
               : null;
 
-        const orderDate = o.orderDate || o.createdDate || null;
-        const orderId = String(o.orderId || o.displayId || o.receiptId || o.id || Date.now());
+        const orderDate = parseWalmartOrderDate(
+          o.orderDate ||
+            o.orderDateString ||
+            o.orderedDate ||
+            o.orderPlacedDate ||
+            o.purchaseDate ||
+            o.transactionDate ||
+            o.createdDate ||
+            o.displayDate ||
+            null
+        );
+        const orderId = String(o.orderId || o.displayId || o.purchaseOrderId || o.receiptId || o.id || Date.now());
 
         receipts.push(new NormalizedReceipt({
           sourcePlatform: "walmart",
@@ -571,13 +863,21 @@ export class WalmartConnector extends BaseConnector {
       }
     } catch (e) {
       if (signal?.aborted || e?.name === "AbortError") throw e;
+      logDiag("walmartConnector.fetchRecent", e);
+      onProgress?.(`Walmart: non-fatal error — ${redactDiagMessage(e?.message || e)}`);
       console.warn("Walmart ingestion non-fatal error:", e);
     } finally {
       await this.cleanupAutoProxyTab();
     }
 
-    const cutoff = new Date();
-    cutoff.setDate(cutoff.getDate() - lookbackDays);
-    return receipts.filter(r => r.orderDate && r.orderDate >= cutoff);
+    const undated = receipts.filter(r => !r.orderDate).length;
+    const inWindow = receipts.filter(r => r.orderDate && r.orderDate >= cutoff);
+    if (undated > 0) {
+      onProgress?.(`Walmart: skipped ${undated} order(s) without a readable date.`);
+    }
+    if (receipts.length > 0 && inWindow.length !== receipts.length) {
+      onProgress?.(`Walmart: ${inWindow.length} of ${receipts.length} parsed order(s) fall within lookback.`);
+    }
+    return inWindow;
   }
 }

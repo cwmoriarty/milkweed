@@ -72,6 +72,8 @@
     applying: false,
     undoing: false,
     logOpen: false,
+    logFilter: "all",
+    logQuery: "",
     orphansOpen: false,
     filterQuery: "",
     statusText: "",
@@ -534,13 +536,99 @@
       .mw-rs-log-wrap {
         display: flex;
         flex-direction: column;
-        gap: 6px;
+        gap: 8px;
       }
       .mw-rs-log-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
+        flex-wrap: wrap;
         gap: 8px;
+      }
+      .mw-rs-log-meta {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .mw-rs-log-count {
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        color: var(--mw-rs-muted, #62615d);
+      }
+      .mw-rs-log-controls {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        flex: 1 1 auto;
+        justify-content: flex-end;
+      }
+      .mw-rs-log-filter-input {
+        min-inline-size: 140px;
+        max-inline-size: 220px;
+        flex: 1 1 140px;
+        min-block-size: 26px;
+        padding: 3px 9px;
+        border-radius: 7px;
+        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        background: var(--mw-rs-surface-2, #f7f7f5);
+        color: var(--mw-rs-text, #191918);
+        font-family: inherit;
+        font-size: 12px;
+        box-sizing: border-box;
+      }
+      .mw-rs-log-filter-input:focus-visible {
+        outline: 2px solid var(--mw-rs-focus, #2d6a4f);
+        outline-offset: 1px;
+      }
+      .mw-rs-log-chips {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+      }
+      .mw-rs-log-chip {
+        min-block-size: 24px;
+        min-inline-size: 24px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        background: var(--mw-rs-card-bg, #ffffff);
+        color: var(--mw-rs-muted, #62615d);
+        font-family: inherit;
+        font-size: 11.5px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      @media (hover: hover) {
+        .mw-rs-log-chip:hover {
+          color: var(--mw-rs-text, #191918);
+          background: var(--mw-rs-surface-2, #f7f7f5);
+        }
+      }
+      .mw-rs-log-chip[aria-pressed="true"] {
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
+        border-color: var(--mw-rs-accent-bg, #2d6a4f);
+        color: var(--mw-rs-accent-text, #2d6a4f);
+        font-weight: 600;
+        box-shadow: inset 0 0 0 1px var(--mw-rs-accent-bg, #2d6a4f);
+      }
+      .mw-rs-log-chip:focus-visible {
+        outline: 2px solid var(--mw-rs-focus, #2d6a4f);
+        outline-offset: 2px;
+      }
+      .mw-rs-log-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .mw-rs-log-status {
+        font-size: 11px;
+        color: var(--mw-rs-accent-text, #2d6a4f);
+        opacity: 0;
+      }
+      .mw-rs-log-status:not(:empty) {
+        opacity: 1;
       }
       .mw-rs-log-pre {
         margin: 0;
@@ -548,13 +636,21 @@
         border-radius: 8px;
         background: var(--mw-rs-surface-2, #f7f7f5);
         border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        color: var(--mw-rs-muted, #62615d);
+        color: var(--mw-rs-text, #191918);
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         font-size: 11.5px;
-        line-height: 1.45;
-        max-block-size: 170px;
+        line-height: 1.48;
+        max-block-size: 260px;
         overflow: auto;
         white-space: pre-wrap;
+        word-break: break-word;
+      }
+      @media (forced-colors: active) {
+        .mw-rs-log-chip[aria-pressed="true"] {
+          background-color: Highlight;
+          color: HighlightText;
+          border-color: ButtonText;
+        }
       }
 
       .mw-rs-filter-input {
@@ -586,8 +682,9 @@
         font-size: 12.5px;
         --label-2: "Monarch Charge";
         --label-3: "Receipt / Order";
-        --label-4: "Match type";
-        --label-5: "Category";
+        --label-4: "Details";
+        --label-5: "Match type";
+        --label-6: "Category";
       }
       .mw-rs-table thead {
         position: sticky;
@@ -617,22 +714,45 @@
         inline-size: 32px;
         text-align: center;
       }
-      .mw-rs-charge-cell {
+      .mw-rs-th-cmp {
+        text-align: end !important;
+        inline-size: 1%;
+        min-inline-size: 102px;
+      }
+      .mw-rs-th-cmp-end,
+      .mw-rs-order-cmp-cell {
+        border-inline-end: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        padding-inline-end: 14px;
+      }
+      .mw-rs-charge-cell,
+      .mw-rs-order-cmp-cell {
         white-space: nowrap;
-        min-inline-size: 108px;
+        inline-size: 1%;
+        min-inline-size: 102px;
+        text-align: end;
       }
       .mw-rs-charge-link {
         color: var(--mw-rs-accent-text, #2d6a4f);
         font-weight: 600;
+        line-height: 1.35;
         text-decoration: none;
       }
       .mw-rs-charge-link:hover {
         text-decoration: underline;
       }
-      .mw-rs-charge-meta {
+      .mw-rs-charge-meta,
+      .mw-rs-order-cmp-date {
         font-size: 11.5px;
+        line-height: 1.35;
         color: var(--mw-rs-muted, #62615d);
         margin-block-start: 2px;
+      }
+      .mw-rs-order-cmp-total {
+        font-weight: 600;
+        line-height: 1.35;
+      }
+      .mw-rs-details-cell {
+        min-inline-size: 200px;
       }
 
       .mw-rs-order-head {
@@ -683,6 +803,9 @@
       .mw-rs-item-name {
         flex: 1 1 auto;
         min-inline-size: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .mw-rs-item-price {
         color: var(--mw-rs-muted, #62615d);
@@ -801,12 +924,32 @@
           display: none;
         }
         .mw-rs-table tbody tr.mw-rs-match-row {
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 2px 12px;
           margin: 8px;
+          padding: 8px 10px;
           border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
           border-radius: 8px;
         }
+        .mw-rs-table .mw-rs-col-check,
+        .mw-rs-table .mw-rs-details-cell,
+        .mw-rs-table td:nth-child(5),
+        .mw-rs-table td:nth-child(6) {
+          grid-column: 1 / -1;
+          text-align: start;
+        }
+        .mw-rs-table .mw-rs-charge-cell,
+        .mw-rs-table .mw-rs-order-cmp-cell {
+          inline-size: auto;
+          min-inline-size: 0;
+          text-align: start;
+          border-inline-end: none;
+          padding-inline-end: 10px;
+        }
         .mw-rs-table td:nth-child(2)::before {
           content: var(--label-2) ": ";
+          display: block;
           font-weight: 600;
           color: var(--mw-rs-muted, #62615d);
         }
@@ -815,15 +958,21 @@
           display: block;
           font-weight: 600;
           color: var(--mw-rs-muted, #62615d);
-          margin-block-end: 4px;
         }
         .mw-rs-table td:nth-child(4)::before {
           content: var(--label-4) ": ";
+          display: block;
           font-weight: 600;
           color: var(--mw-rs-muted, #62615d);
+          margin-block-end: 4px;
         }
         .mw-rs-table td:nth-child(5)::before {
           content: var(--label-5) ": ";
+          font-weight: 600;
+          color: var(--mw-rs-muted, #62615d);
+        }
+        .mw-rs-table td:nth-child(6)::before {
+          content: var(--label-6) ": ";
           font-weight: 600;
           color: var(--mw-rs-muted, #62615d);
         }
@@ -1484,15 +1633,17 @@
     return sel;
   }
 
-  function buildOrderTotalsInline(order) {
+  function buildOrderTotalsInline(order, { includeGrandTotal = true } = {}) {
     const wrap = document.createElement("span");
     wrap.className = "mw-rs-order-totals tabular";
+    let hasContent = false;
     const grand = resolveOrderGrandTotal(order);
-    if (grand !== null) {
+    if (includeGrandTotal && grand !== null) {
       const gt = document.createElement("span");
       gt.className = "mw-rs-order-total";
       gt.textContent = formatMoney(grand);
       wrap.appendChild(gt);
+      hasContent = true;
     }
 
     const parts = [];
@@ -1502,14 +1653,16 @@
     if (parts.length > 0) {
       const chip = document.createElement("span");
       chip.className = "mw-rs-order-chip";
-      chip.textContent = ` (${parts.join(" ")})`;
+      chip.textContent = `(${parts.join(" ")})`;
       wrap.appendChild(chip);
+      hasContent = true;
     }
     if (order?.giftCardAmount && Number(order.giftCardAmount) > 0) {
       const gc = document.createElement("span");
       gc.className = "mw-rs-order-chip";
-      gc.textContent = ` · -${formatMoney(order.giftCardAmount)} gift card`;
+      gc.textContent = `${parts.length > 0 ? " · " : ""}-${formatMoney(order.giftCardAmount)} gift card`;
       wrap.appendChild(gc);
+      hasContent = true;
     }
     if (
       order?.netChargedAmount !== null &&
@@ -1522,13 +1675,14 @@
       net.className = "mw-rs-order-chip";
       net.textContent = ` → ${formatMoney(order.netChargedAmount)} net`;
       wrap.appendChild(net);
+      hasContent = true;
     }
-    return wrap;
+    return hasContent ? wrap : null;
   }
 
   function buildInlineSplitDrawerTd(match, index) {
     const td = document.createElement("td");
-    td.colSpan = 5;
+    td.colSpan = 6;
     td.style.padding = "0";
 
     const box = document.createElement("div");
@@ -1964,37 +2118,198 @@
       children.push(statusBar);
     }
 
-    // 4. Collapsible Live Progress Log + Copy text
+    // 4. Collapsible Live Progress Log + Filter & Copy toolbar
     if (state.logOpen && state.verboseLog.length > 0) {
+      const RS_LOG_FILTERS = {
+        retailers: /\b(?:amazon|target|shop pay|walmart|costco|retail connector|receipts?|order cards?|order-history|payment swipe)/i,
+        monarch: /\b(?:monarch|fetched \d+|reconciler|matcher|result\b)/i,
+        issues: /\b(?:error|warn(?:ing)?|fail(?:ed)?|timed out|skipped|truncated|unavailable|sign-in|sign in|0 receipt|0 order|429|retry|cancelled|blocked)/i,
+      };
+      const computeVisibleLog = () => {
+        const catRe = RS_LOG_FILTERS[state.logFilter] || null;
+        const tokens = String(state.logQuery || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+        return state.verboseLog.filter((raw) => {
+          const line = String(raw || "");
+          if (catRe && !catRe.test(line)) return false;
+          if (tokens.length > 0) {
+            const lower = line.toLowerCase();
+            for (const tok of tokens) {
+              if (!lower.includes(tok)) return false;
+            }
+          }
+          return true;
+        });
+      };
+
       const logWrap = document.createElement("div");
       logWrap.className = "mw-rs-log-wrap";
 
       const logHead = document.createElement("div");
       logHead.className = "mw-rs-log-head";
+      logHead.setAttribute("role", "toolbar");
+      logHead.setAttribute("focusgroup", "toolbar wrap");
+      logHead.setAttribute("aria-label", "Scan output controls");
+
+      const meta = document.createElement("div");
+      meta.className = "mw-rs-log-meta";
       const logTitle = document.createElement("span");
       logTitle.className = "mw-rs-note-label";
       logTitle.textContent = "Scan output";
+      const countEl = document.createElement("span");
+      countEl.className = "mw-rs-log-count";
+      meta.append(logTitle, countEl);
+
+      const controls = document.createElement("div");
+      controls.className = "mw-rs-log-controls";
+
+      const logSearch = document.createElement("input");
+      logSearch.type = "search";
+      logSearch.className = "mw-rs-log-filter-input";
+      logSearch.placeholder = "Filter output";
+      logSearch.setAttribute("aria-label", "Filter scan output");
+      logSearch.value = state.logQuery;
+
+      const chipGroup = document.createElement("div");
+      chipGroup.className = "mw-rs-log-chips";
+      chipGroup.setAttribute("role", "group");
+      chipGroup.setAttribute("aria-label", "Filter category");
+      const chipDefs = [
+        ["all", "All"],
+        ["retailers", "Retailers"],
+        ["monarch", "Monarch"],
+        ["issues", "Issues"],
+      ];
+      const chipBtns = chipDefs.map(([id, label]) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "mw-rs-log-chip";
+        b.textContent = label;
+        b.setAttribute("aria-pressed", String(state.logFilter === id));
+        b.dataset.logFilter = id;
+        chipGroup.appendChild(b);
+        return b;
+      });
+
+      const actionsWrap = document.createElement("div");
+      actionsWrap.className = "mw-rs-log-actions";
+      actionsWrap.setAttribute("role", "group");
+      actionsWrap.setAttribute("aria-label", "Copy controls");
 
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
       copyBtn.className = "mw-rs-btn mw-rs-btn-xs";
       copyBtn.textContent = "Copy text";
-      copyBtn.addEventListener("click", async () => {
-        try {
-          await navigator.clipboard.writeText(state.verboseLog.join("\n"));
-          copyBtn.textContent = "Copied!";
-          setTimeout(() => {
-            if (copyBtn.isConnected) copyBtn.textContent = "Copy text";
-          }, 1600);
-        } catch (_) {
-          copyBtn.textContent = "Select below to copy";
-        }
-      });
-      logHead.append(logTitle, copyBtn);
+
+      const copyAllBtn = document.createElement("button");
+      copyAllBtn.type = "button";
+      copyAllBtn.className = "mw-rs-btn mw-rs-btn-xs";
+      copyAllBtn.textContent = "Copy all";
+
+      const statusSpan = document.createElement("span");
+      statusSpan.className = "mw-rs-log-status";
+      statusSpan.setAttribute("role", "status");
+
+      actionsWrap.append(copyBtn, copyAllBtn, statusSpan);
+      controls.append(logSearch, chipGroup, actionsWrap);
+      logHead.append(meta, controls);
 
       const pre = document.createElement("pre");
       pre.className = "mw-rs-log-pre";
-      pre.textContent = state.verboseLog.join("\n");
+      pre.tabIndex = 0;
+
+      const updateLogView = () => {
+        const filtered = computeVisibleLog();
+        const isFiltered = state.logFilter !== "all" || Boolean(state.logQuery.trim());
+        pre.textContent = filtered.length > 0 ? filtered.join("\n") : "No matching lines.";
+        countEl.textContent = isFiltered
+          ? `${filtered.length} / ${state.verboseLog.length}`
+          : `${state.verboseLog.length} line${state.verboseLog.length === 1 ? "" : "s"}`;
+        copyAllBtn.hidden = !isFiltered;
+      };
+      updateLogView();
+
+      let lastStatusMsg = "";
+      let statusTimer = null;
+      const writeClipboard = async (btn, text, idleLabel) => {
+        if (!text) return;
+        let ok = false;
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            ok = true;
+          }
+        } catch (_) {}
+        if (!ok && typeof document.execCommand === "function") {
+          const prev = document.activeElement;
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.cssText = "position:fixed;inset-block-start:0;opacity:0;";
+          document.body?.append(ta);
+          ta.select?.();
+          try { ok = Boolean(document.execCommand("copy")); } catch (_) { ok = false; }
+          ta.remove?.();
+          prev?.focus?.({ preventScroll: true });
+        }
+        clearTimeout(statusTimer);
+        btn.textContent = ok ? "Copied" : "Copy failed";
+        let announce = ok ? "Copied" : "Copy failed";
+        if (announce === lastStatusMsg) announce += "\u00A0";
+        lastStatusMsg = ok ? "Copied" : "Copy failed";
+        statusSpan.textContent = "";
+        requestAnimationFrame(() => { if (statusSpan.isConnected) statusSpan.textContent = announce; });
+        statusTimer = setTimeout(() => {
+          if (btn.isConnected) btn.textContent = idleLabel;
+          if (statusSpan.isConnected) statusSpan.textContent = "";
+        }, 1600);
+      };
+
+      for (const b of chipBtns) {
+        b.addEventListener("click", () => {
+          state.logFilter = b.dataset.logFilter || "all";
+          for (const other of chipBtns) other.setAttribute("aria-pressed", String(other === b));
+          updateLogView();
+        });
+      }
+      logSearch.addEventListener("input", () => {
+        state.logQuery = logSearch.value || "";
+        updateLogView();
+      });
+      logSearch.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && logSearch.value) {
+          e.preventDefault();
+          logSearch.value = "";
+          state.logQuery = "";
+          updateLogView();
+        }
+      });
+      copyBtn.addEventListener("click", () => writeClipboard(copyBtn, computeVisibleLog().join("\n"), "Copy text"));
+      copyAllBtn.addEventListener("click", () => writeClipboard(copyAllBtn, state.verboseLog.join("\n"), "Copy all"));
+
+      if (typeof HTMLElement === "undefined" || !("focusGroup" in HTMLElement.prototype)) {
+        const navItems = () => [...chipBtns, copyBtn, ...(copyAllBtn.hidden ? [] : [copyAllBtn])];
+        navItems().forEach((el, i) => { el.tabIndex = i === 0 ? 0 : -1; });
+        logHead.addEventListener("focusin", ({ target }) => {
+          const items = navItems();
+          if (items.includes(target)) items.forEach((el) => { el.tabIndex = el === target ? 0 : -1; });
+        });
+        logHead.addEventListener("keydown", (e) => {
+          const items = navItems();
+          const idx = items.indexOf(e.target);
+          if (idx === -1) return;
+          let step = 0;
+          if (e.key === "ArrowRight") step = 1;
+          else if (e.key === "ArrowLeft") step = -1;
+          else if (e.key === "Home") step = -idx;
+          else if (e.key === "End") step = items.length - 1 - idx;
+          else return;
+          e.preventDefault();
+          const next = items[(idx + step + items.length) % items.length];
+          items.forEach((el) => { el.tabIndex = el === next ? 0 : -1; });
+          next.focus();
+        });
+      }
+
       logWrap.append(logHead, pre);
       children.push(logWrap);
     }
@@ -2026,6 +2341,8 @@
       tableWrap.setAttribute("tabindex", "0");
       tableWrap.setAttribute("role", "region");
       tableWrap.setAttribute("aria-label", "Milkweed receipt matches");
+      tableWrap.setAttribute("tabindex", "0");
+      tableWrap.setAttribute("role", "region");
 
       const table = document.createElement("table");
       table.className = "mw-rs-table";
@@ -2055,9 +2372,11 @@
       thCheck.appendChild(selectAllCb);
       headTr.appendChild(thCheck);
 
-      for (const colTitle of ["Monarch Charge", "Receipt / Order", "Match type", "Category"]) {
+      for (const colTitle of ["Monarch Charge", "Receipt / Order", "Details", "Match type", "Category"]) {
         const th = document.createElement("th");
         th.setAttribute("scope", "col");
+        if (colTitle === "Monarch Charge") th.className = "mw-rs-th-cmp";
+        else if (colTitle === "Receipt / Order") th.className = "mw-rs-th-cmp mw-rs-th-cmp-end";
         th.textContent = colTitle;
         headTr.appendChild(th);
       }
@@ -2121,17 +2440,33 @@
           if (mmDd) {
             const d = document.createElement("div");
             d.className = "mw-rs-charge-meta";
-            d.textContent = tx?.accountName ? `${mmDd} · ${tx.accountName}` : mmDd;
+            d.textContent = mmDd;
             entry.appendChild(d);
           }
           tdCharge.appendChild(entry);
         });
 
-        // Col 3: Receipt / Order (side-by-side total, store link without order ID, MM-DD, numbered items, Splits & note)
+        // Col 3: Receipt / Order (laser-aligned grand total over MM-DD beside Monarch Charge)
         const tdOrder = document.createElement("td");
+        tdOrder.className = "mw-rs-order-cmp-cell tabular";
+        const grand = resolveOrderGrandTotal(order);
+        const gtDiv = document.createElement("div");
+        gtDiv.className = "mw-rs-order-cmp-total";
+        gtDiv.textContent = grand !== null ? formatMoney(grand) : "—";
+        tdOrder.appendChild(gtDiv);
+        const orderMmDd = formatMonthDay(order.orderDate);
+        if (orderMmDd) {
+          const dDiv = document.createElement("div");
+          dDiv.className = "mw-rs-order-cmp-date";
+          dDiv.textContent = orderMmDd;
+          tdOrder.appendChild(dDiv);
+        }
+
+        // Col 4: Details (store link, tax/tip/gift breakdown, account, numbered items, Splits & note)
+        const tdDetails = document.createElement("td");
+        tdDetails.className = "mw-rs-details-cell";
         const headLine = document.createElement("div");
         headLine.className = "mw-rs-order-head";
-        headLine.appendChild(buildOrderTotalsInline(order));
 
         const safeOrderUrl = safeHttpUrl(order.orderUrl);
         if (safeOrderUrl) {
@@ -2149,14 +2484,17 @@
           headLine.appendChild(storeSpan);
         }
 
-        const orderMmDd = formatMonthDay(order.orderDate);
-        if (orderMmDd) {
-          const dSpan = document.createElement("span");
-          dSpan.className = "mw-rs-order-chip tabular";
-          dSpan.textContent = orderMmDd;
-          headLine.appendChild(dSpan);
+        const totalsChip = buildOrderTotalsInline(order, { includeGrandTotal: false });
+        if (totalsChip) headLine.appendChild(totalsChip);
+
+        const acctLabel = (match.transactions || []).map((t) => t?.accountName).find(Boolean);
+        if (acctLabel) {
+          const acctChip = document.createElement("span");
+          acctChip.className = "mw-rs-order-chip";
+          acctChip.textContent = acctLabel;
+          headLine.appendChild(acctChip);
         }
-        tdOrder.appendChild(headLine);
+        tdDetails.appendChild(headLine);
 
         const realItems = (order.items || []).filter((it) => !isSyntheticOrderStubItem(it, order));
         if (realItems.length > 0) {
@@ -2184,7 +2522,7 @@
             }
             ol.appendChild(li);
           });
-          tdOrder.appendChild(ol);
+          tdDetails.appendChild(ol);
         }
 
         const drawerOpen = state.expandedDrawers.has(index);
@@ -2200,13 +2538,13 @@
           else state.expandedDrawers.add(index);
           renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
         });
-        tdOrder.appendChild(expandBtn);
+        tdDetails.appendChild(expandBtn);
 
         if (isNear && match.reason) {
           const nearReason = document.createElement("span");
           nearReason.className = "mw-rs-near-reason";
           nearReason.textContent = match.reason;
-          tdOrder.appendChild(nearReason);
+          tdDetails.appendChild(nearReason);
         }
 
         // Col 4: Match type / Sync state
@@ -2268,7 +2606,7 @@
         });
         tdCat.appendChild(catSel);
 
-        tr.append(tdCheck, tdCharge, tdOrder, tdStatus, tdCat);
+        tr.append(tdCheck, tdCharge, tdOrder, tdDetails, tdStatus, tdCat);
         tbody.appendChild(tr);
 
         if (drawerOpen) {

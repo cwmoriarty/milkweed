@@ -28,17 +28,22 @@ import {
   buildRedactedDebugReports,
   hydrateRetailerChecksFromStorage,
   renderRetailerStatusRows,
+  syncCheckAllToggleState,
+  bindRetailerListControls,
   buildManualLinkedMatch,
   broadcastMonarchPrefMessage,
   installAutoScanTrigger,
   syncFormControlsFromStorageChanges,
   bindMapPermissionsToggle,
   RETAILER_SIGNIN_URLS,
+  RETAILER_LOGOUT_URLS,
   renderDebugPanelsFromStorage,
 } from "./helpers.js";
 import { populateMatchDrawer, renderMatchesRows } from "./tableRenderer.js";
+import { createMapsView } from "./mapsView.js";
 import { initReasonTooltipController, createReasonTooltipTrigger, hideReasonTooltip } from "./reasonTooltip.js";
 import { executeApplyMatches, executeUndoLastSync } from "./syncActions.js";
+import { createScanLogPanel } from "./scanLogPanel.js";
 
 const browserAPI = globalThis.browser || globalThis.chrome;
 const SCAN_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
@@ -87,6 +92,9 @@ const evsChartToggle = document.getElementById("evs-chart-toggle");
 const brandHomeBtn = document.getElementById("brand-home-btn");
 const viewMainEl = document.getElementById("view-main");
 const viewMonarchEl = document.getElementById("view-monarch");
+const viewMapsEl = document.getElementById("view-maps");
+const mapsTabBtn = document.getElementById("maps-tab-btn");
+const mapsView = viewMapsEl ? createMapsView({ browserAPI, mountEl: document.getElementById("maps-mount") }) : null;
 const viewRetailersEl = document.getElementById("view-retailers");
 const viewSettingsEl = document.getElementById("view-settings");
 const monarchAuthSummaryEl = document.getElementById("monarch-auth-summary");
@@ -95,6 +103,7 @@ const monarchDebugPanel = document.getElementById("monarch-debug-panel");
 const monarchDebugOutput = document.getElementById("monarch-debug-output");
 const copyMonarchDebugBtn = document.getElementById("copy-monarch-debug-btn");
 const retailerStatusListEl = document.getElementById("retailer-status-list");
+const connectorsCheckAllEl = document.getElementById("connectors-check-all");
 const retailersFeedbackEl = document.getElementById("retailers-feedback");
 const recheckMonarchBtn = document.getElementById("recheck-monarch-btn");
 const recheckRetailersBtn = document.getElementById("recheck-retailers-btn");
@@ -138,6 +147,18 @@ const settingsGearBtn = document.getElementById("settings-gear-btn");
 const scanVerboseWrapEl = document.getElementById("scan-verbose-wrap");
 const scanVerboseLogEl = document.getElementById("scan-verbose-log");
 const copyScanLogBtn = document.getElementById("copy-scan-log-btn");
+const scanLogPanel = createScanLogPanel({
+  wrapEl: scanVerboseWrapEl,
+  logEl: scanVerboseLogEl,
+  toolbarEl: scanVerboseWrapEl?.querySelector?.(".scan-verbose-toolbar"),
+  filterInputEl: document.getElementById("scan-log-filter-input"),
+  filterGroupEl: document.getElementById("scan-log-filter-group"),
+  countEl: document.getElementById("scan-log-count"),
+  copyAllBtn: document.getElementById("copy-all-scan-log-btn"),
+  statusEl: document.getElementById("scan-log-copy-status"),
+  copyFn: copyTextWithFeedback,
+  onLinesChange: () => markVerboseHistoryAvailable(),
+});
 const pinBadgeBarEl = document.getElementById("pin-badge-bar");
 const pinBadgePillEl = document.getElementById("pin-badge-pill");
 const pinBadgeTextEl = document.getElementById("pin-badge-text");
@@ -175,7 +196,7 @@ function stopBgPoll() {
 
 function setVerboseHistoryOpen(open) {
   if (!scanVerboseWrapEl || !statusMessageBtn) return;
-  const hasLog = Boolean(scanVerboseLogEl?.textContent?.trim());
+  const hasLog = scanLogPanel.hasLines() || Boolean(scanVerboseLogEl?.textContent?.trim());
   const next = Boolean(open) && hasLog;
   scanVerboseWrapEl.hidden = !next;
   statusMessageBtn.setAttribute("aria-expanded", String(next));
@@ -186,7 +207,7 @@ function setVerboseHistoryOpen(open) {
 
 function markVerboseHistoryAvailable() {
   if (statusHistoryChevronEl) {
-    statusHistoryChevronEl.hidden = !Boolean(scanVerboseLogEl?.textContent?.trim());
+    statusHistoryChevronEl.hidden = !(scanLogPanel.hasLines() || Boolean(scanVerboseLogEl?.textContent?.trim()));
   }
 }
 
@@ -297,14 +318,7 @@ async function handleCancelScan() {
   scanBtn.textContent = "Scan receipts";
   if (cancelScanBtn) cancelScanBtn.hidden = true;
   setStatusBanner("Scan cancelled.");
-  if (scanVerboseLogEl) {
-    const prev = scanVerboseLogEl.textContent ? `${scanVerboseLogEl.textContent}\n` : "";
-    scanVerboseLogEl.textContent = `${prev}[cancelled] Scan cancelled by user.`;
-    markVerboseHistoryAvailable();
-    if (scanVerboseWrapEl && !scanVerboseWrapEl.hidden) {
-      scanVerboseLogEl.scrollTop = scanVerboseLogEl.scrollHeight;
-    }
-  }
+  scanLogPanel.appendLine("[cancelled] Scan cancelled by user.");
   updateApplyButton();
 }
 
@@ -361,7 +375,7 @@ async function refreshPinBadgeCount({ force = false } = {}) {
 
 function showView(viewName = "main") {
   hideReasonTooltip();
-  const valid = ["main", "monarch", "retailers", "settings"];
+  const valid = ["main", "monarch", "retailers", "settings", "maps"];
   const prevView = currentView;
   currentView = valid.includes(viewName) ? viewName : "main";
 
@@ -373,6 +387,9 @@ function showView(viewName = "main") {
   if (viewMonarchEl) viewMonarchEl.hidden = currentView !== "monarch";
   if (viewRetailersEl) viewRetailersEl.hidden = currentView !== "retailers";
   if (viewSettingsEl) viewSettingsEl.hidden = currentView !== "settings";
+  if (viewMapsEl) viewMapsEl.hidden = currentView !== "maps";
+  mapsTabBtn?.setAttribute("aria-pressed", String(currentView === "maps"));
+  if (currentView === "maps") mapsView?.show();
   if (appFooterEl) {
     appFooterEl.hidden = currentView !== "main" || Boolean(undoBtn?.hidden);
   }
@@ -397,7 +414,9 @@ function showView(viewName = "main") {
         ? viewMonarchEl
         : currentView === "retailers"
           ? viewRetailersEl
-          : viewSettingsEl;
+          : currentView === "maps"
+            ? viewMapsEl
+            : viewSettingsEl;
     activeSection?.querySelector("h2")?.focus?.();
   } else if (prevView !== "main" && lastFocusedBeforeSubpage?.isConnected) {
     lastFocusedBeforeSubpage.focus?.();
@@ -405,8 +424,16 @@ function showView(viewName = "main") {
   }
 }
 
+function syncCheckAllToggle(checks = lastRetailerChecks) {
+  syncCheckAllToggleState(connectorsCheckAllEl, retailerStatusListEl, checks);
+}
+
 function renderRetailerStatusList(checks = []) {
-  renderRetailerStatusRows(retailerStatusListEl, checks, RETAILER_SIGNIN_URLS);
+  renderRetailerStatusRows(retailerStatusListEl, checks, RETAILER_SIGNIN_URLS, {
+    logoutUrls: RETAILER_LOGOUT_URLS,
+    includeToggle: true,
+  });
+  syncCheckAllToggle(checks);
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -483,32 +510,32 @@ async function initSettings() {
     learnedCategoryRules = data.learned_category_rules;
   }
 
-  // Initialize connector checkboxes and verify granted host permissions
+  // Initialize enabled connectors (all checked by default) and render unified vertical list
+  const allConnectors = registry.getAll();
   const storedIds = Array.isArray(data.enabled_connectors)
     ? data.enabled_connectors
-    : ["amazon"];
-
-  const permChecks = await Promise.all(
-    storedIds.map(async (id) => {
-      const connector = registry.get(id);
-      if (!connector) return null;
-      if (id === "amazon" || (await connector.hasPermissions())) return id;
-      return null;
-    })
-  );
-  const verifiedIds = permChecks.filter(Boolean);
-  if (verifiedIds.length === 0) {
-    verifiedIds.push("amazon");
+    : allConnectors.map((c) => c.id);
+  if (!Array.isArray(data.enabled_connectors)) {
+    await registry.setEnabledConnectorIds(storedIds);
   }
-  await registry.setEnabledConnectorIds(verifiedIds);
-
-  const checkboxes = document.querySelectorAll("#retailer-toggles .retailer-checkbox input");
-  checkboxes.forEach(cb => {
-    cb.checked = verifiedIds.includes(cb.value);
-  });
+  const enabledSet = new Set(storedIds);
+  const initialRows = await hydrateRetailerChecksFromStorage(
+    allConnectors.map((c) => ({
+      id: c.id,
+      displayName: c.displayName,
+      enabled: enabledSet.has(c.id),
+      authenticated: false,
+      email: null,
+      lastScanCount: 0,
+      reason: enabledSet.has(c.id) ? "Checking..." : "Disabled",
+    })),
+    browserAPI
+  );
+  lastRetailerChecks = initialRows;
+  renderRetailerStatusList(initialRows);
 }
 
-async function checkSessions() {
+async function checkSessions({ allowEmailTabLookup = false } = {}) {
   // 1. Monarch Session (verify token or Sign-in-with-Apple HttpOnly cookie session against live Monarch API)
   if (!monarchClient.token) {
     await monarchClient.autoDetectToken();
@@ -564,17 +591,31 @@ async function checkSessions() {
     }
   }
 
-  // 2. Retailer Sessions
+  // 2. Retailer Sessions (check all registered connectors, querying auth status only for enabled ones)
   try {
-    const activeConnectors = await registry.getActiveConnectors();
+    const enabledIds = new Set(await registry.getEnabledConnectorIds());
+    const allConnectors = registry.getAll();
     const checks = await Promise.all(
-      activeConnectors.map(async (c) => {
-        const res = await c.checkAuthStatus();
+      allConnectors.map(async (c) => {
+        if (!enabledIds.has(c.id)) {
+          return {
+            id: c.id,
+            displayName: c.displayName,
+            enabled: false,
+            authenticated: false,
+            email: null,
+            lastScanCount: null,
+            reason: "Disabled",
+          };
+        }
+        const res = await c.checkAuthStatus({ allowEmailTabLookup });
         return {
           id: c.id,
           displayName: c.displayName,
+          enabled: true,
           authenticated: Boolean(res?.authenticated),
           email: res?.email || null,
+          userIdentifier: res?.userIdentifier || null,
           lastScanCount: null,
           reason: res?.reason || null,
         };
@@ -583,18 +624,19 @@ async function checkSessions() {
     const hydratedChecks = await hydrateRetailerChecksFromStorage(checks, browserAPI);
     lastRetailerChecks = hydratedChecks;
     browserAPI.storage.local
-      .set({ retailer_auth_state: { checkedAt: Date.now(), authed: hydratedChecks.filter(c => c.authenticated).map(c => c.id) } })
+      .set({ retailer_auth_state: { checkedAt: Date.now(), authed: hydratedChecks.filter(c => c.enabled && c.authenticated).map(c => c.id) } })
       ?.catch?.(e => logDiag("popup.saveAuthState", e));
     renderRetailerStatusList(hydratedChecks);
     renderQuickActionBar(lastScanState, currentOrphanCharges);
     if (currentOrphanCharges.length > 0) {
       renderOrphanCharges(currentOrphanCharges, Boolean(unmatchedDrawerEl?.open));
     }
-    const authedCount = hydratedChecks.filter(c => c.authenticated).length;
+    const enabledChecks = hydratedChecks.filter(c => c.enabled);
+    const authedCount = enabledChecks.filter(c => c.authenticated).length;
 
     if (authedCount > 0) {
       setStatusPill(retailersStatusEl, `Retailers (${authedCount})`, "dot-ready");
-      retailersStatusEl.title = `${authedCount} of ${activeConnectors.length} active retail sources authenticated — click to configure`;
+      retailersStatusEl.title = `${authedCount} of ${enabledChecks.length} active retail sources authenticated — click to configure`;
     } else {
       setStatusPill(retailersStatusEl, "Retailers (0)", "dot-warning");
       retailersStatusEl.title = "No retail sessions currently logged in — click to configure";
@@ -708,13 +750,7 @@ async function restoreCachedScanIfFresh() {
         if (latest) {
           statusMessageEl.textContent = latest;
         }
-        if (scanVerboseLogEl) {
-          scanVerboseLogEl.textContent = list.join("\n");
-          markVerboseHistoryAvailable();
-          if (scanVerboseWrapEl && !scanVerboseWrapEl.hidden) {
-            scanVerboseLogEl.scrollTop = scanVerboseLogEl.scrollHeight;
-          }
-        }
+        scanLogPanel.setLines(list);
       };
       renderBgLog(bgStatus?.verboseLog || state.verboseLog);
 
@@ -743,9 +779,8 @@ async function restoreCachedScanIfFresh() {
     }
 
     if (state.timestamp && Date.now() - state.timestamp < SCAN_CACHE_TTL_MS && state.error) {
-      if (Array.isArray(state.verboseLog) && state.verboseLog.length > 0 && scanVerboseLogEl) {
-        scanVerboseLogEl.textContent = state.verboseLog.join("\n");
-        markVerboseHistoryAvailable();
+      if (Array.isArray(state.verboseLog) && state.verboseLog.length > 0) {
+        scanLogPanel.setLines(state.verboseLog, { autoScroll: false });
       }
       const errObj = new Error(state.error);
       if (typeof state.errorStatus === "number") errObj.status = state.errorStatus;
@@ -783,9 +818,8 @@ async function restoreCachedScanIfFresh() {
       if (typeof state.untaggedTxCount === "number") {
         renderPinBadgeBar(state.untaggedTxCount, state.lookbackDays || currentLookback);
       }
-      if (Array.isArray(state.verboseLog) && state.verboseLog.length > 0 && scanVerboseLogEl) {
-        scanVerboseLogEl.textContent = state.verboseLog.join("\n");
-        markVerboseHistoryAvailable();
+      if (Array.isArray(state.verboseLog) && state.verboseLog.length > 0) {
+        scanLogPanel.setLines(state.verboseLog, { autoScroll: false });
         setVerboseHistoryOpen(false);
       }
       if (state.untaggedTxCount === 0) {
@@ -848,6 +882,10 @@ function setupEventListeners() {
     showView(currentView === "retailers" ? "main" : "retailers");
   });
 
+  mapsTabBtn?.addEventListener("click", () => {
+    showView(currentView === "maps" ? "main" : "maps");
+  });
+
   settingsGearBtn?.addEventListener("click", () => {
     showView(currentView === "settings" ? "main" : "settings");
   });
@@ -907,7 +945,7 @@ function setupEventListeners() {
     recheckRetailersBtn.textContent = "Checking...";
     try {
       if (shopPermPromise) await shopPermPromise.catch(() => {});
-      await checkSessions();
+      await checkSessions({ allowEmailTabLookup: true });
     } finally {
       recheckRetailersBtn.disabled = false;
       recheckRetailersBtn.textContent = "Recheck";
@@ -997,12 +1035,8 @@ function setupEventListeners() {
       if (msg.message) {
         statusMessageEl.textContent = msg.message;
       }
-      if (Array.isArray(msg.verboseLog) && scanVerboseLogEl) {
-        scanVerboseLogEl.textContent = msg.verboseLog.join("\n");
-        markVerboseHistoryAvailable();
-        if (scanVerboseWrapEl && !scanVerboseWrapEl.hidden) {
-          scanVerboseLogEl.scrollTop = scanVerboseLogEl.scrollHeight;
-        }
+      if (Array.isArray(msg.verboseLog)) {
+        scanLogPanel.setLines(msg.verboseLog);
       }
     }
   });
@@ -1041,8 +1075,9 @@ function setupEventListeners() {
       splitModeSelect,
       autoSyncToggle,
       customTagSelect,
-      connectorCheckboxes: document.querySelectorAll("#retailer-toggles .retailer-checkbox input"),
+      connectorCheckboxes: document.querySelectorAll("#retailer-status-list .connector-toggle-input"),
     });
+    syncCheckAllToggle();
     if (syncResult?.connectorsChanged) {
       checkSessions().catch(e => logDiag("popup.storage.connectors", e));
     }
@@ -1160,48 +1195,24 @@ function setupEventListeners() {
   });
 
   copyScanLogBtn?.addEventListener("click", async () => {
-    const logText = scanVerboseLogEl?.textContent?.trim() || statusMessageEl?.textContent?.trim() || "";
+    const logText = scanLogPanel.getCopyText() || statusMessageEl?.textContent?.trim() || "";
     await copyTextWithFeedback(copyScanLogBtn, logText, "Copy text");
+    scanLogPanel.announceCopy(Boolean(logText));
   });
 
-  // Connector Checkbox Listeners
-  // IMPORTANT: Invoke connector.requestPermissions() SYNCHRONOUSLY before any `await`
-  // so Safari/WebKit and Firefox preserve transient user activation!
-  const connectorCheckboxes = document.querySelectorAll("#retailer-toggles .retailer-checkbox input");
-  connectorCheckboxes.forEach(cb => {
-    cb.addEventListener("change", async () => {
-      if (cb.checked) {
-        const connector = registry.get(cb.value);
-        if (connector) {
-          const permPromise = connector.requestPermissions();
-          const granted = await permPromise;
-          if (!granted) {
-            const alreadyHas = await connector.hasPermissions();
-            if (!alreadyHas) {
-              cb.checked = false;
-              const declinedMsg = IS_SAFARI
-                ? `Host permission for ${connector.displayName} was declined (in Safari, check Safari → Settings → Websites → Extensions).`
-                : `Host permission for ${connector.displayName} was declined.`;
-              statusMessageEl.textContent = declinedMsg;
-              if (retailersFeedbackEl) {
-                retailersFeedbackEl.textContent = declinedMsg;
-                retailersFeedbackEl.hidden = false;
-              }
-              return;
-            }
-          }
-        }
-      }
-
-      if (retailersFeedbackEl) {
-        retailersFeedbackEl.textContent = "";
-        retailersFeedbackEl.hidden = true;
-      }
-      const checkedBoxes = Array.from(connectorCheckboxes).filter(c => c.checked).map(c => c.value);
-      await registry.setEnabledConnectorIds(checkedBoxes);
+  bindRetailerListControls({
+    checkAllEl: connectorsCheckAllEl,
+    listEl: retailerStatusListEl,
+    feedbackEl: retailersFeedbackEl,
+    statusEl: statusMessageEl,
+    registry,
+    browserAPI,
+    isSafari: IS_SAFARI,
+    getChecks: () => lastRetailerChecks,
+    onUpdated: async () => {
       await checkSessions();
       await refreshPinBadgeCount({ force: true });
-    });
+    },
   });
 }
 
@@ -1225,7 +1236,7 @@ async function runVerbosePopupScan(lookback, tolerance, onProgress, verboseLog =
   });
   popupScanAbort = null;
 
-  const state = { ...result.state, verboseLog: verboseLog.slice(-60) };
+  const state = { ...result.state, verboseLog: [...verboseLog] };
   try {
     const toStore =
       JSON.stringify(state).length > 1_500_000
@@ -1495,6 +1506,7 @@ async function handleScan() {
   currentMatches = [];
 
   const verboseLog = [];
+  scanLogPanel.clear();
   const t0 = performance.now();
   const appendLog = (msg) => {
     if (runId !== activeScanRunId) return;
@@ -1502,13 +1514,7 @@ async function handleScan() {
     const line = `[${elapsed}s] ${msg}`;
     verboseLog.push(line);
     statusMessageEl.textContent = msg;
-    if (scanVerboseLogEl) {
-      scanVerboseLogEl.textContent = verboseLog.join("\n");
-      markVerboseHistoryAvailable();
-      if (scanVerboseWrapEl && !scanVerboseWrapEl.hidden) {
-        scanVerboseLogEl.scrollTop = scanVerboseLogEl.scrollHeight;
-      }
-    }
+    scanLogPanel.setLines(verboseLog);
   };
 
   let handedOffToBgPoll = false;
@@ -1546,10 +1552,7 @@ async function handleScan() {
         if (poll?.inProgress && Array.isArray(poll.verboseLog) && poll.verboseLog.length > 0) {
           const latest = poll.verboseLog[poll.verboseLog.length - 1].replace(/^\[[^\]]+\]\s*/, "");
           if (latest) statusMessageEl.textContent = latest;
-          if (scanVerboseLogEl) {
-            scanVerboseLogEl.textContent = poll.verboseLog.join("\n");
-            markVerboseHistoryAvailable();
-          }
+          scanLogPanel.setLines(poll.verboseLog);
         }
       } catch (e) { logDiag("popup:1191", e); }
     }, 1000);
@@ -1576,9 +1579,8 @@ async function handleScan() {
     if (bgRes?.ok && bgRes.state) {
       if (bgRes.state.cancelled) return;
       state = bgRes.state;
-      if (Array.isArray(state.verboseLog) && scanVerboseLogEl) {
-        scanVerboseLogEl.textContent = state.verboseLog.join("\n");
-        markVerboseHistoryAvailable();
+      if (Array.isArray(state.verboseLog)) {
+        scanLogPanel.setLines(state.verboseLog);
       }
       renderPinBadgeBar(state.untaggedTxCount, lookback);
       exactMatches = (state.matches || []).map(m => MatchResult.fromJSON(m));
@@ -1647,6 +1649,9 @@ async function handleScan() {
       scanBtn.textContent = "Scan receipts";
       if (cancelScanBtn) cancelScanBtn.hidden = true;
       updateApplyButton();
+      const hydrated = await hydrateRetailerChecksFromStorage(lastRetailerChecks, browserAPI);
+      lastRetailerChecks = hydrated;
+      renderRetailerStatusList(hydrated);
       await refreshDebugPanel();
     }
   }

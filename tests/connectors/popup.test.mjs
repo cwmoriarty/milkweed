@@ -28,7 +28,13 @@ import { AmazonClient } from "../../extension/src/clients/amazonClient.js";
 import { parseLightweightHtml } from "../../extension/src/utils/htmlParser.js";
 import { computeQuickActionStores } from "../../extension/src/utils/quickActions.js";
 import { renderMatchesRows } from "../../extension/src/popup/tableRenderer.js";
-import { syncFormControlsFromStorageChanges } from "../../extension/src/popup/helpers.js";
+import {
+  syncFormControlsFromStorageChanges,
+  syncCheckAllToggleState,
+  bindRetailerListControls,
+  RETAILER_SIGNIN_URLS,
+  RETAILER_LOGOUT_URLS,
+} from "../../extension/src/popup/helpers.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(__dirname, "../fixtures");
@@ -428,7 +434,9 @@ test("Receipt / Order column & Amazon card scraping: preserves scraped orderUrl 
     path.resolve(__dirname, "../../extension/src/popup/popup.js"),
     "utf8"
   );
-  assert.match(popupHtml, /<th scope="col">Monarch Charge<\/th>/);
+  assert.match(popupHtml, /<th scope="col"[^>]*>Monarch Charge<\/th>/);
+  assert.match(popupHtml, /<th scope="col"[^>]*>Receipt \/ Order<\/th>/);
+  assert.match(popupHtml, /<th scope="col"[^>]*>Details<\/th>/);
   assert.doesNotMatch(popupHtml, /Bank charge/);
   assert.doesNotMatch(rendererSrc, /Grand total/);
   assert.doesNotMatch(rendererSrc, /item\(s\)/);
@@ -538,7 +546,7 @@ test("Receipt / Order column & Amazon card scraping: preserves scraped orderUrl 
     );
 
     const rowTr = tbody.childNodes[0];
-    const [, tdCharge, tdOrder] = rowTr.childNodes;
+    const [, tdCharge, tdOrder, tdDetails, ,] = rowTr.childNodes;
 
     // Col 2 (Monarch Charge): linked price + MM-DD date, no "Monarch ↗" or YYYY-
     assert.equal(tdCharge.childNodes[0].childNodes[0].tagName, "A");
@@ -551,23 +559,25 @@ test("Receipt / Order column & Amazon card scraping: preserves scraped orderUrl 
     assert.doesNotMatch(tdCharge.textContent, /Monarch/);
     assert.doesNotMatch(tdCharge.textContent, /2026-/);
 
-    // Col 3 (Receipt / Order): starts with $9.54 ($8.98 + $0.56 tax), links "Amazon ↗", hides orderId, MM-DD date, numbered <ol>, no count
-    const headerLine = tdOrder.childNodes[0];
-    assert.equal(headerLine.childNodes[0].childNodes[0].textContent, "$9.54");
-    assert.equal(headerLine.childNodes[0].childNodes[1].textContent, "($8.98 + $0.56 tax)");
-    assert.doesNotMatch(tdOrder.textContent, /111-9449922-7950610/);
-    assert.doesNotMatch(tdOrder.textContent, /Grand total/i);
-    assert.doesNotMatch(tdOrder.textContent, /Subtotal/i);
-    assert.doesNotMatch(tdOrder.textContent, /item\(s\)/i);
-    assert.match(headerLine.textContent, /Amazon ↗/);
-    assert.match(headerLine.textContent, /11-30/);
+    // Col 3 (Receipt / Order): dedicated side-by-side grand total + MM-DD date for vertical scanning
+    assert.equal(tdOrder.childNodes[0].textContent, "$9.54");
+    assert.equal(tdOrder.childNodes[1].textContent, "11-30");
 
-    const ol = tdOrder.childNodes[1];
+    // Col 4 (Details): store link "Amazon ↗", breakdown ($8.98 + $0.56 tax), hides orderId, numbered <ol>, no count
+    const headerLine = tdDetails.childNodes[0];
+    assert.match(headerLine.textContent, /Amazon ↗/);
+    assert.match(headerLine.textContent, /\(\$8\.98 \+ \$0\.56 tax\)/);
+    assert.doesNotMatch(tdDetails.textContent, /111-9449922-7950610/);
+    assert.doesNotMatch(tdDetails.textContent, /Grand total/i);
+    assert.doesNotMatch(tdDetails.textContent, /Subtotal/i);
+    assert.doesNotMatch(tdDetails.textContent, /item\(s\)/i);
+
+    const ol = tdDetails.childNodes[1];
     assert.equal(ol.tagName, "OL");
     assert.equal(ol.childNodes.length, 2);
     assert.equal(ol.childNodes[0].childNodes[0].textContent, "1.");
     assert.equal(ol.childNodes[1].childNodes[0].textContent, "2.");
-    assert.equal(tdOrder.childNodes[2].textContent, "›Splits & note");
+    assert.equal(tdDetails.childNodes[2].textContent, "›Splits & note");
   } finally {
     globalThis.document = prevDoc;
   }
@@ -1029,4 +1039,58 @@ test("syncFormControlsFromStorageChanges syncs custom_tag and enabled_connectors
   );
   assert.equal(second.connectorsChanged, false);
   assert.equal(customTagSelect.value, "");
+});
+
+test("Retailer list refactor: defaults all 5 connectors enabled, Check all indeterminate/toggle, and binds inline toggles", async () => {
+  const mem = {};
+  globalThis.browser = {
+    storage: {
+      local: {
+        get: async () => ({ ...mem }),
+        set: async (patch) => Object.assign(mem, patch),
+      },
+    },
+    permissions: {
+      request: async () => true,
+      contains: async () => true,
+    },
+  };
+  const reg = new ConnectorRegistry();
+  const defaultIds = await reg.getEnabledConnectorIds();
+  assert.deepEqual(defaultIds, ["amazon", "target", "shop_app", "walmart", "costco"]);
+
+  const checkAllEl = { checked: false, indeterminate: false, listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } };
+  const cbs = [
+    { value: "amazon", checked: true },
+    { value: "target", checked: false },
+  ];
+  const listEl = {
+    listeners: {},
+    querySelectorAll: () => cbs,
+    addEventListener(t, fn) { this.listeners[t] = fn; },
+  };
+  syncCheckAllToggleState(checkAllEl, listEl);
+  assert.equal(checkAllEl.checked, false);
+  assert.equal(checkAllEl.indeterminate, true);
+
+  let updatedCalls = 0;
+  bindRetailerListControls({
+    checkAllEl,
+    listEl,
+    registry: reg,
+    browserAPI: globalThis.browser,
+    onUpdated: async () => { updatedCalls += 1; },
+  });
+  checkAllEl.checked = true;
+  await checkAllEl.listeners.change();
+  assert.equal(updatedCalls, 1);
+  assert.deepEqual(mem.enabled_connectors, ["amazon", "target", "shop_app", "walmart", "costco"]);
+
+  checkAllEl.checked = false;
+  await checkAllEl.listeners.change();
+  assert.equal(updatedCalls, 2);
+  assert.deepEqual(mem.enabled_connectors, []);
+
+  assert.match(RETAILER_LOGOUT_URLS.amazon, /sign-out\.html/);
+  assert.match(RETAILER_SIGNIN_URLS.costco, /ordersandpurchases/);
 });

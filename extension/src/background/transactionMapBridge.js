@@ -5,7 +5,7 @@
  *   - Fetching date-ranged Monarch transactions with in-memory TTL caching
  *   - Resolving transaction locations via `locationResolver.js`, cached geocodes, and user overrides
  *   - Optional rate-limited OpenStreetMap Nominatim geocoding (<=1 req / 1.1s, permanent local cache)
- *   - CSP-safe street map raster tile proxying (CARTO Dark Matter / Voyager, OSM fallback) with LRU cache
+ *   - CSP-safe OpenStreetMap raster tile proxying (`tile.openstreetmap.org`) with LRU cache
  */
 
 import { MonarchClient } from "../clients/monarchClient.js";
@@ -24,14 +24,9 @@ const TILE_CACHE_MAX = 260;
 const DEFAULT_NOMINATIM_INTERVAL_MS = 1100;
 
 export const MAP_GEOCODE_ORIGINS = Object.freeze(["https://nominatim.openstreetmap.org/*"]);
-export const MAP_TILE_ORIGINS = Object.freeze([
-  "https://a.basemaps.cartocdn.com/*",
-  "https://b.basemaps.cartocdn.com/*",
-  "https://c.basemaps.cartocdn.com/*",
-  "https://d.basemaps.cartocdn.com/*",
-  "https://tile.openstreetmap.org/*",
-]);
-export const ALL_MAP_ORIGINS = Object.freeze([...MAP_GEOCODE_ORIGINS, ...MAP_TILE_ORIGINS]);
+export const MAP_TILE_ORIGINS = Object.freeze(["https://tile.openstreetmap.org/*"]);
+export const MAP_ESRI_TILE_ORIGINS = Object.freeze(["https://server.arcgisonline.com/*"]);
+export const ALL_MAP_ORIGINS = Object.freeze([...MAP_GEOCODE_ORIGINS, ...MAP_TILE_ORIGINS, ...MAP_ESRI_TILE_ORIGINS]);
 
 const txRangeCache = new Map();
 const tileLruCache = new Map();
@@ -324,21 +319,32 @@ export async function handleMonarchMapMessage(message, deps = {}) {
   }
 
   if (type === "MONARCH_MAP_FETCH_TRANSACTIONS") {
-    const daysBack = Math.max(7, Math.min(1825, Math.round(Number(message?.daysBack) || 180)));
+    const isAllTime = message?.daysBack === "all" || Number(message?.daysBack) >= 3650;
+    const daysBack = isAllTime
+      ? "all"
+      : Math.max(7, Math.min(1825, Math.round(Number(message?.daysBack) || 180)));
     const forceRefresh = Boolean(message?.forceRefresh);
-    const maxTransactions = Math.max(200, Math.min(5000, Math.round(Number(message?.maxTransactions) || 3000)));
+    const defaultMax = isAllTime || daysBack >= 1825 ? 8000 : 3000;
+    const maxTransactions = Math.max(200, Math.min(15000, Math.round(Number(message?.maxTransactions) || defaultMax)));
     const endDateObj = new Date();
-    const startDateObj = new Date();
-    startDateObj.setDate(startDateObj.getDate() - daysBack);
-    const startDate = formatLocalIsoDate(startDateObj);
+    let startDate;
+    if (isAllTime) {
+      startDate = "2000-01-01";
+    } else {
+      const startDateObj = new Date();
+      startDateObj.setDate(startDateObj.getDate() - daysBack);
+      startDate = formatLocalIsoDate(startDateObj);
+    }
     const endDate = formatLocalIsoDate(endDateObj);
 
-    const [hasGeocodePermission, hasTilePermission, geocodeCache, overrides] = await Promise.all([
+    const [hasGeocodePermission, hasOsmTilePerm, hasEsriTilePerm, geocodeCache, overrides] = await Promise.all([
       hasOriginsPermission(browserAPI, MAP_GEOCODE_ORIGINS),
       hasOriginsPermission(browserAPI, MAP_TILE_ORIGINS),
+      hasOriginsPermission(browserAPI, MAP_ESRI_TILE_ORIGINS),
       readGeocodeCache(browserAPI),
       readLocationOverrides(browserAPI),
     ]);
+    const hasTilePermission = hasOsmTilePerm || hasEsriTilePerm;
 
     let rawRows = null;
     let truncated = false;
@@ -390,6 +396,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
     const x = Number.parseInt(message?.x, 10);
     const y = Number.parseInt(message?.y, 10);
     const style = message?.style === "light" ? "light" : "dark";
+    const reqProvider = message?.provider === "esri" || message?.provider === "esri-sat" ? message.provider : "osm";
     if (!Number.isInteger(z) || z < 0 || z > 18) {
       return { ok: false, error: "Invalid zoom level" };
     }
@@ -398,37 +405,74 @@ export async function handleMonarchMapMessage(message, deps = {}) {
       return { ok: false, error: "Invalid tile coordinates" };
     }
 
-    const tileKey = `${style}/${z}/${x}/${y}`;
+    const tileKey = `${reqProvider}:${style}:${z}/${x}/${y}`;
     if (tileLruCache.has(tileKey)) {
       const cachedUrl = tileLruCache.get(tileKey);
       setTileLru(tileKey, cachedUrl);
-      return { ok: true, dataUrl: cachedUrl, cached: true };
+      return { ok: true, dataUrl: cachedUrl, cached: true, provider: reqProvider };
     }
 
-    const hasTilePerm = await hasOriginsPermission(browserAPI, MAP_TILE_ORIGINS);
-    if (!hasTilePerm) {
-      return { ok: false, needsPermission: true };
-    }
+    const esriService =
+      reqProvider === "esri-sat"
+        ? "World_Imagery"
+        : style === "dark"
+          ? "Canvas/World_Dark_Gray_Base"
+          : "World_Street_Map";
+    const buildTileUrl = (prov) =>
+      prov === "osm"
+        ? `https://tile.openstreetmap.org/${z}/${x}/${y}.png`
+        : `https://server.arcgisonline.com/ArcGIS/rest/services/${esriService}/MapServer/tile/${z}/${y}/${x}`;
 
-    const sub = ["a", "b", "c", "d"][(x + y) % 4];
-    const cartoStyle = style === "dark" ? "dark_all" : "rastertiles/voyager";
-    const urls = [
-      `https://${sub}.basemaps.cartocdn.com/${cartoStyle}/${z}/${x}/${y}.png`,
-      `https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
-    ];
-
-    for (const url of urls) {
+    const fetchTileDataUrl = async (url) => {
       try {
         const resp = await fetchFn(url, { method: "GET" });
-        if (!resp.ok) continue;
-        const buf = await resp.arrayBuffer();
-        if (!buf || buf.byteLength < 64) continue;
-        const dataUrl = `data:image/png;base64,${arrayBufferToBase64(buf)}`;
-        setTileLru(tileKey, dataUrl);
-        return { ok: true, dataUrl };
+        if (resp?.ok) {
+          const buf = await resp.arrayBuffer();
+          if (buf && buf.byteLength >= 64) {
+            return `data:image/png;base64,${arrayBufferToBase64(buf)}`;
+          }
+        }
       } catch (e) {
         logDiag("transactionMapBridge.fetchTile", e);
       }
+      return null;
+    };
+
+    if (reqProvider === "osm") {
+      const hasOsmPerm = await hasOriginsPermission(browserAPI, MAP_TILE_ORIGINS);
+      if (!hasOsmPerm) {
+        const hasEsriPerm = await hasOriginsPermission(browserAPI, MAP_ESRI_TILE_ORIGINS);
+        if (!hasEsriPerm) return { ok: false, needsPermission: true };
+        const fallbackDataUrl = await fetchTileDataUrl(buildTileUrl("esri"));
+        if (fallbackDataUrl) {
+          setTileLru(tileKey, fallbackDataUrl);
+          return { ok: true, dataUrl: fallbackDataUrl, provider: "esri" };
+        }
+        return { ok: false, error: "Tile unavailable" };
+      }
+      const osmDataUrl = await fetchTileDataUrl(buildTileUrl("osm"));
+      if (osmDataUrl) {
+        setTileLru(tileKey, osmDataUrl);
+        return { ok: true, dataUrl: osmDataUrl, provider: "osm" };
+      }
+      if (await hasOriginsPermission(browserAPI, MAP_ESRI_TILE_ORIGINS)) {
+        const esriFallbackUrl = await fetchTileDataUrl(buildTileUrl("esri"));
+        if (esriFallbackUrl) {
+          setTileLru(tileKey, esriFallbackUrl);
+          return { ok: true, dataUrl: esriFallbackUrl, provider: "esri" };
+        }
+      }
+      return { ok: false, error: "Tile unavailable" };
+    }
+
+    const hasEsriPerm = await hasOriginsPermission(browserAPI, MAP_ESRI_TILE_ORIGINS);
+    if (!hasEsriPerm) {
+      return { ok: false, needsPermission: true };
+    }
+    const esriDataUrl = await fetchTileDataUrl(buildTileUrl(reqProvider));
+    if (esriDataUrl) {
+      setTileLru(tileKey, esriDataUrl);
+      return { ok: true, dataUrl: esriDataUrl, provider: reqProvider };
     }
     return { ok: false, error: "Tile unavailable" };
   }

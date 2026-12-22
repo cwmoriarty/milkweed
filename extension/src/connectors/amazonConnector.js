@@ -33,25 +33,35 @@ export class AmazonConnector extends BaseConnector {
     this.client = new AmazonClient();
   }
 
-  async checkAuthStatus() {
-    const isAuthed = await this.client.checkAuthStatus();
-    if (!isAuthed) {
-      this.client.lastAccountEmail = null;
-      await cacheConnectorEmail(this.id, null);
-      return { authenticated: false };
+  async checkAuthStatus({ allowEmailTabLookup = false } = {}) {
+    try {
+      const isAuthed = await this.client.checkAuthStatus();
+      if (!isAuthed) {
+        this.client.lastAccountEmail = null;
+        await cacheConnectorEmail(this.id, null);
+        return { authenticated: false };
+      }
+      let email = this.client.lastAccountEmail || (await getCachedConnectorEmail(this.id));
+      if (!email && typeof this.client.fetchAccountEmailDirect === "function") {
+        email = await this.client.fetchAccountEmailDirect();
+      }
+      if (!email && allowEmailTabLookup && typeof this.client.fetchAccountEmail === "function") {
+        email = await this.client.fetchAccountEmail({ allowAutoTab: true });
+      }
+      if (email) {
+        this.client.lastAccountEmail = email;
+        await cacheConnectorEmail(this.id, email);
+      }
+      return {
+        authenticated: true,
+        email: email || undefined,
+        userIdentifier: email || "Amazon Session",
+      };
+    } finally {
+      if (allowEmailTabLookup) {
+        await this.client.cleanupAutoProxyTab?.();
+      }
     }
-    let email = this.client.lastAccountEmail || (await getCachedConnectorEmail(this.id));
-    if (!email && typeof this.client.fetchAccountEmailDirect === "function") {
-      email = await this.client.fetchAccountEmailDirect();
-    }
-    if (email) {
-      await cacheConnectorEmail(this.id, email);
-    }
-    return {
-      authenticated: true,
-      email: email || undefined,
-      userIdentifier: email || "Amazon Session",
-    };
   }
 
   async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
@@ -149,7 +159,7 @@ export class AmazonConnector extends BaseConnector {
     }
 
     // Lazily enrich multi-item or missing-price orders via Amazon's printable order summary
-    const invoiceCap = lookbackDays >= 1095 ? 180 : lookbackDays >= 365 ? 100 : 40;
+    const invoiceCap = lookbackDays >= 1825 ? 400 : lookbackDays >= 1095 ? 250 : lookbackDays >= 365 ? 120 : 40;
     const needsInvoice = inWindowOrders
       .filter(
         o =>
@@ -160,11 +170,19 @@ export class AmazonConnector extends BaseConnector {
             o.items.length === 0 ||
             (o.items.length > 1 && o.items.some(i => i.unitPrice === null)))
       )
+      .sort((a, b) => {
+        const aNoTot = a.totalAmount === null ? 0 : 1;
+        const bNoTot = b.totalAmount === null ? 0 : 1;
+        if (aNoTot !== bNoTot) return aNoTot - bNoTot;
+        const aNoItems = !a.items || a.items.length === 0 ? 0 : 1;
+        const bNoItems = !b.items || b.items.length === 0 ? 0 : 1;
+        return aNoItems - bNoItems;
+      })
       .slice(0, invoiceCap);
 
     const invoiceByOrderId = new Map();
     if (needsInvoice.length > 0) {
-      onProgress?.(`Amazon: loading itemized invoice prices for ${needsInvoice.length} multi-item order(s)...`);
+      onProgress?.(`Amazon: loading itemized invoice prices for ${needsInvoice.length} multi-item order(s) (cap=${invoiceCap})...`);
       const concurrency = 6;
       for (let i = 0; i < needsInvoice.length; i += concurrency) {
         throwIfAborted(signal);
@@ -183,6 +201,9 @@ export class AmazonConnector extends BaseConnector {
           })
         );
       }
+      onProgress?.(
+        `Amazon: enriched ${invoiceByOrderId.size}/${needsInvoice.length} invoice(s); ${inWindowOrders.length} in-window order(s) total.`
+      );
     }
 
     return inWindowOrders.map(o => {

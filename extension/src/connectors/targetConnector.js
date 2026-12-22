@@ -183,7 +183,12 @@ export class TargetConnector extends BaseConnector {
             name.includes("oauth") ||
             name.includes("auth_session");
 
-          if (!isAuthCookieName) continue;
+          if (!isAuthCookieName) {
+            if (!email) {
+              email = extractEmailFromJwt(val) || findEmailInText(val);
+            }
+            continue;
+          }
 
           const jwt = decodeJwtPayload(val);
           if (jwt) {
@@ -533,24 +538,48 @@ export class TargetConnector extends BaseConnector {
         { allowAutoTab, signal }
       );
       const d = res?.data;
-      return normalizeAccountEmail(
-        d?.email || d?.email_address || d?.profile?.email || d?.guest_profile?.email || d?.contact?.email
-      );
+      const candidates = [
+        d?.email,
+        d?.email_address,
+        d?.email_addresses?.[0]?.email_address,
+        d?.email_addresses?.[0]?.email,
+        d?.profile?.email,
+        d?.profile?.email_address,
+        d?.profile?.email_addresses?.[0]?.email_address,
+        d?.guest_profile?.email,
+        d?.guest_profile?.email_address,
+        d?.account?.email,
+        d?.contact?.email,
+      ];
+      for (const cand of candidates) {
+        const norm = normalizeAccountEmail(cand);
+        if (norm) return norm;
+      }
+      if (d && typeof d === "object") {
+        const fallback = findEmailInText(JSON.stringify(d));
+        if (fallback) return fallback;
+      }
     } catch (e) {
       if (signal?.aborted || e?.name === "AbortError") throw e;
       logDiag("targetConnector.fetchProfileEmail", e);
-      return null;
     }
+    return null;
   }
 
-  async checkAuthStatus() {
+  async checkAuthStatus({ allowEmailTabLookup = false } = {}) {
     try {
       const { hasMemberCookie, hasRefreshableSession, email: cookieEmail } =
         await this._inspectTargetAuthCookies();
       if (hasMemberCookie || hasRefreshableSession) {
         let email = cookieEmail || (await getCachedConnectorEmail(this.id));
         if (!email) {
-          email = await this._fetchTargetProfileEmail({ allowAutoTab: false });
+          email = await this._fetchTargetProfileEmail({ allowAutoTab: Boolean(allowEmailTabLookup) });
+        }
+        if (!email) {
+          const probeUrl = `${TARGET_API_BASE}/post_orders/v1/orders/history?page_number=1&page_size=1&order_purchase_type=ONLINE`;
+          const probe = await this._fetchTargetApiJson(probeUrl, { allowAutoTab: Boolean(allowEmailTabLookup) });
+          const firstOrder = (probe?.data?.orders || probe?.data?.order_summaries || [])[0];
+          email = normalizeAccountEmail(firstOrder?.guest_email || firstOrder?.email || probe?.data?.guest_email);
         }
         if (email) await cacheConnectorEmail(this.id, email);
         return {
@@ -573,7 +602,10 @@ export class TargetConnector extends BaseConnector {
 
       if (validOrdersPayload) {
         const firstOrder = (data.orders || data.order_summaries || [])[0];
-        const apiEmail = normalizeAccountEmail(firstOrder?.guest_email || firstOrder?.email || data?.guest_email);
+        let apiEmail = normalizeAccountEmail(firstOrder?.guest_email || firstOrder?.email || data?.guest_email);
+        if (!apiEmail) {
+          apiEmail = await this._fetchTargetProfileEmail({ allowAutoTab: Boolean(allowEmailTabLookup) });
+        }
         const email = apiEmail || (await getCachedConnectorEmail(this.id));
         if (apiEmail) await cacheConnectorEmail(this.id, apiEmail);
         return {
@@ -587,6 +619,10 @@ export class TargetConnector extends BaseConnector {
     } catch (e) {
       logDiag("targetConnector.checkAuthStatus", e);
       return { authenticated: false };
+    } finally {
+      if (allowEmailTabLookup) {
+        await this.cleanupAutoProxyTab();
+      }
     }
   }
 
@@ -613,31 +649,42 @@ export class TargetConnector extends BaseConnector {
       },
     ];
     const streamLabel = purchaseType === "STORE" ? "Target Circle in-store" : "online";
+    const seenAcrossEndpoints = new Set();
 
     for (const endpoint of endpointBases) {
       let succeededOnEndpoint = false;
       let streamCompleted = false;
       let degradedMode = false;
+      let stopReason = "max_pages";
+      let pagesFetched = 0;
+      let useAltPageParam = false;
+      let cursor = null;
+      const seenCursors = new Set();
       const seenInStream = new Set();
 
       for (let page = 1; page <= maxPages; page++) {
         throwIfAborted(signal);
+        const pageParam = useAltPageParam ? `page=${page}` : `page_number=${page}`;
+        const cursorParam = cursor ? `&cursor=${encodeURIComponent(cursor)}` : "";
         const url =
-          `${TARGET_API_BASE}${endpoint.path}?page_number=${page}&page_size=${pageSize}` +
-          `&order_purchase_type=${encodeURIComponent(purchaseType)}${endpoint.extraParams}`;
+          `${TARGET_API_BASE}${endpoint.path}?${pageParam}&page_size=${pageSize}` +
+          `&order_purchase_type=${encodeURIComponent(purchaseType)}${cursorParam}${endpoint.extraParams}`;
         const res = await this._fetchTargetApiJson(url, { allowAutoTab: true, signal });
         if (!res.ok || !res.data) {
-          if (page === 2 && succeededOnEndpoint && seenInStream.size >= 10) {
-            // Degraded single-page endpoint; allow fallback to guest_order_aggregations for older pages
+          stopReason = `HTTP ${res?.status ?? 0}`;
+          if (succeededOnEndpoint && !streamCompleted) {
+            // Endpoint failed before reaching cutoff; continue to fallback endpoints
             degradedMode = true;
           }
           break;
         }
 
         succeededOnEndpoint = true;
+        pagesFetched = page;
         if (res.data?._degradedMode) degradedMode = true;
         const batch = this._extractOrdersFromApiPayload(res.data);
         if (batch.length === 0) {
+          stopReason = "empty_page";
           streamCompleted = !degradedMode;
           break;
         }
@@ -650,6 +697,7 @@ export class TargetConnector extends BaseConnector {
           if (!parsed) continue;
           if (!seenInStream.has(parsed.orderId)) {
             seenInStream.add(parsed.orderId);
+            seenAcrossEndpoints.add(parsed.orderId);
             newInStreamOnPage += 1;
           }
           if (parsed.orderDate) {
@@ -662,32 +710,80 @@ export class TargetConnector extends BaseConnector {
         }
 
         if (page % 5 === 0) {
-          onProgress?.(`Target (${streamLabel}): loaded ${seenInStream.size} receipt(s) (page ${page})...`);
+          onProgress?.(`Target (${streamLabel}): loaded ${seenAcrossEndpoints.size} receipt(s) (page ${page})...`);
         }
 
         const reachedCutoff = datedOnPage > 0 && olderThanCutoffOnPage === datedOnPage;
         const totalPages = Number(
           res.data?.total_pages ?? res.data?.metadata?.total_pages ?? res.data?.pagination?.total_pages ?? 0
         );
+        const nextCursor =
+          res.data?.next_cursor ||
+          res.data?.cursor ||
+          res.data?.metadata?.next_cursor ||
+          res.data?.pagination?.next_cursor ||
+          res.data?.pagination?.cursor ||
+          null;
+        if (nextCursor && !seenCursors.has(String(nextCursor))) {
+          seenCursors.add(String(nextCursor));
+          cursor = String(nextCursor);
+        } else {
+          cursor = null;
+        }
+
         if (reachedCutoff) {
+          stopReason = "reached_cutoff";
           streamCompleted = true;
           break;
         }
         if (totalPages > 0 && page >= totalPages) {
+          stopReason = `total_pages=${totalPages}`;
           streamCompleted = !degradedMode;
           break;
         }
-        // Only break on duplicate-page loop when THIS stream repeated its own IDs
-        // (do NOT break when STORE shares Drive-Up order IDs already added by ONLINE!).
+        // Only break on duplicate-page loop when THIS stream repeated its own IDs.
         // Never break on `batch.length < pageSize`: Target's API caps/filters page batches
         // (e.g. returning 10 or 19 items when page_size=20) even when many more pages remain!
         if (page > 1 && newInStreamOnPage === 0) {
-          streamCompleted = true;
+          // If page 2 repeated page 1 before reaching cutoff, probe `page=` once before giving up on this endpoint
+          if (page === 2 && !useAltPageParam && !cursor) {
+            useAltPageParam = true;
+            const retryUrl =
+              `${TARGET_API_BASE}${endpoint.path}?page=${page}&page_size=${pageSize}` +
+              `&order_purchase_type=${encodeURIComponent(purchaseType)}${endpoint.extraParams}`;
+            const altRes = await this._fetchTargetApiJson(retryUrl, { allowAutoTab: true, signal });
+            const altBatch = altRes?.ok && altRes.data ? this._extractOrdersFromApiPayload(altRes.data) : [];
+            let altNew = 0;
+            for (const rawOrder of altBatch) {
+              const parsed = this._parseJsonOrder(rawOrder, purchaseType);
+              if (!parsed) continue;
+              if (!seenInStream.has(parsed.orderId)) {
+                seenInStream.add(parsed.orderId);
+                seenAcrossEndpoints.add(parsed.orderId);
+                altNew += 1;
+              }
+              addReceipt(parsed);
+            }
+            if (altNew > 0) continue;
+          }
+          stopReason = "repeated_page_ids";
+          // Treat early duplicate-page repeat as degraded so fallback endpoints still run
+          degradedMode = true;
+          streamCompleted = false;
           break;
         }
       }
 
-      if (succeededOnEndpoint && (streamCompleted || !degradedMode)) break;
+      if (succeededOnEndpoint) {
+        onProgress?.(
+          `Target (${streamLabel}): ${seenInStream.size} receipt(s) from ${endpoint.path} (${pagesFetched} page(s), ${stopReason}).`
+        );
+      } else {
+        onProgress?.(
+          `Target (${streamLabel}): ${endpoint.path} returned no orders (${stopReason}).`
+        );
+      }
+      if (succeededOnEndpoint && streamCompleted && !degradedMode) break;
     }
   }
 
@@ -703,7 +799,17 @@ export class TargetConnector extends BaseConnector {
 
     if (candidates.length === 0) return;
 
-    const enrichCap = candidates.length > 40 ? 120 : 40;
+    // Prioritize orders missing totals or line items before orders that already have an invoice total
+    candidates.sort((a, b) => {
+      const aNoTot = !(a.totalAmount > 0) ? 0 : 1;
+      const bNoTot = !(b.totalAmount > 0) ? 0 : 1;
+      if (aNoTot !== bNoTot) return aNoTot - bNoTot;
+      const aNoItems = a.lineItems.length === 0 ? 0 : 1;
+      const bNoItems = b.lineItems.length === 0 ? 0 : 1;
+      return aNoItems - bNoItems;
+    });
+
+    const enrichCap = candidates.length > 100 ? 250 : candidates.length > 40 ? 120 : 40;
     const toEnrich = candidates.slice(0, enrichCap);
     const concurrency = 5;
     for (let i = 0; i < toEnrich.length; i += concurrency) {
@@ -792,8 +898,13 @@ export class TargetConnector extends BaseConnector {
       lookbackDays >= 1825 ? 150 : lookbackDays >= 1095 ? 100 : lookbackDays >= 365 ? 50 : lookbackDays >= 90 ? 15 : 6;
 
     try {
+      const hasPerm = await this.hasPermissions();
+      const [cookieAuth, openTabs] = await Promise.all([
+        this._inspectTargetAuthCookies(),
+        this._queryTargetTabs(),
+      ]);
       onProgress?.(
-        `Target: querying online & Target Circle in-store receipts (up to ${maxPages} page(s) each)...`
+        `Target: querying online & Target Circle in-store receipts (up to ${maxPages} page(s) each, permission=${hasPerm}, memberCookie=${Boolean(cookieAuth.hasMemberCookie)}, openTabs=${openTabs.length})...`
       );
 
       // 1. Online orders (`ONLINE`) + Target Circle in-store purchases (`STORE`)
@@ -824,10 +935,16 @@ export class TargetConnector extends BaseConnector {
         { allowAutoTab: receiptsById.size === 0, signal }
       );
       if (activeRes.ok && activeRes.data) {
+        let activeAdded = 0;
         for (const rawActive of this._extractOrdersFromApiPayload(activeRes.data)) {
           const parsed = this._parseJsonOrder(rawActive, "ONLINE");
-          if (parsed) addReceipt(parsed);
+          if (parsed && addReceipt(parsed)) activeAdded += 1;
         }
+        if (activeAdded > 0) {
+          onProgress?.(`Target (active): added ${activeAdded} active order(s).`);
+        }
+      } else if (receiptsById.size === 0) {
+        onProgress?.(`Target (active): HTTP ${activeRes?.status ?? 0}.`);
       }
 
       // 3. Enrich multi-item orders or missing totals from per-order detail endpoints
@@ -843,6 +960,7 @@ export class TargetConnector extends BaseConnector {
       if (receiptsById.size === 0) {
         const domOrders = await this._scrapeOpenTargetTabs(signal);
         for (const r of domOrders) addReceipt(r);
+        onProgress?.(`Target (DOM fallback): extracted ${domOrders.length} order(s).`);
       }
 
       if (receiptsById.size === 0) {
@@ -882,7 +1000,16 @@ export class TargetConnector extends BaseConnector {
       await this.cleanupAutoProxyTab();
     }
 
-    return Array.from(receiptsById.values()).filter((r) => r.orderDate && r.orderDate >= cutoff);
+    const all = Array.from(receiptsById.values());
+    const undated = all.filter((r) => !r.orderDate).length;
+    const inWindow = all.filter((r) => r.orderDate && r.orderDate >= cutoff);
+    if (undated > 0) {
+      onProgress?.(`Target: skipped ${undated} receipt(s) without a readable date.`);
+    }
+    if (all.length > 0) {
+      onProgress?.(`Target: parsed=${all.length}, inWindow=${inWindow.length} (cutoff=${cutoff.toISOString().slice(0, 10)}).`);
+    }
+    return inWindow;
   }
 
   _collectOrderLines(o) {

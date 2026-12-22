@@ -120,7 +120,7 @@ browserAPI?.runtime?.onInstalled?.addListener(async (details) => {
     await browserAPI.storage.local.set({
       lookback_days: 60,
       tolerance: 0.01,
-      enabled_connectors: ["amazon"],
+      enabled_connectors: ["amazon", "target", "shop_app", "walmart", "costco"],
       auto_sync_tier1: false,
     });
   }
@@ -202,7 +202,7 @@ browserAPI?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
     }
     const runOpen = async () => {
       const autoScan = Boolean(message.autoScan);
-      const validViews = new Set(["main", "retailers", "monarch", "settings"]);
+      const validViews = new Set(["main", "retailers", "monarch", "settings", "maps"]);
       const initialView =
         typeof message.initialView === "string" && validViews.has(message.initialView)
           ? message.initialView
@@ -249,7 +249,7 @@ browserAPI?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
           inProgress: Boolean(activeScanPromise),
           startedAt: activeScanStartedAt,
           lastProgressAt: activeScanLastProgressAt,
-          verboseLog: activeScanLog.slice(-60),
+          verboseLog: activeScanLog.slice(),
         }),
         refreshBadge: () => updateBadge(),
       }).catch((err) => {
@@ -328,7 +328,7 @@ browserAPI?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
       inProgress: Boolean(activeScanPromise),
       startedAt: activeScanStartedAt,
       lastProgressAt: activeScanLastProgressAt,
-      verboseLog: activeScanLog.slice(-60),
+      verboseLog: activeScanLog.slice(),
     };
     if (typeof globalThis.browser !== "undefined") {
       return Promise.resolve(res);
@@ -386,6 +386,10 @@ async function saveScanStateSafely(state, expectedGen = null) {
     const serialized = JSON.stringify(state);
     if (serialized.length > MAX_SCAN_CACHE_CHARS) {
       toStore = { ...state, matches: [], nearMatches: [], unmatchedReceipts: [], cacheTruncated: true };
+      if (JSON.stringify(toStore).length > MAX_SCAN_CACHE_CHARS && Array.isArray(toStore.verboseLog)) {
+        // Only trim oldest lines if log alone still exceeds storage ceiling
+        toStore = { ...toStore, verboseLog: toStore.verboseLog.slice(-1500) };
+      }
     }
     await browserAPI.storage.local.remove?.("last_scan_state")?.catch?.(e => logDiag("serviceWorker.clearScanState", e));
     if (expectedGen !== null && expectedGen !== activeScanGeneration) return;
@@ -439,8 +443,7 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
     const elapsed = ((activeScanLastProgressAt - startedAt) / 1000).toFixed(1);
     const line = `[${elapsed}s] ${msg}`;
     activeScanLog.push(line);
-    if (activeScanLog.length > 60) activeScanLog = activeScanLog.slice(-60);
-    const logSnapshot = activeScanLog.slice(-60);
+    const logSnapshot = activeScanLog.slice();
     try {
       browserAPI?.runtime
         ?.sendMessage?.({ type: "SCAN_PROGRESS", message: msg, line, verboseLog: logSnapshot })
@@ -479,7 +482,7 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
   activeScanPromise = (async () => {
     appendLog(`Background scan started (lookback: ${safeLookback}d, tolerance: ±$${safeTolerance.toFixed(2)}).`);
     await saveScanStateSafely(
-      { inProgress: true, startedAt, lastProgressAt: activeScanLastProgressAt, verboseLog: activeScanLog.slice(-60) },
+      { inProgress: true, startedAt, lastProgressAt: activeScanLastProgressAt, verboseLog: activeScanLog.slice() },
       myGen
     );
 
@@ -503,7 +506,7 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
       });
       if (myGen !== activeScanGeneration) return { cancelled: true };
 
-      const finalState = { ...state, verboseLog: activeScanLog.slice(-60) };
+      const finalState = { ...state, verboseLog: activeScanLog.slice() };
       await saveScanStateSafely(finalState, myGen);
       return finalState;
     } catch (err) {
@@ -517,7 +520,7 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01 } 
           errorStatus: err?.status ?? null,
           errorCode: err?.code ?? null,
           retryAfterSeconds: err?.retryAfterSeconds ?? null,
-          verboseLog: activeScanLog.slice(-60),
+          verboseLog: activeScanLog.slice(),
           matches: [],
         },
         myGen

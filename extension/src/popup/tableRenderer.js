@@ -52,7 +52,7 @@ export function populateMatchDrawer(drawerTr, match, index, ctx) {
   });
 
   const td = document.createElement("td");
-  td.colSpan = 5;
+  td.colSpan = 6;
   td.style.padding = "0";
 
   const drawerDiv = document.createElement("div");
@@ -219,13 +219,13 @@ function isSyntheticOrderStubItem(item, order) {
   return new RegExp(`order\\s*#?${escapedId}$`, "i").test(title);
 }
 
-function buildOrderSummaryTotalsEl(order, { inline = false } = {}) {
+function buildOrderSummaryTotalsEl(order, { inline = false, includeGrandTotal = true } = {}) {
   const grandTotal = resolveOrderGrandTotal(order);
   const wrap = document.createElement(inline ? "span" : "div");
   wrap.className = inline ? "order-summary-totals order-summary-inline tabular" : "order-summary-totals tabular";
   let hasContent = false;
 
-  if (grandTotal !== null) {
+  if (includeGrandTotal && grandTotal !== null) {
     const gt = document.createElement("span");
     gt.className = "order-grand-total";
     gt.textContent = formatMoney(grandTotal);
@@ -408,28 +408,27 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       tdCharge.appendChild(entryDiv);
     });
 
-    // Col 3: Receipt / Order (total flush left next to Monarch Charge, store link without order ID, MM-DD date, numbered items)
+    // Col 3: Receipt / Order (laser-aligned grand total over MM-DD date beside Monarch Charge)
     const tdOrder = document.createElement("td");
-    tdOrder.className = "order-cell";
+    tdOrder.className = "tabular order-cmp-cell";
+    const gtAmt = document.createElement("div");
+    gtAmt.className = "order-cmp-amount";
+    gtAmt.textContent = grandTotal !== null ? formatMoney(grandTotal) : "—";
+    tdOrder.appendChild(gtAmt);
+    if (orderDateMmDd) {
+      const gtDate = document.createElement("div");
+      gtDate.className = "order-cmp-date";
+      gtDate.textContent = orderDateMmDd;
+      tdOrder.appendChild(gtDate);
+    }
+
+    // Col 4: Details (store badge link, tax/tip/gift breakdown, masked card, numbered items, Splits & note)
+    const tdDetails = document.createElement("td");
+    tdDetails.className = "order-cell details-cell";
 
     const headerLine = document.createElement("div");
     headerLine.className = "order-cell-header";
 
-    const appendMetaSep = () => {
-      if (headerLine.childNodes.length === 0) return;
-      const sep = document.createElement("span");
-      sep.className = "order-meta-sep";
-      sep.setAttribute("aria-hidden", "true");
-      sep.textContent = "·";
-      headerLine.appendChild(sep);
-    };
-
-    const totalsEl = buildOrderSummaryTotalsEl(order, { inline: true });
-    if (totalsEl) {
-      headerLine.appendChild(totalsEl);
-    }
-
-    appendMetaSep();
     if (safeUrl) {
       headerLine.appendChild(
         createExtLink(safeUrl, `${merchantName} ↗`, "merchant-badge merchant-link", `Open ${merchantName} order`)
@@ -441,12 +440,19 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       headerLine.appendChild(badge);
     }
 
-    if (orderDateMmDd) {
+    const appendMetaSep = () => {
+      if (headerLine.childNodes.length === 0) return;
+      const sep = document.createElement("span");
+      sep.className = "order-meta-sep";
+      sep.setAttribute("aria-hidden", "true");
+      sep.textContent = "·";
+      headerLine.appendChild(sep);
+    };
+
+    const totalsEl = buildOrderSummaryTotalsEl(order, { inline: true, includeGrandTotal: false });
+    if (totalsEl) {
       appendMetaSep();
-      const dSpan = document.createElement("span");
-      dSpan.className = "order-meta-date tabular";
-      dSpan.textContent = orderDateMmDd;
-      headerLine.appendChild(dSpan);
+      headerLine.appendChild(totalsEl);
     }
 
     if (order.paymentMethod?.last4) {
@@ -458,7 +464,7 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       headerLine.appendChild(cardSpan);
     }
 
-    tdOrder.appendChild(headerLine);
+    tdDetails.appendChild(headerLine);
 
     // Numbered item list (full titles preserved in DOM; no item count footer)
     const realItems = (order.items || []).filter(it => !isSyntheticOrderStubItem(it, order));
@@ -492,7 +498,7 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
 
         previewList.appendChild(row);
       });
-      tdOrder.appendChild(previewList);
+      tdDetails.appendChild(previewList);
     }
 
     const itemsBtn = document.createElement("button");
@@ -508,13 +514,13 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
     const btnText = document.createElement("span");
     btnText.textContent = "Splits & note";
     itemsBtn.append(chevron, btnText);
-    tdOrder.appendChild(itemsBtn);
+    tdDetails.appendChild(itemsBtn);
 
     if (isNear && match.reason) {
       const nearSpan = document.createElement("span");
       nearSpan.className = "near-reason";
       nearSpan.textContent = match.reason;
-      tdOrder.appendChild(nearSpan);
+      tdDetails.appendChild(nearSpan);
     }
 
     // Col 4: Match type (Synced/Split/Failed states preserved across re-renders; Near Match renders tooltip trigger)
@@ -569,7 +575,7 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
     catSel.dataset.matchIndex = String(index);
     tdCat.appendChild(catSel);
 
-    tr.append(tdCheck, tdCharge, tdOrder, tdStatus, tdCat);
+    tr.append(tdCheck, tdCharge, tdOrder, tdDetails, tdStatus, tdCat);
 
     // Empty lazy Line-Item Drawer Row (populated on first expand)
     const drawerTr = document.createElement("tr");
