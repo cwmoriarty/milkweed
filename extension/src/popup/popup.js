@@ -39,7 +39,7 @@ import {
   RETAILER_LOGOUT_URLS,
   renderDebugPanelsFromStorage,
 } from "./helpers.js";
-import { populateMatchDrawer, renderMatchesRows } from "./tableRenderer.js";
+import { populateMatchDrawer, renderMatchesRows, getActiveReviewFilter, syncReviewFilterBar } from "./tableRenderer.js";
 import { createMapsView } from "./mapsView.js";
 import { initReasonTooltipController, createReasonTooltipTrigger, hideReasonTooltip } from "./reasonTooltip.js";
 import { executeApplyMatches, executeUndoLastSync } from "./syncActions.js";
@@ -1712,11 +1712,9 @@ function renderMatchesTable(matches) {
 function handleFilter() {
   hideReasonTooltip();
   const query = searchInput.value.toLowerCase().trim();
-  const rows = matchesTbody.querySelectorAll("tr[data-search]");
-
-  rows.forEach(row => {
-    const text = row.dataset.search || "";
-    const matches = query === "" || text.includes(query);
+  const rf = getActiveReviewFilter();
+  matchesTbody.querySelectorAll("tr[data-search]").forEach(row => {
+    const matches = (query === "" || (row.dataset.search || "").includes(query)) && (rf === "all" || row.dataset.reviewState === rf);
     row.hidden = !matches;
     const drawer = document.getElementById(`drawer-${row.dataset.index}`);
     if (drawer && !matches) {
@@ -1740,6 +1738,7 @@ function updateApplyButton() {
   const selected = matchesTbody.querySelectorAll("tr:not([hidden]) input.match-checkbox:checked:not(:disabled)");
   applyBtn.textContent = `Apply matches (${selected.length})`;
   applyBtn.disabled = selected.length === 0;
+  syncReviewFilterBar(matchesTbody);
 }
 
 function handleExportCsv() {

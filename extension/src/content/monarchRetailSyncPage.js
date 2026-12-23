@@ -76,6 +76,7 @@
     logQuery: "",
     orphansOpen: false,
     filterQuery: "",
+    reviewFilter: "all",
     sortBy: "default",
     statusText: "",
     statusIsAlert: false,
@@ -686,6 +687,44 @@
         }
       }
 
+      .mw-rs-review-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .mw-rs-review-pills {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .mw-rs-review-pill {
+        min-block-size: 26px;
+        padding: 3px 10px;
+        border-radius: 999px;
+        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        background: var(--mw-rs-surface-2, #f7f7f5);
+        color: var(--mw-rs-muted, #62615d);
+        font-family: inherit;
+        font-size: 11.5px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .mw-rs-review-pill[aria-pressed="true"] {
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
+        border-color: var(--mw-rs-soft-border, rgba(45, 106, 79, 0.35));
+        color: var(--mw-rs-accent-text, #2d6a4f);
+        font-weight: 600;
+      }
+      .mw-rs-review-summary {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--mw-rs-muted, #62615d);
+        font-variant-numeric: tabular-nums;
+      }
       .mw-rs-filter-row {
         display: flex;
         align-items: center;
@@ -2465,9 +2504,65 @@
       filterRow.append(filterInput, sortSelect);
       children.push(filterRow);
 
+      // Review filter pills + live selection summary for fast auditing of long lists
+      const isMatchSynced = (m) => m.syncState === "synced" || m.syncState === "split";
+      const isMatchReview = (m) =>
+        !isMatchSynced(m) &&
+        (m.tier === "Near Match" || (m.tier === "Direct Match" && Number(m.delta || 0) >= 0.005));
+      const isMatchReady = (m) => !isMatchSynced(m) && !isMatchReview(m);
+
+      const countAll = state.matches.length;
+      const countReady = state.matches.filter(isMatchReady).length;
+      const countReview = state.matches.filter(isMatchReview).length;
+      const countSynced = state.matches.filter(isMatchSynced).length;
+
+      let selectedCount = 0;
+      let selectedTotal = 0;
+      for (const m of state.matches) {
+        if (!isMatchSynced(m) && m.checked) {
+          selectedCount += 1;
+          selectedTotal += (m.transactions || []).reduce(
+            (s, t) => s + Math.abs(Number(t?.absAmount ?? t?.amount ?? 0) || 0),
+            0
+          );
+        }
+      }
+
+      const reviewBar = document.createElement("div");
+      reviewBar.className = "mw-rs-review-bar";
+      const pillGroup = document.createElement("div");
+      pillGroup.className = "mw-rs-review-pills";
+      pillGroup.setAttribute("role", "group");
+      pillGroup.setAttribute("aria-label", "Filter matches by review state");
+      for (const [k, label, cnt] of [
+        ["all", "All", countAll],
+        ["ready", "Ready", countReady],
+        ["review", "Needs review", countReview],
+        ["synced", "Synced", countSynced],
+      ]) {
+        const pb = document.createElement("button");
+        pb.type = "button";
+        pb.className = "mw-rs-review-pill";
+        pb.setAttribute("aria-pressed", state.reviewFilter === k ? "true" : "false");
+        pb.textContent = `${label} (${cnt})`;
+        pb.addEventListener("click", () => {
+          state.reviewFilter = k;
+          renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+        });
+        pillGroup.appendChild(pb);
+      }
+      const reviewSummary = document.createElement("span");
+      reviewSummary.className = "mw-rs-review-summary";
+      reviewSummary.textContent = `${selectedCount} selected · ${formatMoney(selectedTotal)}`;
+      reviewBar.append(pillGroup, reviewSummary);
+      children.push(reviewBar);
+
       const q = state.filterQuery.trim().toLowerCase();
       const visibleEntries = [];
       state.matches.forEach((m, idx) => {
+        if (state.reviewFilter === "ready" && !isMatchReady(m)) return;
+        if (state.reviewFilter === "review" && !isMatchReview(m)) return;
+        if (state.reviewFilter === "synced" && !isMatchSynced(m)) return;
         if (!q || buildMatchSearchText(m).includes(q)) {
           visibleEntries.push({ match: m, index: idx });
         }
@@ -2989,6 +3084,7 @@
           badge.className = "mw-rs-row-badge mw-rs-row-synced";
           badge.setAttribute("href", txHref);
           badge.textContent = "Milkweed · View charge ↗";
+          badge.title = "Reconciled by Milkweed — Monarch's built-in Retail Sync has not matched this order.";
           badge.setAttribute(
             "aria-label",
             `Milkweed · View charge ↗ for ${reconciledEntry.merchantName || "retail"} order ${reconciledEntry.orderId}`

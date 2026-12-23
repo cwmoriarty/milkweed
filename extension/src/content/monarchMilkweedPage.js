@@ -613,8 +613,8 @@
         align-self: flex-start;
         padding: 3px;
         border-radius: 10px;
-        border: 1px solid var(--mw-hub-border);
-        background: var(--mw-hub-card);
+        border: 1px solid var(--mw-border);
+        background: var(--mw-card);
       }
       #${PAGE_ID} .mw-pagenav a {
         display: inline-flex;
@@ -624,16 +624,17 @@
         font-size: 12.5px;
         font-weight: 500;
         text-decoration: none;
-        color: var(--mw-hub-muted);
+        color: var(--mw-muted);
         white-space: nowrap;
+        transition: background-color 120ms ease, color 120ms ease;
       }
       #${PAGE_ID} .mw-pagenav a:hover {
-        color: var(--mw-hub-text);
-        background: rgba(116, 198, 157, 0.12);
+        color: var(--mw-text);
+        background: var(--mw-accent-soft);
       }
       #${PAGE_ID} .mw-pagenav a[aria-current="page"] {
-        background: var(--mw-hub-accent);
-        color: var(--mw-hub-accent-ink);
+        background: var(--mw-accent);
+        color: var(--mw-accent-ink);
         font-weight: 600;
       }
       #${PAGE_ID} .mw-hub-header {
@@ -1963,16 +1964,6 @@
       renderPageContents();
     });
 
-    const mapLink = document.createElement("a");
-    mapLink.className = "mw-hub-btn";
-    mapLink.setAttribute("href", "/transactions?view=milkweed-map");
-    mapLink.textContent = "Map";
-    mapLink.addEventListener("click", (e) => {
-      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button !== undefined && e.button !== 0)) return;
-      e.preventDefault();
-      navigateSpa("/transactions?view=milkweed-map");
-    });
-
     const refreshBtn = document.createElement("button");
     refreshBtn.type = "button";
     refreshBtn.className = "mw-hub-btn";
@@ -1980,7 +1971,7 @@
     refreshBtn.textContent = "Refresh";
     refreshBtn.addEventListener("click", () => loadTransactions({ forceRefresh: true }));
 
-    toolbar.append(rangeSel, catSel, mapLink, refreshBtn);
+    toolbar.append(rangeSel, catSel, refreshBtn);
     header.append(titleWrap, toolbar);
     sections.push(header);
 

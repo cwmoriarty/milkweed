@@ -3940,3 +3940,215 @@ test("Retail Sync milkweed:trigger-retail-sync-scan reads saved storage settings
   const secondScanMsg = sentMessages.filter((m) => m.type === "MONARCH_RS_RUN_SCAN")[1];
   assert.equal(secondScanMsg?.customTag, "Reimbursable", "storage.onChanged must live-update customTag");
 });
+
+test("Config page on /settings/referrals without <main> ignores sidebar links and #monarchWatermark", async () => {
+  const src = fs.readFileSync(
+    path.join(EXT_DIR, "src/content/monarchEnhancements.js"),
+    "utf8"
+  );
+  function makeNode(tag, attrs = {}) {
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id: attrs.id || "",
+      className: attrs.className || "",
+      style: { setProperty(k, v) { this[k] = v; } },
+      dataset: {},
+      attributes: { ...attrs },
+      children: [],
+      parentElement: null,
+      textContent: attrs.textContent || "",
+      getAttribute(k) {
+        if (k === "id") return this.id || null;
+        if (k === "class") return this.className || null;
+        return this.attributes[k] ?? null;
+      },
+      setAttribute(k, v) {
+        if (k === "id") this.id = String(v);
+        else if (k === "class") this.className = String(v);
+        this.attributes[k] = String(v);
+      },
+      removeAttribute(k) {
+        delete this.attributes[k];
+      },
+      hasAttribute(k) {
+        return k in this.attributes;
+      },
+      appendChild(c) {
+        if (c.parentElement) {
+          c.parentElement.children = c.parentElement.children.filter((x) => x !== c);
+        }
+        c.parentElement = this;
+        this.children.push(c);
+        return c;
+      },
+      append(...nodes) {
+        for (const n of nodes) if (n && typeof n === "object") this.appendChild(n);
+      },
+      replaceChildren(...nodes) {
+        this.children = [];
+        for (const n of nodes) if (n && typeof n === "object") this.appendChild(n);
+      },
+      insertBefore(c, ref) {
+        if (c.parentElement) {
+          c.parentElement.children = c.parentElement.children.filter((x) => x !== c);
+        }
+        c.parentElement = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, c);
+        else this.children.push(c);
+        return c;
+      },
+      get nextSibling() {
+        if (!this.parentElement) return null;
+        const i = this.parentElement.children.indexOf(this);
+        return i >= 0 ? this.parentElement.children[i + 1] || null : null;
+      },
+      get previousSibling() {
+        if (!this.parentElement) return null;
+        const i = this.parentElement.children.indexOf(this);
+        return i > 0 ? this.parentElement.children[i - 1] : null;
+      },
+      remove() {
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((x) => x !== this);
+          this.parentElement = null;
+        }
+      },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (matchesSimple(cur, sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            if (matchesSimple(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  }
+  function matchesSimple(el, selector) {
+    return selector.split(",").some((raw) => {
+      const s = raw.trim();
+      if (!s) return false;
+      if (s.startsWith("#")) return el.id === s.slice(1);
+      const attrEq = s.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+      if (attrEq) return el.getAttribute(attrEq[1]) === attrEq[2];
+      const hrefSub = s.match(/^a\[href\*="([^"]*)"\]$/);
+      if (hrefSub) return el.tagName === "A" && String(el.getAttribute("href") || "").includes(hrefSub[1]);
+      return el.tagName.toLowerCase() === s.toLowerCase();
+    });
+  }
+
+  const docEl = makeNode("html");
+  const head = makeNode("head");
+  const body = makeNode("body");
+  const root = makeNode("div", { id: "root" });
+  const sidebar = makeNode("aside");
+  const gearLink = makeNode("a", { href: "/settings/profile" });
+  const sidebarInvite = makeNode("a", { href: "/settings/referrals", "data-milkweed-invite-replacement": "1" });
+  sidebar.appendChild(gearLink);
+  sidebar.appendChild(sidebarInvite);
+
+  const grid = makeNode("div", { className: "grid w-full grid-cols-12" });
+  const subNavCol = makeNode("div", { className: "order-(--column-order)" });
+  const accountNav = makeNode("nav");
+  accountNav.appendChild(makeNode("a", { href: "/settings/display", textContent: "Display" }));
+  const householdNav = makeNode("nav");
+  householdNav.appendChild(makeNode("a", { href: "/settings/preferences", textContent: "Preferences" }));
+  subNavCol.appendChild(accountNav);
+  subNavCol.appendChild(householdNav);
+
+  const referralsPane = makeNode("div", { className: "order-(--column-order)" });
+  const referralsCard = makeNode("div", { className: "SettingsCard", textContent: "Give 50% off. Get $30." });
+  referralsPane.appendChild(referralsCard);
+
+  grid.appendChild(subNavCol);
+  grid.appendChild(referralsPane);
+  root.appendChild(sidebar);
+  root.appendChild(grid);
+  body.appendChild(root);
+
+  const watermark = makeNode("div", { id: "monarchWatermark" });
+  body.appendChild(watermark);
+
+  const ctx = vm.createContext({
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval() {},
+    requestAnimationFrame: (cb) => { cb(); return 0; },
+    MutationObserver: class { observe() {} disconnect() {} },
+    Event: class { constructor(t) { this.type = t; } },
+    CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+    chrome: {
+      runtime: {
+        getManifest: () => ({ version: "2.6.0" }),
+        sendMessage: async () => ({ ok: true, retailers: [], categories: [], settings: { toleranceDays: 14 } }),
+        onMessage: { addListener() {} },
+      },
+      storage: {
+        local: {
+          get: async () => ({}),
+          set: async () => {},
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+    location: { origin: "https://app.monarch.com", hostname: "app.monarch.com", pathname: "/settings/referrals", search: "", href: "https://app.monarch.com/settings/referrals" },
+    history: { pushState() {}, replaceState() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    getComputedStyle: () => ({ getPropertyValue: () => "", color: "rgb(255,255,255)", backgroundColor: "rgb(18,18,18)", fontFamily: "sans-serif" }),
+    matchMedia: () => ({ matches: true, addEventListener() {} }),
+    document: {
+      title: "Settings | Monarch",
+      head,
+      body,
+      documentElement: docEl,
+      getElementById: (id) => body.querySelector(`#${id}`) || head.querySelector(`#${id}`),
+      createElement: (tag) => makeNode(tag),
+      createElementNS: (_ns, tag) => makeNode(tag),
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector: (s) => body.querySelector(s),
+      querySelectorAll: (s) => body.querySelectorAll(s),
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInContext(src, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+
+  const configPage = ctx.document.getElementById("milkweed-monarch-config-page");
+  assert.ok(configPage, "Config page must mount on /settings/referrals");
+  assert.equal(configPage.parentElement, referralsPane, "Config page must mount inside the Referrals detail pane, not #monarchWatermark");
+  assert.equal(watermark.children.length, 0, "#monarchWatermark must remain untouched");
+  assert.equal(referralsCard.getAttribute("data-milkweed-hidden-referrals"), "1", "Native Referrals card must be hidden");
+  assert.ok(ctx.document.getElementById("mw-cfg-tolerance-days"), "Days tolerance selector must be rendered");
+});

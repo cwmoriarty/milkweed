@@ -2438,6 +2438,7 @@
       locBtn.className = "mw-map-btn mw-map-btn-primary";
       if (state.hasGeocodePermission) {
         locBtn.textContent = `Locate (${Math.min(30, state.pendingGeocodes.length)})`;
+        locBtn.title = "Look up up to 30 merchant/city names via OpenStreetMap Nominatim (amounts and dates are never sent).";
         locBtn.addEventListener("click", startBatchGeocode);
       } else {
         locBtn.textContent = "Enable OSM Search ↗";

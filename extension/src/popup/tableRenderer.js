@@ -422,6 +422,12 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
 
     const isSyncedRow = match.syncState === "synced" || match.syncState === "split";
     const isFailedRow = match.syncState === "failed";
+    const chargeTotal = (match.transactions || []).reduce(
+      (sum, t) => sum + Math.abs(Number(t?.absAmount ?? t?.amount ?? 0) || 0),
+      0
+    );
+    tr.dataset.reviewState = isSyncedRow ? "synced" : (isNear || isDirectVariance) ? "review" : "ready";
+    tr.dataset.chargeTotal = String(chargeTotal);
 
     // Col 1: Checkbox
     const tdCheck = document.createElement("td");
@@ -669,4 +675,48 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
   });
 
   matchesTbody.replaceChildren(frag);
+  syncReviewFilterBar(matchesTbody);
+}
+
+export function getActiveReviewFilter() {
+  if (typeof document === "undefined") return "all";
+  const active = document.querySelector?.('.review-pill[aria-pressed="true"]');
+  return active?.dataset?.reviewFilter || "all";
+}
+
+export function syncReviewFilterBar(matchesTbody) {
+  if (typeof document === "undefined") return;
+  const bar = document.getElementById?.("review-bar");
+  if (!bar || !matchesTbody?.querySelectorAll) return;
+  const rows = Array.from(matchesTbody.querySelectorAll("tr[data-search]"));
+  const counts = { all: rows.length, ready: 0, review: 0, synced: 0 };
+  let selCount = 0;
+  let selTotal = 0;
+  for (const r of rows) {
+    const st = r.dataset?.reviewState || "ready";
+    if (st in counts) counts[st] += 1;
+    const cb = r.querySelector?.("input.match-checkbox:not(:disabled)");
+    if (cb?.checked) {
+      selCount += 1;
+      selTotal += Number(r.dataset?.chargeTotal || 0);
+    }
+  }
+  const labelMap = { all: "All", ready: "Ready", review: "Needs review", synced: "Synced" };
+  bar.querySelectorAll?.(".review-pill")?.forEach((btn) => {
+    const key = btn.dataset?.reviewFilter || "all";
+    btn.textContent = `${labelMap[key] || key} (${counts[key] ?? 0})`;
+    if (!btn.dataset.mwBound) {
+      btn.dataset.mwBound = "1";
+      btn.addEventListener("click", () => {
+        bar.querySelectorAll(".review-pill").forEach((b) =>
+          b.setAttribute("aria-pressed", b === btn ? "true" : "false")
+        );
+        document.getElementById("search-input")?.dispatchEvent?.(new Event("input", { bubbles: true }));
+      });
+    }
+  });
+  const sumEl = document.getElementById("review-summary");
+  if (sumEl) {
+    sumEl.textContent = `${selCount} selected · $${selTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
 }

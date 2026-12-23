@@ -213,6 +213,7 @@
     autoSyncTier1: false,
     lookbackDays: 60,
     tolerance: 0.01,
+    toleranceDays: 14,
     splitMode: "split",
     customTag: "",
     sampledByTheme: { light: null, dark: null },
@@ -6375,6 +6376,7 @@
         if (res.settings) {
           if (res.settings.lookbackDays) sidebarSettings.lookbackDays = Number(res.settings.lookbackDays);
           if (res.settings.tolerance !== undefined) sidebarSettings.tolerance = Number(res.settings.tolerance);
+          if (res.settings.toleranceDays !== undefined) sidebarSettings.toleranceDays = Number(res.settings.toleranceDays);
           if (res.settings.splitMode) sidebarSettings.splitMode = String(res.settings.splitMode);
           if (res.settings.customTag !== undefined) sidebarSettings.customTag = String(res.settings.customTag || "");
           if (res.settings.autoSyncTier1 !== undefined) sidebarSettings.autoSyncTier1 = Boolean(res.settings.autoSyncTier1);
@@ -6442,18 +6444,26 @@
     const mainEl = document.querySelector?.("main") || document.body;
     if (!mainEl) return null;
 
-    // Preserve Monarch's `/settings/*` left sub-navigation column when present inside `<main>`
-    const hasSettingsSubnavLandmark = Boolean(
-      mainEl.querySelector?.(
-        'a[href*="/settings/preferences"], a[href*="/settings/profile"], a[href*="/settings/household"], a[href*="/settings/security"], a[href*="/settings/billing"], a[href*="/settings/categories"], a[href*="/settings/notifications"]'
-      )
-    );
+    // Preserve Monarch's `/settings/*` left sub-navigation column (even when `<main>` is absent).
+    // Anchor on sub-nav-only settings links first so the app sidebar's gear icon (`/settings/profile`)
+    // and bottom-left Milkweed link (`/settings/referrals`) never pull the LCA up to `div#root`.
+    const SUBNAV_ONLY_SELECTOR =
+      'a[href*="/settings/preferences"], a[href*="/settings/household"], a[href*="/settings/security"], a[href*="/settings/billing"], a[href*="/settings/categories"], a[href*="/settings/notifications"], a[href*="/settings/display"], a[href*="/settings/members"], a[href*="/settings/institutions"], a[href*="/settings/merchants"], a[href*="/settings/rules"], a[href*="/settings/tags"], a[href*="/settings/data"], a[href*="/settings/businesses"], a[href*="/settings/early-access"], a[href*="/settings/integrations"]';
+    const subnavOnlyItems = Array.from(
+      mainEl.querySelectorAll?.(SUBNAV_ONLY_SELECTOR) || []
+    ).filter((el) => !el.closest?.(`#${CONFIG_PAGE_ID}`));
+    const hasSettingsSubnavLandmark =
+      subnavOnlyItems.length > 0 ||
+      Boolean(mainEl.querySelector?.('a[href*="/settings/profile"]'));
     if (hasSettingsSubnavLandmark) {
-      const subnavItems = Array.from(
-        mainEl.querySelectorAll?.(
-          'a[href*="/settings/"], [data-milkweed-invite-replacement="1"], [data-milkweed-hidden-invite="1"]'
-        ) || []
-      ).filter((el) => !el.closest?.(`#${CONFIG_PAGE_ID}`));
+      const subnavItems =
+        subnavOnlyItems.length > 0
+          ? subnavOnlyItems
+          : Array.from(
+              mainEl.querySelectorAll?.(
+                'a[href*="/settings/"], [data-milkweed-invite-replacement="1"], [data-milkweed-hidden-invite="1"]'
+              ) || []
+            ).filter((el) => !el.closest?.(`#${CONFIG_PAGE_ID}`));
 
       if (subnavItems.length > 0) {
         let lca = subnavItems[0];
@@ -6488,8 +6498,10 @@
           "LABEL",
         ]);
         const isCandidateDetailPane = (c) => {
-          if (!c || c.id === CONFIG_PAGE_ID) return false;
+          if (!c || c.id === CONFIG_PAGE_ID || c.id === "monarchWatermark") return false;
           if (NON_PANE_TAGS.has(String(c.tagName || "").toUpperCase())) return false;
+          const clsStr = String(c.className || "");
+          if (/FooterButtonContainer|Portal|Modal|Toast|Tooltip/i.test(clsStr)) return false;
           if (
             c.getAttribute?.(INVITE_REPLACEMENT_ATTR) === "1" ||
             c.getAttribute?.(HIDDEN_INVITE_ATTR) === "1"
@@ -6507,13 +6519,13 @@
           const afterSiblings =
             navIdx >= 0 ? children.slice(navIdx + 1).filter(isCandidateDetailPane) : [];
           if (afterSiblings.length > 0) {
-            return afterSiblings[afterSiblings.length - 1];
+            return afterSiblings[0];
           }
           const anySiblings = children.filter(
             (c) => c !== subNavCol && isCandidateDetailPane(c)
           );
           if (anySiblings.length > 0 && parent === mainEl) {
-            return anySiblings[anySiblings.length - 1];
+            return anySiblings[0];
           }
           subNavCol = parent;
         }
@@ -6904,6 +6916,25 @@
           if (Number.isFinite(num)) {
             sidebarSettings.tolerance = num;
             persistExtensionStoragePatch({ tolerance: num });
+          }
+        }
+      ),
+      makeSelectConfigRow(
+        "mw-cfg-tolerance-days",
+        "Days tolerance",
+        [
+          { value: "0", label: "Same day" },
+          { value: "3", label: "±3 days" },
+          { value: "7", label: "±7 days" },
+          { value: "14", label: "±14 days" },
+          { value: "30", label: "±30 days" },
+        ],
+        String(sidebarSettings.toleranceDays ?? 14),
+        (val) => {
+          const days = Number.parseInt(val, 10);
+          if (Number.isFinite(days)) {
+            sidebarSettings.toleranceDays = days;
+            persistExtensionStoragePatch({ tolerance_days: days });
           }
         }
       ),
