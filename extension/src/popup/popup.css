@@ -2218,3 +2218,21 @@ a.merchant-badge.merchant-link:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.maps-gmaps-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-block-start: 4px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+  background: var(--bg-base);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-decoration: none;
+}
+.maps-gmaps-link:hover {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+}

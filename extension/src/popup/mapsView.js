@@ -637,6 +637,16 @@ export function createMapsView({ browserAPI, mountEl }) {
       btn.append(name, amt, meta);
       btn.addEventListener("click", () => select(p.key, { center: true }));
       li.appendChild(btn);
+      if (p.key === state.selectedKey && Number.isFinite(p.lat) && Number.isFinite(p.lng)) {
+        const gmaps = document.createElement("a");
+        gmaps.className = "maps-gmaps-link";
+        gmaps.href = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${p.lat.toFixed(5)},${p.lng.toFixed(5)}`)}`;
+        gmaps.target = "_blank";
+        gmaps.rel = "noopener noreferrer";
+        gmaps.textContent = "Open in Google Maps ↗";
+        gmaps.setAttribute("aria-label", `Open ${p.label} in Google Maps`);
+        li.appendChild(gmaps);
+      }
       return li;
     });
     listEl.replaceChildren(...items);
@@ -702,7 +712,12 @@ export function createMapsView({ browserAPI, mountEl }) {
       (e) => {
         e.preventDefault();
         const rect = canvas.getBoundingClientRect();
-        zoomAt(e.deltaY < 0 ? 0.55 : -0.55, e.clientX - rect.left, e.clientY - rect.top);
+        const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 120 : 1;
+        const dy = Number(e.deltaY) * unit;
+        if (!Number.isFinite(dy) || dy === 0) return;
+        const sensitivity = e.ctrlKey ? 0.006 : 0.0025;
+        const delta = Math.max(-0.45, Math.min(0.45, -dy * sensitivity));
+        zoomAt(delta, e.clientX - rect.left, e.clientY - rect.top);
       },
       { passive: false }
     );

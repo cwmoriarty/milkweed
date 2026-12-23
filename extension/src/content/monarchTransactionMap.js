@@ -1084,6 +1084,19 @@
         border-color: var(--mw-map-accent);
         background: var(--mw-map-accent-soft);
       }
+      #${MAP_PAGE_ID} .mw-map-gmaps-link {
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        width: fit-content;
+      }
+      #${MAP_PAGE_ID} .mw-map-tx-loc-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
       #${MAP_PAGE_ID} .mw-map-loc-trigger {
         width: 100%;
         padding: 0;
@@ -1994,7 +2007,11 @@
         const rect = canvas.getBoundingClientRect?.() || { left: 0, top: 0, width: 760, height: 520 };
         const sx = e.clientX - rect.left;
         const sy = e.clientY - rect.top;
-        const delta = e.deltaY < 0 ? 0.45 : -0.45;
+        const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 120 : 1;
+        const dy = Number(e.deltaY) * unit;
+        if (!Number.isFinite(dy) || dy === 0) return;
+        const sensitivity = e.ctrlKey ? 0.006 : 0.0025;
+        const delta = Math.max(-0.45, Math.min(0.45, -dy * sensitivity));
         zoomAtPoint(delta, sx, sy);
       },
       { passive: false }
@@ -2183,6 +2200,16 @@
       panel.appendChild(ul);
     }
     return panel;
+  }
+
+  function buildGoogleMapsUrl(lat, lng, label) {
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${lat.toFixed(5)},${lng.toFixed(5)}`)}`;
+    }
+    if (label) {
+      return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(String(label))}`;
+    }
+    return "";
   }
 
   function buildTxRowElement(tx) {
@@ -2714,6 +2741,17 @@
         if (isSel) {
           const subList = document.createElement("div");
           subList.className = "mw-map-tx-sublist";
+          const gmapsUrl = buildGoogleMapsUrl(loc.lat, loc.lng, loc.label);
+          if (gmapsUrl) {
+            const gmapsLink = document.createElement("a");
+            gmapsLink.className = "mw-map-btn mw-map-btn-xs mw-map-gmaps-link";
+            gmapsLink.href = gmapsUrl;
+            gmapsLink.target = "_blank";
+            gmapsLink.rel = "noopener noreferrer";
+            gmapsLink.textContent = "Open in Google Maps ↗";
+            gmapsLink.setAttribute("aria-label", `Open ${loc.label} in Google Maps`);
+            subList.appendChild(gmapsLink);
+          }
           for (const tx of loc.transactions.slice(0, 40)) {
             subList.appendChild(buildTxRowElement(tx));
           }
@@ -2728,6 +2766,8 @@
         li.className = "mw-map-loc-card";
         const row = buildTxRowElement(tx);
         if (Number.isFinite(tx.lat) && Number.isFinite(tx.lng)) {
+          const locRow = document.createElement("div");
+          locRow.className = "mw-map-tx-loc-row";
           const locLine = document.createElement("button");
           locLine.type = "button";
           locLine.className = "mw-map-loc-trigger";
@@ -2741,7 +2781,19 @@
             if (state.zoom < 11) state.zoom = 12;
             scheduleCanvasPaint();
           });
-          row.appendChild(locLine);
+          locRow.appendChild(locLine);
+          const gmapsUrl = buildGoogleMapsUrl(tx.lat, tx.lng, tx.label);
+          if (gmapsUrl) {
+            const gmapsLink = document.createElement("a");
+            gmapsLink.className = "mw-map-btn mw-map-btn-xs mw-map-gmaps-link";
+            gmapsLink.href = gmapsUrl;
+            gmapsLink.target = "_blank";
+            gmapsLink.rel = "noopener noreferrer";
+            gmapsLink.textContent = "Google Maps ↗";
+            gmapsLink.setAttribute("aria-label", `Open ${tx.label} in Google Maps`);
+            locRow.appendChild(gmapsLink);
+          }
+          row.appendChild(locRow);
         }
         li.appendChild(row);
         ul.appendChild(li);
