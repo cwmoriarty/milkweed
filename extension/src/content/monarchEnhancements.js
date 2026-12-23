@@ -2549,6 +2549,41 @@
         display: none !important;
       }
 
+      .mw-cfg-pagenav {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+        padding: 3px;
+        border-radius: 10px;
+        border: 1px solid var(--mw-cfg-border, rgba(128,128,128,0.22));
+        background: var(--mw-cfg-surface-2, rgba(128,128,128,0.08));
+      }
+      .mw-cfg-pagenav a {
+        display: inline-flex;
+        align-items: center;
+        padding: 5px 11px;
+        border-radius: 7px;
+        font-size: 12.5px;
+        font-weight: 500;
+        text-decoration: none;
+        color: var(--mw-cfg-muted, #62615d);
+        white-space: nowrap;
+        transition: background-color 120ms ease, color 120ms ease;
+      }
+      .mw-cfg-pagenav a:hover {
+        color: var(--mw-cfg-text, inherit);
+        background: rgba(116, 198, 157, 0.12);
+      }
+      .mw-cfg-pagenav a[aria-current="page"] {
+        background: var(--mw-cfg-accent, #74c69d);
+        color: var(--mw-cfg-accent-ink, #0c1f17);
+        font-weight: 600;
+      }
+      .mw-cfg-pagenav a:focus-visible {
+        outline: 2px solid var(--mw-cfg-accent, #74c69d);
+        outline-offset: 2px;
+      }
       #${HEADER_BRAND_BTN_ID} {
         display: inline-flex;
         align-items: center;
@@ -5946,11 +5981,18 @@
       const visibleSiblings = Array.from(parentEl.children || []).filter(
         (c) => c !== btn && !c.hidden && c.getAttribute?.("data-mw-killed-goldi") !== "1"
       );
-      if (display.includes("flex") && justify.includes("space-between") && visibleSiblings.length >= 2) {
-        btn.style.marginInlineStart = "6px";
+      // Clear any Monarch auto-margin / flex-grow on the logo anchor so Milkweed hugs it directly
+      if (typeof logoEl.style?.setProperty === "function") {
+        logoEl.style.setProperty("margin-right", "0px", "important");
+        logoEl.style.setProperty("margin-inline-end", "0px", "important");
+        logoEl.style.setProperty("flex-grow", "0", "important");
+      } else if (logoEl.style) {
+        logoEl.style.marginInlineEnd = "0px";
+      }
+      btn.style.marginInlineStart = "6px";
+      if (visibleSiblings.length >= 2) {
         btn.style.marginInlineEnd = "auto";
       } else {
-        btn.style.marginInlineStart = "6px";
         btn.style.marginInlineEnd = "0px";
       }
     }
@@ -6520,6 +6562,29 @@
     applyConfigPageTheme(page, palette);
 
     const sections = [];
+
+    // Unified same-viewport Milkweed page navigation strip
+    const pageNav = document.createElement("nav");
+    pageNav.className = "mw-cfg-pagenav";
+    pageNav.setAttribute("aria-label", "Milkweed pages");
+    for (const item of [
+      { label: "Reconcile", href: "/transactions/retail-sync", active: false },
+      { label: "Map", href: "/transactions?view=milkweed-map", active: false },
+      { label: "Analytics", href: "/transactions?view=milkweed", active: false },
+      { label: "Settings", href: detectedReferralsRoute || "/settings/referrals", active: true },
+    ]) {
+      const a = document.createElement("a");
+      a.setAttribute("href", item.href);
+      a.textContent = item.label;
+      if (item.active) a.setAttribute("aria-current", "page");
+      a.addEventListener("click", (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        e.preventDefault();
+        if (!item.active) navigateSpa(item.href);
+      });
+      pageNav.appendChild(a);
+    }
+    sections.push(pageNav);
 
     // 1. Page Header
     const header = document.createElement("header");

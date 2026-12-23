@@ -240,20 +240,26 @@ test("transactionMapBridge fetches transactions, proxies tiles with LRU cache, r
     assert.equal(progressEvents[0].payload.type, "MILKWEED_MAP_GEOCODE_PROGRESS");
     assert.ok(storeData.milkweed_geocode_cache_v1[localItem.cacheKey]?.found);
 
-    // 3. Tile proxy fetches OpenStreetMap tiles (no CARTO) and caches on second request
+    // 3. Tile proxy defaults to ArcGIS Esri (avoiding OSM 403 block PNGs) and caches on second request
     const tile1 = await handleMonarchMapMessage(
       { type: "MONARCH_MAP_FETCH_TILE", z: 10, x: 309, y: 378, style: "dark" },
       { browserAPI: mockApi, fetchFn: mockFetch }
     );
     assert.equal(tile1.ok, true);
     assert.match(tile1.dataUrl, /^data:image\/png;base64,/);
-    assert.ok(fetchedUrls.some((u) => u.startsWith("https://tile.openstreetmap.org/10/309/378.png")));
-    assert.ok(!fetchedUrls.some((u) => u.includes("cartocdn.com")), "Must use OpenStreetMap instead of Carto");
+    assert.ok(fetchedUrls.some((u) => u.includes("server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/10/378/309")));
+    assert.ok(!fetchedUrls.some((u) => u.includes("cartocdn.com")), "Must not use Carto");
     const tile2 = await handleMonarchMapMessage(
       { type: "MONARCH_MAP_FETCH_TILE", z: 10, x: 309, y: 378, style: "dark" },
       { browserAPI: mockApi, fetchFn: mockFetch }
     );
     assert.equal(tile2.cached, true);
+    const osmTile = await handleMonarchMapMessage(
+      { type: "MONARCH_MAP_FETCH_TILE", z: 10, x: 309, y: 378, style: "dark", provider: "osm" },
+      { browserAPI: mockApi, fetchFn: mockFetch }
+    );
+    assert.equal(osmTile.ok, true);
+    assert.ok(fetchedUrls.some((u) => u.startsWith("https://tile.openstreetmap.org/10/309/378.png")));
 
     // 4. Manual override persistence
     const ovRes = await handleMonarchMapMessage(

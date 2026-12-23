@@ -331,6 +331,37 @@
         font-variant-numeric: tabular-nums;
       }
 
+      .mw-rs-pagenav {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+        align-self: flex-start;
+        padding: 3px;
+        border-radius: 10px;
+        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        background: var(--mw-rs-surface-2, #f7f7f5);
+      }
+      .mw-rs-pagenav a {
+        display: inline-flex;
+        align-items: center;
+        padding: 4px 10px;
+        border-radius: 7px;
+        font-size: 12px;
+        font-weight: 500;
+        text-decoration: none;
+        color: var(--mw-rs-muted, #62615d);
+        white-space: nowrap;
+      }
+      .mw-rs-pagenav a:hover {
+        color: var(--mw-rs-text, #191918);
+        background: rgba(116, 198, 157, 0.14);
+      }
+      .mw-rs-pagenav a[aria-current="page"] {
+        background: var(--mw-rs-accent, #2d6a4f);
+        color: var(--mw-rs-on-accent, #ffffff);
+        font-weight: 600;
+      }
       .mw-rs-top-row {
         display: flex;
         align-items: center;
@@ -1882,6 +1913,29 @@
     applyThemeVars(bar, dark);
 
     const children = [];
+
+    // 0. Unified same-viewport Milkweed page navigation strip
+    const pageNav = document.createElement("nav");
+    pageNav.className = "mw-rs-pagenav";
+    pageNav.setAttribute("aria-label", "Milkweed pages");
+    for (const item of [
+      { label: "Reconcile", href: "/transactions/retail-sync", active: true },
+      { label: "Map", href: "/transactions?view=milkweed-map", active: false },
+      { label: "Analytics", href: "/transactions?view=milkweed", active: false },
+      { label: "Settings", href: "/settings/referrals", active: false },
+    ]) {
+      const a = document.createElement("a");
+      a.setAttribute("href", item.href);
+      a.textContent = item.label;
+      if (item.active) a.setAttribute("aria-current", "page");
+      a.addEventListener("click", (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        e.preventDefault();
+        if (!item.active) navigateSpa(item.href);
+      });
+      pageNav.appendChild(a);
+    }
+    children.push(pageNav);
 
     // 1. Top Row: Brand + Subtitle + Retailer Connection Strip + Collapse Toggle
     const topRow = document.createElement("div");

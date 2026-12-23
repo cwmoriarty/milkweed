@@ -159,6 +159,7 @@
     zoom: 4.0,
     cameraInitialized: false,
     // Tile cache (key -> { img, status: "loading"|"ready"|"error" })
+    provider: "esri",
     tiles: new Map(),
     activeTileFetches: 0,
     anyTileLoaded: false,
@@ -869,12 +870,51 @@
         box-shadow: 0 0 0 1px #ff692d;
       }
 
+      #${MAP_PAGE_ID} .mw-pagenav {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+        align-self: flex-start;
+        padding: 3px;
+        border-radius: 10px;
+        border: 1px solid var(--mw-map-border);
+        background: var(--mw-map-card);
+      }
+      #${MAP_PAGE_ID} .mw-pagenav a {
+        display: inline-flex;
+        align-items: center;
+        padding: 5px 11px;
+        border-radius: 7px;
+        font-size: 12.5px;
+        font-weight: 500;
+        text-decoration: none;
+        color: var(--mw-map-muted);
+        white-space: nowrap;
+        transition: background-color 120ms ease, color 120ms ease;
+      }
+      #${MAP_PAGE_ID} .mw-pagenav a:hover {
+        color: var(--mw-map-text);
+        background: rgba(116, 198, 157, 0.12);
+      }
+      #${MAP_PAGE_ID} .mw-pagenav a[aria-current="page"] {
+        background: var(--mw-map-accent);
+        color: var(--mw-map-accent-ink);
+        font-weight: 600;
+      }
+      #${MAP_PAGE_ID} .mw-pagenav a:focus-visible {
+        outline: 2px solid var(--mw-map-accent);
+        outline-offset: 2px;
+      }
       /* Split Map + Scrollable Location Sidebar */
       #${MAP_PAGE_ID} .mw-map-split {
         display: grid;
         grid-template-columns: minmax(0, 1fr) 360px;
         gap: 12px;
         flex: 1 1 auto;
+        inline-size: 100%;
+        max-inline-size: 100%;
+        box-sizing: border-box;
         min-block-size: 520px;
       }
       @container (inline-size < 880px) {
@@ -919,6 +959,7 @@
         position: absolute;
         inset-block-start: 12px;
         inset-inline-end: 12px;
+        z-index: 4;
         display: flex;
         flex-direction: column;
         gap: 5px;
@@ -1181,8 +1222,9 @@
 
   // --- Tile Loader ---
 
-  function requestMapTile(z, x, y, style) {
-    const key = `${style}/${z}/${x}/${y}`;
+  function requestMapTile(z, x, y, style, provider = state.provider) {
+    if (provider === "vector") return null;
+    const key = `${provider}/${style}/${z}/${x}/${y}`;
     if (state.tiles.has(key)) return state.tiles.get(key);
     if (!state.hasTilePermission) return null;
     if (state.activeTileFetches >= 10) return null;
@@ -1191,7 +1233,7 @@
     state.tiles.set(key, record);
     state.activeTileFetches += 1;
 
-    sendMapMessage({ type: "MONARCH_MAP_FETCH_TILE", z, x, y, style })
+    sendMapMessage({ type: "MONARCH_MAP_FETCH_TILE", z, x, y, style, provider })
       .then((res) => {
         state.activeTileFetches = Math.max(0, state.activeTileFetches - 1);
         if (res?.needsPermission) {
@@ -1297,8 +1339,9 @@
   }
 
   function paintSlippyTiles(ctx, width, height) {
-    if (!state.hasTilePermission) return;
+    if (!state.hasTilePermission || state.provider === "vector") return;
     const style = state.dark ? "dark" : "light";
+    const provider = state.provider || "esri";
     const tileZ = Math.max(0, Math.min(18, Math.round(state.zoom)));
     const scaleFactor = Math.pow(2, state.zoom - tileZ);
     const drawSize = TILE_SIZE * scaleFactor;
@@ -1313,7 +1356,7 @@
     const minY = Math.max(0, Math.floor(topWorld / drawSize));
     const maxY = Math.min(maxTile - 1, Math.floor((topWorld + height) / drawSize));
 
-    const useDarkTileFilter = state.dark && "filter" in ctx;
+    const useDarkTileFilter = provider === "osm" && state.dark && "filter" in ctx;
     if (useDarkTileFilter) {
       ctx.save();
       ctx.filter = "invert(0.92) hue-rotate(180deg) brightness(0.95) contrast(0.9)";
@@ -1325,7 +1368,7 @@
           const dx = Math.floor(tx * drawSize - leftWorld);
           const dy = Math.floor(ty * drawSize - topWorld);
           const dw = Math.ceil(drawSize) + 1;
-          const rec = requestMapTile(tileZ, wrappedX, ty, style);
+          const rec = requestMapTile(tileZ, wrappedX, ty, style, provider);
           if (rec && rec.status === "ready" && rec.img) {
             ctx.drawImage(rec.img, dx, dy, dw, dw);
           } else if (tileZ > 0) {
@@ -1333,7 +1376,7 @@
             const pz = tileZ - 1;
             const px = wrappedX >> 1;
             const py = ty >> 1;
-            const parent = state.tiles.get(`${style}/${pz}/${px}/${py}`);
+            const parent = state.tiles.get(`${provider}/${style}/${pz}/${px}/${py}`);
             if (parent && parent.status === "ready" && parent.img) {
               const sx = (wrappedX & 1) * (TILE_SIZE / 2);
               const sy = (ty & 1) * (TILE_SIZE / 2);
@@ -2218,6 +2261,29 @@
 
     const children = [];
 
+    // 0. Unified same-viewport Milkweed page navigation strip
+    const pageNav = document.createElement("nav");
+    pageNav.className = "mw-pagenav";
+    pageNav.setAttribute("aria-label", "Milkweed pages");
+    for (const item of [
+      { label: "Reconcile", href: "/transactions/retail-sync", active: false },
+      { label: "Map", href: "/transactions?view=milkweed-map", active: true },
+      { label: "Analytics", href: "/transactions?view=milkweed", active: false },
+      { label: "Settings", href: "/settings/referrals", active: false },
+    ]) {
+      const a = document.createElement("a");
+      a.setAttribute("href", item.href);
+      a.textContent = item.label;
+      if (item.active) a.setAttribute("aria-current", "page");
+      a.addEventListener("click", (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        e.preventDefault();
+        if (!item.active) navigateSpa(item.href);
+      });
+      pageNav.appendChild(a);
+    }
+    children.push(pageNav);
+
     // 1. Header + Primary Controls
     const header = document.createElement("header");
     header.className = "mw-map-header";
@@ -2329,7 +2395,31 @@
       renderMapPageContents();
     });
 
-    toolbar.append(rangeSel, layerSeg, weightSeg, onlineBtn, calBtn);
+    const providerSel = document.createElement("select");
+    providerSel.id = "mw-map-provider";
+    providerSel.className = "mw-map-select";
+    providerSel.setAttribute("aria-label", "Map provider");
+    for (const p of [
+      { v: "esri", l: "ArcGIS Map" },
+      { v: "esri-street", l: "Street Map" },
+      { v: "esri-sat", l: "Satellite" },
+      { v: "vector", l: "Vector" },
+    ]) {
+      const o = document.createElement("option");
+      o.value = p.v;
+      o.textContent = p.l;
+      if (state.provider === p.v) o.selected = true;
+      providerSel.appendChild(o);
+    }
+    providerSel.value = state.provider;
+    providerSel.addEventListener("change", () => {
+      state.provider = providerSel.value || "esri";
+      state.anyTileLoaded = false;
+      scheduleCanvasPaint();
+      renderMapPageContents();
+    });
+
+    toolbar.append(rangeSel, providerSel, layerSeg, weightSeg, onlineBtn, calBtn);
 
     // Optional OpenStreetMap location lookup button
     if (state.geocoding) {
@@ -2510,7 +2600,7 @@
 
       const credit = document.createElement("div");
       credit.className = "mw-map-credit";
-      credit.textContent = state.hasTilePermission ? "© OpenStreetMap" : "Offline basemap";
+      credit.textContent = !state.hasTilePermission || state.provider === "vector" ? "Offline basemap" : state.provider === "osm" ? "© OpenStreetMap" : "© Esri";
 
       stage.append(mapCanvasEl, tooltipEl, zoomControls, credit);
       wireCanvasInteractions(mapCanvasEl, tooltipEl);
@@ -2525,7 +2615,7 @@
     mapCanvasEl.classList?.toggle?.("is-picking", Boolean(state.pickOnMapMode));
     const creditEl = stage.querySelector?.(".mw-map-credit");
     if (creditEl) {
-      creditEl.textContent = state.hasTilePermission ? "© OpenStreetMap" : "Offline basemap";
+      creditEl.textContent = !state.hasTilePermission || state.provider === "vector" ? "Offline basemap" : state.provider === "osm" ? "© OpenStreetMap" : "© Esri";
     }
     const existingPickBanner = stage.querySelector?.(".mw-map-pick-banner");
     if (existingPickBanner) existingPickBanner.remove?.();

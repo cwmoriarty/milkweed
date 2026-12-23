@@ -390,6 +390,7 @@ function showView(viewName = "main") {
   if (viewSettingsEl) viewSettingsEl.hidden = currentView !== "settings";
   if (viewMapsEl) viewMapsEl.hidden = currentView !== "maps";
   mapsTabBtn?.setAttribute("aria-pressed", String(currentView === "maps"));
+  document.getElementById("reconcile-tab-btn")?.setAttribute("aria-pressed", String(currentView === "main"));
   if (currentView === "maps") mapsView?.show();
   if (appFooterEl) {
     appFooterEl.hidden = currentView !== "main" || Boolean(undoBtn?.hidden);

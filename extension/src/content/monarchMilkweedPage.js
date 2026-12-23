@@ -605,6 +605,37 @@
         outline-offset: 2px;
       }
 
+      #${PAGE_ID} .mw-pagenav {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+        align-self: flex-start;
+        padding: 3px;
+        border-radius: 10px;
+        border: 1px solid var(--mw-hub-border);
+        background: var(--mw-hub-card);
+      }
+      #${PAGE_ID} .mw-pagenav a {
+        display: inline-flex;
+        align-items: center;
+        padding: 5px 11px;
+        border-radius: 7px;
+        font-size: 12.5px;
+        font-weight: 500;
+        text-decoration: none;
+        color: var(--mw-hub-muted);
+        white-space: nowrap;
+      }
+      #${PAGE_ID} .mw-pagenav a:hover {
+        color: var(--mw-hub-text);
+        background: rgba(116, 198, 157, 0.12);
+      }
+      #${PAGE_ID} .mw-pagenav a[aria-current="page"] {
+        background: var(--mw-hub-accent);
+        color: var(--mw-hub-accent-ink);
+        font-weight: 600;
+      }
       #${PAGE_ID} .mw-hub-header {
         display: flex;
         flex-wrap: wrap;
@@ -1808,6 +1839,29 @@
     page.setAttribute("data-theme", state.dark ? "dark" : "light");
 
     const sections = [];
+
+    // 0. Unified same-viewport Milkweed page navigation strip
+    const pageNav = document.createElement("nav");
+    pageNav.className = "mw-pagenav";
+    pageNav.setAttribute("aria-label", "Milkweed pages");
+    for (const item of [
+      { label: "Reconcile", href: "/transactions/retail-sync", active: false },
+      { label: "Map", href: "/transactions?view=milkweed-map", active: false },
+      { label: "Analytics", href: "/transactions?view=milkweed", active: true },
+      { label: "Settings", href: "/settings/referrals", active: false },
+    ]) {
+      const a = document.createElement("a");
+      a.setAttribute("href", item.href);
+      a.textContent = item.label;
+      if (item.active) a.setAttribute("aria-current", "page");
+      a.addEventListener("click", (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        e.preventDefault();
+        if (!item.active) navigateSpa(item.href);
+      });
+      pageNav.appendChild(a);
+    }
+    sections.push(pageNav);
 
     // 1. Header with Mode Tabs + Shared Range/Category/Shortcuts
     const header = document.createElement("header");

@@ -397,9 +397,9 @@ export async function handleMonarchMapMessage(message, deps = {}) {
     const y = Number.parseInt(message?.y, 10);
     const style = message?.style === "light" ? "light" : "dark";
     const reqProvider =
-      message?.provider === "esri" || message?.provider === "esri-sat" || message?.provider === "esri-street"
+      message?.provider === "osm" || message?.provider === "esri" || message?.provider === "esri-sat" || message?.provider === "esri-street"
         ? message.provider
-        : "osm";
+        : "esri";
     if (!Number.isInteger(z) || z < 0 || z > 18) {
       return { ok: false, error: "Invalid zoom level" };
     }
@@ -408,7 +408,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
       return { ok: false, error: "Invalid tile coordinates" };
     }
 
-    const tileKey = `${reqProvider}:${style}:${z}/${x}/${y}`;
+    const tileKey = `v2:${reqProvider}:${style}:${z}/${x}/${y}`;
     if (tileLruCache.has(tileKey)) {
       const cachedUrl = tileLruCache.get(tileKey);
       setTileLru(tileKey, cachedUrl);
