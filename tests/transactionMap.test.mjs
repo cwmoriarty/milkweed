@@ -247,7 +247,7 @@ test("transactionMapBridge fetches transactions, proxies tiles with LRU cache, r
     );
     assert.equal(tile1.ok, true);
     assert.match(tile1.dataUrl, /^data:image\/png;base64,/);
-    assert.ok(fetchedUrls.some((u) => u.includes("server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/10/378/309")));
+    assert.ok(fetchedUrls.some((u) => u.includes("server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/10/378/309")));
     assert.ok(!fetchedUrls.some((u) => u.includes("cartocdn.com")), "Must not use Carto");
     const tile2 = await handleMonarchMapMessage(
       { type: "MONARCH_MAP_FETCH_TILE", z: 10, x: 309, y: 378, style: "dark" },
@@ -292,7 +292,7 @@ test("transactionMapBridge fetches transactions, proxies tiles with LRU cache, r
       { browserAPI: mockApi, fetchFn: mockFetch }
     );
     assert.equal(esriTile.ok, true);
-    assert.ok(fetchedUrls.some((u) => u.includes("server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/10/378/309")));
+    assert.ok(fetchedUrls.some((u) => u.includes("server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/10/378/309")));
   } finally {
     MonarchClient.prototype.fetchTransactionsInRange = origFetchRange;
   }

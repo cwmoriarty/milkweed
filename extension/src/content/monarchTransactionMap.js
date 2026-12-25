@@ -1369,10 +1369,10 @@
     const minY = Math.max(0, Math.floor(topWorld / drawSize));
     const maxY = Math.min(maxTile - 1, Math.floor((topWorld + height) / drawSize));
 
-    const useDarkTileFilter = provider === "osm" && state.dark && "filter" in ctx;
+    const useDarkTileFilter = (provider === "osm" || provider === "esri") && state.dark && "filter" in ctx;
     if (useDarkTileFilter) {
       ctx.save();
-      ctx.filter = "invert(0.92) hue-rotate(180deg) brightness(0.95) contrast(0.9)";
+      ctx.filter = "invert(0.92) hue-rotate(180deg) brightness(0.92) contrast(0.94) saturate(0.85)";
     }
     try {
       for (let ty = minY; ty <= maxY; ty++) {
@@ -2448,6 +2448,19 @@
     });
 
     toolbar.append(rangeSel, providerSel, layerSeg, weightSeg, onlineBtn, calBtn);
+
+    if (!state.hasTilePermission && state.provider !== "vector") {
+      const tilesBtn = document.createElement("button");
+      tilesBtn.type = "button";
+      tilesBtn.id = "mw-map-tiles-btn";
+      tilesBtn.className = "mw-map-btn mw-map-btn-primary";
+      tilesBtn.textContent = "Enable map tiles ↗";
+      tilesBtn.title = "Allow Milkweed to load street map tiles from ArcGIS / OpenStreetMap.";
+      tilesBtn.addEventListener("click", () => {
+        sendMapMessage({ type: "OPEN_MILKWEED_TAB", autoScan: false, initialView: "settings" });
+      });
+      toolbar.appendChild(tilesBtn);
+    }
 
     // Optional OpenStreetMap location lookup button
     if (state.geocoding) {

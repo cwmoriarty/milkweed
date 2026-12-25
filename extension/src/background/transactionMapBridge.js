@@ -408,7 +408,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
       return { ok: false, error: "Invalid tile coordinates" };
     }
 
-    const tileKey = `v2:${reqProvider}:${style}:${z}/${x}/${y}`;
+    const tileKey = `v3:${reqProvider}:${style}:${z}/${x}/${y}`;
     if (tileLruCache.has(tileKey)) {
       const cachedUrl = tileLruCache.get(tileKey);
       setTileLru(tileKey, cachedUrl);
@@ -418,9 +418,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
     const esriService =
       reqProvider === "esri-sat"
         ? "World_Imagery"
-        : reqProvider === "esri-street" || style !== "dark"
-          ? "World_Street_Map"
-          : "Canvas/World_Dark_Gray_Base";
+        : "World_Street_Map";
     const buildTileUrl = (prov) =>
       prov === "osm"
         ? `https://tile.openstreetmap.org/${z}/${x}/${y}.png`
@@ -432,7 +430,9 @@ export async function handleMonarchMapMessage(message, deps = {}) {
         if (resp?.ok) {
           const buf = await resp.arrayBuffer();
           if (buf && buf.byteLength >= 64) {
-            return `data:image/png;base64,${arrayBufferToBase64(buf)}`;
+            const rawCt = String(resp.headers?.get?.("content-type") || "").split(";")[0].trim().toLowerCase();
+            const mime = rawCt.startsWith("image/") ? rawCt : "image/png";
+            return `data:${mime};base64,${arrayBufferToBase64(buf)}`;
           }
         }
       } catch (e) {

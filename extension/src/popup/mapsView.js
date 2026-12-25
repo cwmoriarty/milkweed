@@ -164,9 +164,7 @@ function directTileUrl(provider, style, z, x, y) {
   const service =
     provider === "esri-sat"
       ? "World_Imagery"
-      : provider === "esri-street" || style !== "dark"
-        ? "World_Street_Map"
-        : "Canvas/World_Dark_Gray_Base";
+      : "World_Street_Map";
   return `https://server.arcgisonline.com/ArcGIS/rest/services/${service}/MapServer/tile/${z}/${y}/${x}`;
 }
 
@@ -478,10 +476,10 @@ export function createMapsView({ browserAPI, mountEl }) {
       const size = TILE * 2 ** (state.zoom - tz);
       const max = 2 ** tz;
       const style = isDark ? "dark" : "light";
-      const invertOsm = state.provider === "osm" && isDark && "filter" in ctx;
-      if (invertOsm) {
+      const invertDark = (state.provider === "osm" || state.provider === "esri") && isDark && "filter" in ctx;
+      if (invertDark) {
         ctx.save();
-        ctx.filter = "invert(0.92) hue-rotate(180deg) brightness(0.95) contrast(0.9)";
+        ctx.filter = "invert(0.92) hue-rotate(180deg) brightness(0.92) contrast(0.94) saturate(0.85)";
       }
       try {
         for (let ty = Math.max(0, Math.floor(top / size)); ty <= Math.min(max - 1, Math.floor((top + h) / size)); ty++) {
@@ -505,7 +503,7 @@ export function createMapsView({ browserAPI, mountEl }) {
           }
         }
       } finally {
-        if (invertOsm) ctx.restore();
+        if (invertDark) ctx.restore();
       }
     }
 
@@ -779,7 +777,7 @@ export function createMapsView({ browserAPI, mountEl }) {
     providerSel.addEventListener("change", () => {
       state.provider = providerSel.value;
       state.anyTileLoaded = false;
-      if (tileBtn) tileBtn.hidden = state.hasTiles || state.provider !== "osm";
+      if (tileBtn) tileBtn.hidden = state.hasTiles || state.provider === "vector";
       schedulePaint();
     });
 
@@ -816,13 +814,14 @@ export function createMapsView({ browserAPI, mountEl }) {
     tileBtn = document.createElement("button");
     tileBtn.type = "button";
     tileBtn.className = "btn btn-accent btn-xs";
-    tileBtn.textContent = "Enable OSM tiles";
+    tileBtn.textContent = "Enable map tiles";
     tileBtn.hidden = true;
     tileBtn.addEventListener("click", () => {
       Promise.resolve(browserAPI?.permissions?.request?.({ origins: MAP_EXTERNAL_ORIGINS }))
         .then((granted) => {
           state.hasTiles = Boolean(granted);
-          tileBtn.hidden = state.hasTiles || state.provider !== "osm";
+          if (state.hasTiles) state.tiles.clear();
+          tileBtn.hidden = state.hasTiles || state.provider === "vector";
           schedulePaint();
         })
         .catch((e) => logDiag("maps.tilePerm", e));
@@ -912,7 +911,7 @@ export function createMapsView({ browserAPI, mountEl }) {
     }
     state.hasTiles = Boolean(res.hasTilePermission);
     state.homeCenter = res.homeCenter || null;
-    if (tileBtn) tileBtn.hidden = state.hasTiles || state.provider !== "osm";
+    if (tileBtn) tileBtn.hidden = state.hasTiles || state.provider === "vector";
     state.rawPlaces = groupPurchasePlaces(res.transactions);
     state.places = sortPurchasePlaces(state.rawPlaces, state.sortMode, currentOrigin());
     state.selectedKey = null;
