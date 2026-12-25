@@ -268,7 +268,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
   }
 
   if (type === "MONARCH_ANALYTICS_FETCH_TRANSACTIONS") {
-    const daysBack = Math.max(7, Math.min(1825, Math.round(Number(message?.daysBack) || 365)));
+    const daysBack = Math.max(7, Math.min(3650, Math.round(Number(message?.daysBack) || 365)));
     const forceRefresh = Boolean(message?.forceRefresh);
     const maxTransactions = Math.max(500, Math.min(15000, Math.round(Number(message?.maxTransactions) || 8000)));
     const endDateObj = new Date();
@@ -319,12 +319,12 @@ export async function handleMonarchMapMessage(message, deps = {}) {
   }
 
   if (type === "MONARCH_MAP_FETCH_TRANSACTIONS") {
-    const isAllTime = message?.daysBack === "all" || Number(message?.daysBack) >= 3650;
+    const isAllTime = message?.daysBack === "all" || Number(message?.daysBack) >= 7300;
     const daysBack = isAllTime
       ? "all"
-      : Math.max(7, Math.min(1825, Math.round(Number(message?.daysBack) || 180)));
+      : Math.max(7, Math.min(3650, Math.round(Number(message?.daysBack) || 180)));
     const forceRefresh = Boolean(message?.forceRefresh);
-    const defaultMax = isAllTime || daysBack >= 1825 ? 8000 : 3000;
+    const defaultMax = isAllTime || daysBack >= 3650 ? 12000 : daysBack >= 1825 ? 8000 : 3000;
     const maxTransactions = Math.max(200, Math.min(15000, Math.round(Number(message?.maxTransactions) || defaultMax)));
     const endDateObj = new Date();
     let startDate;

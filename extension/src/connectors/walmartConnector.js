@@ -654,8 +654,8 @@ export class WalmartConnector extends BaseConnector {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - lookbackDays);
     const orderLimit =
-      lookbackDays >= 1825 ? 2000 : lookbackDays >= 1095 ? 1200 : lookbackDays >= 365 ? 600 : lookbackDays >= 90 ? 200 : 50;
-    const maxPages = lookbackDays >= 1825 ? 60 : lookbackDays >= 365 ? 30 : 10;
+      lookbackDays >= 3650 ? 3500 : lookbackDays >= 1825 ? 2000 : lookbackDays >= 1095 ? 1200 : lookbackDays >= 365 ? 600 : lookbackDays >= 90 ? 200 : 50;
+    const maxPages = lookbackDays >= 3650 ? 100 : lookbackDays >= 1825 ? 60 : lookbackDays >= 365 ? 30 : 10;
     onProgress?.(`Walmart: querying purchase history (limit ${orderLimit})...`);
 
     try {

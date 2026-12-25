@@ -922,7 +922,7 @@ export class TargetConnector extends BaseConnector {
     cutoff.setDate(cutoff.getDate() - lookbackDays);
     const pageSize = 20;
     const maxPages =
-      lookbackDays >= 1825 ? 150 : lookbackDays >= 1095 ? 100 : lookbackDays >= 365 ? 50 : lookbackDays >= 90 ? 15 : 6;
+      lookbackDays >= 3650 ? 250 : lookbackDays >= 1825 ? 150 : lookbackDays >= 1095 ? 100 : lookbackDays >= 365 ? 50 : lookbackDays >= 90 ? 15 : 6;
 
     try {
       const hasPerm = await this.hasPermissions();

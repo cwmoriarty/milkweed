@@ -304,7 +304,7 @@ browserAPI?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
     const run = async () => {
       if (typeof message.count === "number") {
         const clampedDays = message.lookbackDays != null
-          ? Math.max(1, Math.min(1825, Math.round(Number(message.lookbackDays) || 60)))
+          ? Math.max(1, Math.min(3650, Math.round(Number(message.lookbackDays) || 60)))
           : null;
         setBadge(message.count, clampedDays);
         return { ok: true, count: message.count, lookbackDays: clampedDays };
@@ -347,7 +347,7 @@ browserAPI?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type === "RUN_SCAN") {
-    const safeLookbackDays = Math.max(1, Math.min(1825, Math.round(Number(message.lookbackDays) || 60)));
+    const safeLookbackDays = Math.max(1, Math.min(3650, Math.round(Number(message.lookbackDays) || 60)));
     const rawTol = Number(message.tolerance);
     const safeTolerance = Number.isFinite(rawTol) ? Math.max(0, Math.min(10, rawTol)) : 0.01;
     const rawDays = Number(message.toleranceDays);
@@ -415,7 +415,7 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, t
     return activeScanPromise;
   }
 
-  const safeLookback = Math.max(1, Math.min(1825, Math.round(Number(lookbackDays) || 60)));
+  const safeLookback = Math.max(1, Math.min(3650, Math.round(Number(lookbackDays) || 60)));
   const rawTol = Number(tolerance);
   const safeTolerance = Number.isFinite(rawTol) ? Math.max(0, Math.min(10, rawTol)) : 0.01;
   const rawDays = Number(toleranceDays);
@@ -594,7 +594,7 @@ async function updateBadgeAndMaybeAutoSync() {
     await monarchClient.autoDetectToken();
 
     const registry = new ConnectorRegistry();
-    const lookback = Math.max(1, Math.min(1825, Number(data.lookback_days || 60)));
+    const lookback = Math.max(1, Math.min(3650, Number(data.lookback_days || 60)));
     const tolerance = Math.max(0, Math.min(10, Number(data.tolerance ?? 0.01)));
     const rawDays = Number(data.tolerance_days);
     const autoWindowDays = Number.isFinite(rawDays) ? Math.max(0, Math.min(14, Math.round(rawDays))) : 14;

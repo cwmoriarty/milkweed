@@ -1394,7 +1394,7 @@
       if (!stored || typeof stored !== "object") return false;
       let applied = false;
       if (stored.lookback_days !== undefined) {
-        state.settings.lookbackDays = Math.max(1, Math.min(1825, Number(stored.lookback_days) || 60));
+        state.settings.lookbackDays = Math.max(1, Math.min(3650, Number(stored.lookback_days) || 60));
         applied = true;
       }
       if (stored.tolerance !== undefined) {
@@ -2113,6 +2113,7 @@
           { value: "365", label: "1 year" },
           { value: "1095", label: "3 years" },
           { value: "1825", label: "5 years" },
+          { value: "3650", label: "10 years" },
         ],
         String(state.settings.lookbackDays || 60),
         (val) => {

@@ -18,6 +18,7 @@ export const RANGES = [
   ["365", "1 year"],
   ["1095", "3 years"],
   ["1825", "5 years"],
+  ["3650", "10 years"],
   ["all", "All time"],
 ];
 

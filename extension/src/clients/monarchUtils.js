@@ -88,6 +88,7 @@ export function formatCompactCount(n) {
  */
 export function resolveMonarchTransactionCap(daysBack, baseCap = 3000) {
   const d = Number(daysBack) || 60;
+  if (d > 1825) return 75_000;
   if (d > 1095) return 50_000;
   if (d > 365) return 25_000;
   if (d > 90) return 10_000;

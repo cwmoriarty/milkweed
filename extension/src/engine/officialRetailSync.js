@@ -363,9 +363,10 @@ export function isReceiptAlreadyReconciled(receipt, ledger) {
 
 export function computeOfficialRetailOrdersMaxPages(daysBack = 60) {
   const days = Math.max(1, Number(daysBack) || 60);
-  if (days > 365) return 40; // up to 2,000 Retail Sync orders on 3Y / 5Y lookbacks
-  if (days > 90) return 16;  // up to 800 Retail Sync orders on 1Y lookback
-  return 6;                  // up to 300 Retail Sync orders on 30–90d lookbacks
+  if (days > 1825) return 60; // up to 3,000 Retail Sync orders on 10Y lookbacks
+  if (days > 365) return 40;  // up to 2,000 Retail Sync orders on 3Y / 5Y lookbacks
+  if (days > 90) return 16;   // up to 800 Retail Sync orders on 1Y lookback
+  return 6;                   // up to 300 Retail Sync orders on 30–90d lookbacks
 }
 
 /**

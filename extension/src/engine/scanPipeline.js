@@ -86,7 +86,7 @@ export async function runReconciliationScan({
   const safeWindowDays = Math.max(0, Math.min(60, Number.isFinite(Number(toleranceDays)) ? Math.round(Number(toleranceDays)) : 14));
   // Fetch receipts with a +28d settlement buffer (or +safeWindowDays+14d) so orders placed just before the lookback window
   // whose charges settled inside the window can still match cleanly.
-  const receiptLookbackDays = Math.min(1855, lookbackDays + Math.max(28, safeWindowDays + 14));
+  const receiptLookbackDays = Math.min(3680, lookbackDays + Math.max(28, safeWindowDays + 14));
   onProgress?.(
     `Pipeline: config — monarchWindow=${lookbackDays}d, receiptWindow=${receiptLookbackDays}d, tolerance=±$${Number(tolerance).toFixed(2)}, days=±${safeWindowDays}d.`
   );

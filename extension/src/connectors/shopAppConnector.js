@@ -831,15 +831,17 @@ export class ShopAppConnector extends BaseConnector {
     let rawOrders = [];
     let resolvedOrigin = this.baseUrl;
     const orderLimit =
-      lookbackDays >= 1825
-        ? 3000
-        : lookbackDays >= 1095
-          ? 2000
-          : lookbackDays >= 365
-            ? 1200
-            : lookbackDays >= 90
-              ? 500
-              : 250;
+      lookbackDays >= 3650
+        ? 5000
+        : lookbackDays >= 1825
+          ? 3000
+          : lookbackDays >= 1095
+            ? 2000
+            : lookbackDays >= 365
+              ? 1200
+              : lookbackDays >= 90
+                ? 500
+                : 250;
     const maxPagesPerStream = Math.max(40, Math.ceil(orderLimit / 4));
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - lookbackDays);

@@ -6893,6 +6893,7 @@
           { value: "365", label: "1 year" },
           { value: "1095", label: "3 years" },
           { value: "1825", label: "5 years" },
+          { value: "3650", label: "10 years" },
         ],
         String(sidebarSettings.lookbackDays || 60),
         (val) => {

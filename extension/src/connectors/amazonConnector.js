@@ -181,7 +181,8 @@ export class AmazonConnector extends BaseConnector {
     }
 
     // Lazily enrich multi-item or missing-price orders via Amazon's printable order summary
-    const invoiceCap = lookbackDays >= 1825 ? 400 : lookbackDays >= 1095 ? 250 : lookbackDays >= 365 ? 120 : 40;
+    const invoiceCap =
+      lookbackDays >= 3650 ? 600 : lookbackDays >= 1825 ? 400 : lookbackDays >= 1095 ? 250 : lookbackDays >= 365 ? 120 : 40;
     const allNeedsInvoice = inWindowOrders
       .filter(
         o =>

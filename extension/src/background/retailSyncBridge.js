@@ -383,7 +383,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
       ])) || {};
 
     const settings = {
-      lookbackDays: Math.max(1, Math.min(1825, Number(stored.lookback_days || 60))),
+      lookbackDays: Math.max(1, Math.min(3650, Number(stored.lookback_days || 60))),
       tolerance: Number.isFinite(Number(stored.tolerance)) ? Number(stored.tolerance) : 0.01,
       toleranceDays: Number.isFinite(Number(stored.tolerance_days))
         ? Math.max(0, Math.min(60, Math.round(Number(stored.tolerance_days))))
@@ -598,7 +598,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
   }
 
   if (type === "MONARCH_RS_RUN_SCAN") {
-    const lookbackDays = Math.max(1, Math.min(1825, Math.round(Number(message.lookbackDays) || 60)));
+    const lookbackDays = Math.max(1, Math.min(3650, Math.round(Number(message.lookbackDays) || 60)));
     const rawTol = Number(message.tolerance);
     const tolerance = Number.isFinite(rawTol) ? Math.max(0, Math.min(10, rawTol)) : 0.01;
     const rawDays = Number(message.toleranceDays);

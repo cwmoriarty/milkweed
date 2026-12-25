@@ -2344,6 +2344,7 @@
       { v: "365", l: "1 year" },
       { v: "1095", l: "3 years" },
       { v: "1825", l: "5 years" },
+      { v: "3650", l: "10 years" },
       { v: "all", l: "All time" },
     ]) {
       const o = document.createElement("option");
