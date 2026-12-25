@@ -1,5 +1,12 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const EXT_DIR = path.resolve(__dirname, "../../extension");
 
 import { AmazonConnector } from "../../extension/src/connectors/amazonConnector.js";
 import { TargetConnector } from "../../extension/src/connectors/targetConnector.js";
@@ -234,4 +241,109 @@ test("Amazon, Target, Shop Pay, and Costco extract signed-in emails and redact t
   assert.match(container.textContent, /12 transactions/);
   assert.match(container.textContent, /0 transactions/);
   assert.doesNotMatch(container.textContent, /Open ↗/);
+});
+
+test("Amazon email extraction ignores <script> developer emails, skips order-history pages, and clears stale cache once", async () => {
+  // 1. One-time cache reset drops any previously cached bogus email
+  const storage = makeMemoryStorage();
+  storage.data.retailer_account_emails = { amazon: "dev@jpillora.com", walmart: "shopper@example.net" };
+  globalThis.browser = { storage };
+  const amz = new AmazonConnector();
+  amz.client.checkAuthStatus = async () => true;
+  amz.client.fetchAccountEmailDirect = async () => null;
+  const auth1 = await amz.checkAuthStatus();
+  assert.equal(auth1.authenticated, true);
+  assert.equal(auth1.email, undefined);
+  assert.equal(storage.data.retailer_account_emails.amazon, undefined);
+  assert.equal(storage.data.retailer_account_emails.walmart, "shopper@example.net");
+  assert.equal(storage.data.amazon_email_cache_v2, true);
+
+  // 2. amazonClient.checkAuthStatus does not scan proxied.html for emails
+  const amzClient = new AmazonConnector().client;
+  amzClient._queryAmazonTabs = async () => [{ id: 1, url: "https://www.amazon.com/your-orders/orders" }];
+  amzClient._tryTabProxyFetch = async () => ({
+    ok: true,
+    accountEmail: null,
+    html: "<div>/*! Jaime Pillora <dev@jpillora.com> */</div>",
+  });
+  assert.equal(await amzClient.checkAuthStatus(), true);
+  assert.equal(amzClient.lastAccountEmail, null);
+
+  // 3. amazonProxy strips <script>/<style> when extracting on /gp/cpc/homepage and skips /your-orders/orders
+  const proxySrc = fs.readFileSync(path.join(EXT_DIR, "src/content/amazonProxy.js"), "utf8");
+  let messageHandler = null;
+  const makeFakeDoc = (scriptText, visibleText, inputValue = "") => {
+    const junkNode = { removed: false, remove() { this.removed = true; } };
+    const clone = {
+      removedJunk: false,
+      querySelectorAll(sel) {
+        if (/script/.test(sel)) return [junkNode];
+        return [];
+      },
+      get textContent() {
+        return junkNode.removed ? visibleText : `${scriptText} ${visibleText}`;
+      },
+    };
+    return {
+      body: {
+        textContent: `${scriptText} ${visibleText}`,
+        cloneNode: () => clone,
+        innerHTML: visibleText,
+      },
+      querySelectorAll(sel) {
+        if (sel === "input[value]" && inputValue) {
+          return [{ getAttribute: (k) => (k === "value" ? inputValue : null) }];
+        }
+        return [];
+      },
+      querySelector: () => null,
+      title: "Amazon",
+    };
+  };
+  let nextDoc = makeFakeDoc("/*! dev@jpillora.com */", "Your Orders");
+  const ctx = vm.createContext({
+    console,
+    URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    location: { origin: "https://www.amazon.com", href: "https://www.amazon.com/gp/css/homepage.html" },
+    DOMParser: class { parseFromString() { return nextDoc; } },
+    document: { body: { innerHTML: "" }, querySelector: () => null, querySelectorAll: () => [], createElement: () => ({}) },
+    fetch: async (url) => ({
+      ok: true,
+      status: 200,
+      url,
+      text: async () => "<html><body>ok</body></html>",
+    }),
+    chrome: {
+      runtime: {
+        id: "milkweed-test-id",
+        onMessage: { addListener: (fn) => { messageHandler = fn; } },
+      },
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.runInContext(proxySrc, ctx);
+  assert.equal(typeof messageHandler, "function");
+
+  const sendProxy = (url) => new Promise((resolve) => {
+    messageHandler(
+      { type: "AMAZON_FETCH_PROXY", url, allowIframeHydration: false },
+      { id: "milkweed-test-id" },
+      resolve
+    );
+  });
+
+  // Orders page must return null even if a script contains dev@jpillora.com
+  const ordersRes = await sendProxy("https://www.amazon.com/your-orders/orders?timeFilter=year-2026");
+  assert.equal(ordersRes.ok, true);
+  assert.equal(ordersRes.accountEmail, null);
+
+  // Communication Preferences page strips <script> and finds real user email
+  nextDoc = makeFakeDoc("/*! dev@jpillora.com */", "Preferences for real-buyer@example.net");
+  const cpcRes = await sendProxy("https://www.amazon.com/gp/cpc/homepage");
+  assert.equal(cpcRes.ok, true);
+  assert.equal(cpcRes.accountEmail, "real-buyer@example.net");
 });

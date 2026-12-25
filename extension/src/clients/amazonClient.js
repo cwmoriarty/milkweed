@@ -432,11 +432,9 @@ export class AmazonClient {
             const v = String(inp?.getAttribute?.("value") || "");
             if (v.includes("@")) inputEmails.push(v);
           }
-          const jsonEmail = String(html || "").match(/"email"\s*:\s*"([^"@]+@[^"]+)"/i)?.[1] || "";
           const visibleText = [
-            doc?.body?.textContent || doc?.textContent || "",
             ...inputEmails,
-            jsonEmail,
+            doc?.body?.textContent || doc?.textContent || "",
           ].join(" ");
           const found = findEmailInText(visibleText);
           if (found) return found;
@@ -480,8 +478,7 @@ export class AmazonClient {
         const v = String(inp?.getAttribute?.("value") || "");
         if (v.includes("@")) inputEmails.push(v);
       }
-      const jsonEmail = String(res.html || "").match(/"email"\s*:\s*"([^"@]+@[^"]+)"/i)?.[1] || "";
-      return findEmailInText([doc?.body?.textContent || doc?.textContent || "", ...inputEmails, jsonEmail].join(" "));
+      return findEmailInText([...inputEmails, doc?.body?.textContent || doc?.textContent || ""].join(" "));
     } catch (e) {
       logDiag("amazonClient.fetchAccountEmail", e);
       return null;
@@ -503,7 +500,7 @@ export class AmazonClient {
         });
         if (proxied?.ok) {
           this.lastAuthStrength = "verified";
-          this.lastAccountEmail = proxied.accountEmail || findEmailInText(proxied.html || "") || this.lastAccountEmail || null;
+          this.lastAccountEmail = proxied.accountEmail || this.lastAccountEmail || null;
           return true;
         }
         if (proxied?.redirectedToSignin) {

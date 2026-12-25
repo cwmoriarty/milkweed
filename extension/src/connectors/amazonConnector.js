@@ -33,8 +33,24 @@ export class AmazonConnector extends BaseConnector {
     this.client = new AmazonClient();
   }
 
+  async _ensureEmailCacheSanitized() {
+    const FLAG = "amazon_email_cache_v2";
+    try {
+      const api = globalThis.browser || globalThis.chrome;
+      if (!api?.storage?.local?.get || !api?.storage?.local?.set) return;
+      const stored = await api.storage.local.get(FLAG);
+      if (stored?.[FLAG]) return;
+      this.client.lastAccountEmail = null;
+      await cacheConnectorEmail(this.id, null);
+      await api.storage.local.set({ [FLAG]: true });
+    } catch (e) {
+      logDiag("amazonConnector.sanitizeEmailCache", e);
+    }
+  }
+
   async checkAuthStatus({ allowEmailTabLookup = false } = {}) {
     try {
+      await this._ensureEmailCacheSanitized();
       const isAuthed = await this.client.checkAuthStatus();
       if (!isAuthed) {
         this.client.lastAccountEmail = null;

@@ -609,19 +609,27 @@
     }
   }
 
-  function extractSafeAmazonEmail(doc, rawHtml = "") {
+  function extractSafeAmazonEmail(doc) {
+    let visibleText = "";
     const attrParts = [];
     try {
+      if (doc?.body) {
+        if (typeof doc.body.cloneNode === "function") {
+          const clone = doc.body.cloneNode(true);
+          for (const junk of clone.querySelectorAll?.("script, style, svg, noscript, template, iframe") || []) {
+            junk.remove?.();
+          }
+          visibleText = String(clone.textContent || "");
+        } else {
+          visibleText = String(doc.body.textContent || "");
+        }
+      }
       for (const inp of doc?.querySelectorAll?.("input[value]") || []) {
         const v = String(inp?.getAttribute?.("value") || "");
         if (v.includes("@")) attrParts.push(v);
       }
     } catch (_) {}
-    const combinedText = [
-      String(doc?.body?.textContent || ""),
-      ...attrParts,
-      String(rawHtml || "").match(/"email"\s*:\s*"([^"@]+@[^"]+)"/i)?.[1] || "",
-    ].join(" ");
+    const combinedText = [...attrParts, visibleText].join(" ");
     const matches = combinedText.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi) || [];
     for (const addr of matches) {
       const lower = addr.toLowerCase();
@@ -792,10 +800,11 @@
 
         const cleanHtml = paymentsJsonSnippet + compactCleanHtml(doc);
         const rawOrderIdHits = (rawHtml.match(ORDER_ID_GLOBAL_RE) || []).length;
-        const accountEmail =
-          targetUrl.includes("/gp/cpc/homepage") || isOrdersListTarget
-            ? extractSafeAmazonEmail(doc, rawHtml)
-            : null;
+        // Only extract account email from Communication Preferences (`/gp/cpc/homepage`),
+        // never from order-history pages where scripts/widgets/vendors can contain unrelated addresses.
+        const accountEmail = targetUrl.includes("/gp/cpc/homepage")
+          ? extractSafeAmazonEmail(doc)
+          : null;
 
         return {
           ok: resp.ok,
