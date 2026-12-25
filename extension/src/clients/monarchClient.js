@@ -39,6 +39,7 @@ import {
 } from "./monarchUtils.js";
 import { sendMonarchTabMessage, buildMonarchHttpError } from "../utils/monarchRecovery.js";
 import { sharedMonarchPacer, createShortLivedTxWindowCache } from "../utils/monarchRequestQueue.js";
+import { MONARCH_TX_CACHE_TTL_MS, getScanCacheEntry, setScanCacheEntry, deleteScanCacheByPrefix, formatCacheAge } from "../utils/scanCache.js";
 
 const GRAPHQL_URL = "https://api.monarch.com/graphql";
 const MAX_TRANSACTIONS_TO_SCAN = 2000;
@@ -777,6 +778,7 @@ export class MonarchClient {
     });
     this._throwIfMutationErrors(res?.setTransactionTags, "setTransactionTags");
     this._txWindowCache.clear();
+    deleteScanCacheByPrefix("monarch:");
     return resolvedIds;
   }
 
@@ -856,6 +858,8 @@ export class MonarchClient {
     ignoredTxIds = null,
     onProgress = null,
     signal = null,
+    forceRefresh = false,
+    cache = null,
   } = {}) {
     const browserAPI = globalThis.browser || globalThis.chrome;
     this.lastFetchTruncated = false;
@@ -888,7 +892,16 @@ export class MonarchClient {
 
     const searchRoots = computeMinimalSearchRoots(merchantPatterns);
     const cacheKey = `${startDate}:${endDate}:${maxTransactions}:${searchRoots.join("|")}`;
-    const cachedWin = this._txWindowCache.get(cacheKey);
+    const persistentKey = `monarch:${cacheKey}`;
+    let cachedWin = !forceRefresh ? this._txWindowCache.get(cacheKey) : null;
+    if (!cachedWin && !forceRefresh) {
+      const idbHit = await getScanCacheEntry(persistentKey, { maxAgeMs: MONARCH_TX_CACHE_TTL_MS, cache });
+      if (idbHit?.data && Array.isArray(idbHit.data.rows)) {
+        cachedWin = idbHit.data;
+        this._txWindowCache.set(cacheKey, cachedWin);
+        onProgress?.(`Monarch: cached ${cachedWin.rows.length} transaction(s) (${formatCacheAge(idbHit.ageMs)}, 0 GraphQL calls).`);
+      }
+    }
     let allResults = cachedWin ? cachedWin.rows : null;
     let truncated = cachedWin ? cachedWin.truncated : false;
 
@@ -948,6 +961,7 @@ export class MonarchClient {
 
     if (!cachedWin && Array.isArray(allResults)) {
       this._txWindowCache.set(cacheKey, { rows: allResults, truncated });
+      await setScanCacheEntry(persistentKey, { rows: allResults, truncated }, { cache });
     }
     this.lastFetchMeta = { fetched: Array.isArray(allResults) ? allResults.length : 0, cap: maxTransactions, truncated, startDate, endDate };
     onProgress?.(`Monarch: fetched ${this.lastFetchMeta.fetched} transaction(s) in window.`);
@@ -1011,6 +1025,7 @@ export class MonarchClient {
 
   async _mutateUpdateTransaction(input, finalCategoryId = null) {
     this._txWindowCache.clear();
+    deleteScanCacheByPrefix("monarch:");
     try {
       return await this._gql(UPDATE_TRANSACTION_MUTATION, { input });
     } catch (err) {
@@ -1077,6 +1092,7 @@ export class MonarchClient {
    */
   async splitTransaction({ transactionId, splits }) {
     this._txWindowCache.clear();
+    deleteScanCacheByPrefix("monarch:");
     const result = await this._gql(UPDATE_TRANSACTION_SPLIT_MUTATION, { input: { transactionId, splitData: splits } });
     this._throwIfMutationErrors(result?.updateTransactionSplit, "updateTransactionSplit");
     return result?.updateTransactionSplit?.transaction;

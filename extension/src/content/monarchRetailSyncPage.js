@@ -1516,7 +1516,7 @@
     return hydrateInFlight;
   }
 
-  async function runInPageScan() {
+  async function runInPageScan({ forceRefresh = false } = {}) {
     if (state.scanning || state.applying) return;
     if (!state.hydrated) {
       const loadedFromStorage = await readStoredScanSettings();
@@ -1540,6 +1540,7 @@
       toleranceDays: state.settings.toleranceDays,
       splitMode: state.settings.splitMode,
       customTag: state.settings.customTag,
+      forceRefresh: Boolean(forceRefresh),
     });
 
     state.scanning = false;
@@ -2243,7 +2244,8 @@
     scanBtn.className = "mw-rs-scan-btn";
     scanBtn.disabled = state.scanning || state.applying;
     scanBtn.textContent = state.scanning ? "Scanning…" : "Scan receipts";
-    scanBtn.addEventListener("click", () => runInPageScan());
+    scanBtn.title = "Uses cached retailer receipts and Monarch pages (Shift+click for full refresh).";
+    scanBtn.addEventListener("click", (e) => runInPageScan({ forceRefresh: Boolean(e?.shiftKey) }));
     actionsGroup.appendChild(scanBtn);
 
     if (state.scanning) {

@@ -621,7 +621,12 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     }
 
     try {
-      const rawState = await runBackgroundScan({ lookbackDays, tolerance, toleranceDays });
+      const rawState = await runBackgroundScan({
+        lookbackDays,
+        tolerance,
+        toleranceDays,
+        forceRefresh: Boolean(message.forceRefresh),
+      });
       if (rawState?.cancelled) {
         return { ok: true, cancelled: true };
       }

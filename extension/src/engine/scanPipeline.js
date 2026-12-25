@@ -81,6 +81,7 @@ export async function runReconciliationScan({
   signal = null,
   authedPlatforms = null,
   onUntaggedCount = null,
+  forceRefresh = false,
 } = {}) {
   throwIfAborted(signal);
   const safeWindowDays = Math.max(0, Math.min(60, Number.isFinite(Number(toleranceDays)) ? Math.round(Number(toleranceDays)) : 14));
@@ -90,7 +91,7 @@ export async function runReconciliationScan({
   onProgress?.(
     `Pipeline: config — monarchWindow=${lookbackDays}d, receiptWindow=${receiptLookbackDays}d, tolerance=±$${Number(tolerance).toFixed(2)}, days=±${safeWindowDays}d.`
   );
-  const directReceipts = await registry.fetchAllReceipts({ lookbackDays: receiptLookbackDays, onProgress, signal });
+  const directReceipts = await registry.fetchAllReceipts({ lookbackDays: receiptLookbackDays, onProgress, signal, forceRefresh });
   throwIfAborted(signal);
 
   // Also ingest unmatched orders from Monarch's official Retail Sync extension + any pasted imports
@@ -137,6 +138,7 @@ export async function runReconciliationScan({
     merchantPatterns: patterns,
     onProgress,
     signal,
+    forceRefresh,
   });
   throwIfAborted(signal);
 

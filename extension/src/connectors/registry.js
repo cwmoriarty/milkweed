@@ -9,6 +9,57 @@ import { ShopAppConnector } from "./shopAppConnector.js";
 import { WalmartConnector } from "./walmartConnector.js";
 import { CostcoConnector } from "./costcoConnector.js";
 import { logDiag, throwIfAborted, isAbortError } from "../utils/diag.js";
+import { NormalizedReceipt } from "../engine/models.js";
+import {
+  RETAIL_FRESH_TTL_MS,
+  RETAIL_DELTA_MAX_AGE_MS,
+  RETAIL_DELTA_LOOKBACK_DAYS,
+  getScanCacheEntry,
+  setScanCacheEntry,
+  formatCacheAge,
+} from "../utils/scanCache.js";
+
+function serializeReceiptsForCache(list) {
+  return (list || []).map((r) => ({
+    sourcePlatform: r.sourcePlatform,
+    merchantName: r.merchantName,
+    orderId: r.orderId,
+    orderDate: r.orderDate instanceof Date && !isNaN(r.orderDate.getTime()) ? r.orderDate.toISOString() : r.orderDate || null,
+    totalAmount: r.totalAmount,
+    subtotal: r.subtotal,
+    tax: r.tax,
+    shipping: r.shipping,
+    tip: r.tip,
+    giftCardAmount: r.giftCardAmount,
+    netChargedAmount: r.netChargedAmount,
+    refundAmount: r.refundAmount,
+    cardLast4: r.cardLast4,
+    status: r.status,
+    isRefund: Boolean(r.isRefund),
+    isRefundOnly: Boolean(r.isRefundOnly),
+    orderUrl: r.orderUrl,
+    rawRef: r.rawRef,
+    paymentSwipes: r.paymentSwipes,
+    items: Array.isArray(r.items) ? r.items : Array.isArray(r.lineItems) ? r.lineItems : [],
+  }));
+}
+
+function hydrateCachedReceipts(list) {
+  return (list || []).map((r) => (r instanceof NormalizedReceipt ? r : new NormalizedReceipt(r)));
+}
+
+function mergeReceiptsByKey(olderList, newerList) {
+  const map = new Map();
+  for (const r of olderList || []) {
+    const key = `${r.sourcePlatform || ""}:${String(r.orderId || "").toLowerCase()}`;
+    if (key !== ":") map.set(key, r);
+  }
+  for (const r of newerList || []) {
+    const key = `${r.sourcePlatform || ""}:${String(r.orderId || "").toLowerCase()}`;
+    if (key !== ":") map.set(key, r);
+  }
+  return Array.from(map.values());
+}
 
 function getBrowserAPI() {
   return globalThis.browser || globalThis.chrome;
@@ -103,7 +154,7 @@ export class ConnectorRegistry {
   /**
    * Ingest recent receipts across all active connectors in parallel.
    */
-  async fetchAllReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
+  async fetchAllReceipts({ lookbackDays = 60, onProgress = null, signal = null, forceRefresh = false, cache = null }) {
     const active = await this.getActiveConnectors();
     onProgress?.(`Active retail connectors (${active.length}): ${active.map(c => c.displayName).join(", ") || "none"}`);
     const timeoutMs =
@@ -112,13 +163,44 @@ export class ConnectorRegistry {
         : lookbackDays > 365
           ? 180_000
           : 90_000;
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - lookbackDays);
 
     const results = await Promise.allSettled(
       active.map(async c => {
         const startedAt = Date.now();
+        const cacheKey = `receipts:${c.id}`;
+        const cached = !forceRefresh
+          ? await getScanCacheEntry(cacheKey, { maxAgeMs: RETAIL_DELTA_MAX_AGE_MS, cache })
+          : null;
+        const cachedCoversWindow =
+          cached?.data &&
+          Array.isArray(cached.data.receipts) &&
+          Number(cached.data.lookbackDays || 0) >= lookbackDays;
+
+        // Tier 1: Fresh full cache hit -> 0 network requests
+        if (cachedCoversWindow && cached.ageMs < RETAIL_FRESH_TTL_MS) {
+          const allHydrated = hydrateCachedReceipts(cached.data.receipts);
+          const inWindow = allHydrated.filter((r) => !r.orderDate || r.orderDate >= cutoff);
+          onProgress?.(
+            `${c.displayName}: cached ${inWindow.length} receipt(s) (${formatCacheAge(cached.ageMs)}, 0 network calls).`
+          );
+          c.lastFetchWarnings = [];
+          return inWindow;
+        }
+
         const hasPerm = typeof c.hasPermissions === "function" ? await c.hasPermissions() : true;
+        const useDelta =
+          cachedCoversWindow &&
+          lookbackDays > 90 &&
+          cached.data.receipts.length > 0 &&
+          lookbackDays > RETAIL_DELTA_LOOKBACK_DAYS;
+        const effectiveLookback = useDelta ? RETAIL_DELTA_LOOKBACK_DAYS : lookbackDays;
+
         onProgress?.(
-          `${c.displayName}: starting receipt fetch (${lookbackDays}d lookback, hostPermission=${hasPerm})...`
+          useDelta
+            ? `${c.displayName}: delta sync (${effectiveLookback}d over ${cached.data.receipts.length} cached receipt(s) from ${formatCacheAge(cached.ageMs)})...`
+            : `${c.displayName}: starting receipt fetch (${effectiveLookback}d lookback, hostPermission=${hasPerm})...`
         );
         throwIfAborted(signal);
         const childAbort = new AbortController();
@@ -127,9 +209,11 @@ export class ConnectorRegistry {
         let timer = null;
         try {
           const fetchPromise = c.fetchRecentReceipts({
-            lookbackDays,
+            lookbackDays: effectiveLookback,
             onProgress,
             signal: signal || childAbort.signal,
+            forceRefresh,
+            cache,
           });
           const timeoutPromise = new Promise((_, reject) => {
             timer = setTimeout(() => {
@@ -140,11 +224,38 @@ export class ConnectorRegistry {
             }, timeoutMs);
             timer?.unref?.();
           });
-          const list = await Promise.race([fetchPromise, timeoutPromise]);
+          const freshList = await Promise.race([fetchPromise, timeoutPromise]);
+          const hasWarnings = Array.isArray(c.lastFetchWarnings) && c.lastFetchWarnings.length > 0;
           const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
-          const count = Array.isArray(list) ? list.length : 0;
+
+          if (useDelta) {
+            const olderHydrated = hydrateCachedReceipts(cached.data.receipts);
+            const mergedAll = mergeReceiptsByKey(olderHydrated, freshList);
+            if (!hasWarnings && !signal?.aborted) {
+              await setScanCacheEntry(
+                cacheKey,
+                { lookbackDays: Math.max(Number(cached.data.lookbackDays || 0), lookbackDays), receipts: serializeReceiptsForCache(mergedAll) },
+                { cache }
+              );
+            }
+            const inWindow = mergedAll.filter((r) => !r.orderDate || r.orderDate >= cutoff);
+            onProgress?.(
+              `${c.displayName}: finished delta (${freshList.length} fresh, ${inWindow.length} total in window, ${elapsedSec}s).`
+            );
+            return inWindow;
+          }
+
+          const count = Array.isArray(freshList) ? freshList.length : 0;
+          // Only cache healthy non-empty scans so transient blocks never freeze a 0-receipt result.
+          if (count > 0 && !hasWarnings && !signal?.aborted) {
+            await setScanCacheEntry(
+              cacheKey,
+              { lookbackDays, receipts: serializeReceiptsForCache(freshList) },
+              { cache }
+            );
+          }
           onProgress?.(`${c.displayName}: finished (${count} receipt(s) in window, ${elapsedSec}s).`);
-          return list;
+          return freshList;
         } finally {
           if (timer) clearTimeout(timer);
           signal?.removeEventListener?.("abort", onParentAbort);

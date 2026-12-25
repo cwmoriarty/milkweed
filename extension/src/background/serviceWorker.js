@@ -357,6 +357,7 @@ browserAPI?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
         lookbackDays: safeLookbackDays,
         tolerance: safeTolerance,
         toleranceDays: safeToleranceDays,
+        forceRefresh: Boolean(message.forceRefresh),
       })
         .then(state => ({ ok: true, state }))
         .catch(err => ({
@@ -410,7 +411,7 @@ async function saveScanStateSafely(state, expectedGen = null) {
   }
 }
 
-export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, toleranceDays = 14 } = {}) {
+export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, toleranceDays = 14, forceRefresh = false } = {}) {
   if (activeScanPromise) {
     return activeScanPromise;
   }
@@ -510,6 +511,7 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, t
         signal: abortController.signal,
         authedPlatforms: await getRecentAuthedPlatforms(),
         onUntaggedCount: count => setBadge(count, safeLookback),
+        forceRefresh: Boolean(forceRefresh),
       });
       if (myGen !== activeScanGeneration) return { cancelled: true };
 

@@ -9,6 +9,7 @@ import { AmazonClient } from "../clients/amazonClient.js";
 import { NormalizedReceipt, NormalizedItem } from "../engine/models.js";
 import { logDiag, throwIfAborted } from "../utils/diag.js";
 import { cacheConnectorEmail, getCachedConnectorEmail } from "../utils/accountEmail.js";
+import { AMAZON_INVOICE_TTL_MS, getScanCacheEntry, setScanCacheEntry } from "../utils/scanCache.js";
 
 export class AmazonConnector extends BaseConnector {
   constructor() {
@@ -82,15 +83,15 @@ export class AmazonConnector extends BaseConnector {
     }
   }
 
-  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
+  async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null, forceRefresh = false, cache = null }) {
     try {
-      return await this._fetchRecentReceiptsInner({ lookbackDays, onProgress, signal });
+      return await this._fetchRecentReceiptsInner({ lookbackDays, onProgress, signal, forceRefresh, cache });
     } finally {
       await this.client.cleanupAutoProxyTab?.();
     }
   }
 
-  async _fetchRecentReceiptsInner({ lookbackDays = 60, onProgress = null, signal = null }) {
+  async _fetchRecentReceiptsInner({ lookbackDays = 60, onProgress = null, signal = null, forceRefresh = false, cache = null }) {
     this.lastFetchWarnings = [];
     const [ordersRes, paymentsRes] = await Promise.allSettled([
       this.client.fetchRecentOrders({ lookbackDays, onProgress, signal }),
@@ -211,11 +212,31 @@ export class AmazonConnector extends BaseConnector {
 
     const invoiceByOrderId = new Map();
     if (needsInvoice.length > 0) {
-      onProgress?.(`Amazon: loading itemized invoice prices for ${needsInvoice.length} multi-item order(s) (cap=${invoiceCap})...`);
+      let cachedInvHits = 0;
+      const toFetch = [];
+      for (const ord of needsInvoice) {
+        if (!forceRefresh) {
+          const hit = await getScanCacheEntry(`amz_inv:${ord.orderId}`, { maxAgeMs: AMAZON_INVOICE_TTL_MS, cache });
+          if (hit?.data) {
+            cachedInvHits += 1;
+            invoiceByOrderId.set(ord.orderId, hit.data);
+            if (!chargesByOrderId.has(ord.orderId) && Array.isArray(hit.data.swipes) && hit.data.swipes.length > 0) {
+              chargesByOrderId.set(ord.orderId, hit.data.swipes);
+            }
+            continue;
+          }
+        }
+        toFetch.push(ord);
+      }
+      if (cachedInvHits > 0) {
+        onProgress?.(`Amazon: reused ${cachedInvHits} cached invoice(s); fetching ${toFetch.length} new...`);
+      } else {
+        onProgress?.(`Amazon: loading itemized invoice prices for ${toFetch.length} multi-item order(s) (cap=${invoiceCap})...`);
+      }
       const concurrency = 6;
-      for (let i = 0; i < needsInvoice.length; i += concurrency) {
+      for (let i = 0; i < toFetch.length; i += concurrency) {
         throwIfAborted(signal);
-        const batch = needsInvoice.slice(i, i + concurrency);
+        const batch = toFetch.slice(i, i + concurrency);
         await Promise.all(
           batch.map(async (ord) => {
             try {
@@ -224,6 +245,9 @@ export class AmazonConnector extends BaseConnector {
                 invoiceByOrderId.set(ord.orderId, inv);
                 if (!chargesByOrderId.has(ord.orderId) && Array.isArray(inv.swipes) && inv.swipes.length > 0) {
                   chargesByOrderId.set(ord.orderId, inv.swipes);
+                }
+                if (inv.totalAmount != null || inv.items?.length > 0 || inv.swipes?.length > 0) {
+                  await setScanCacheEntry(`amz_inv:${ord.orderId}`, inv, { cache });
                 }
               }
             } catch (e) { logDiag("amazonConnector:144", e); }
