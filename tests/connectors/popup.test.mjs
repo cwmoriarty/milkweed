@@ -546,7 +546,7 @@ test("Receipt / Order column & Amazon card scraping: preserves scraped orderUrl 
     );
 
     const rowTr = tbody.childNodes[0];
-    const [, tdCharge, tdOrder, tdDetails, ,] = rowTr.childNodes;
+    const [, tdCharge, tdOrder, tdDiff, tdDetails, ,] = rowTr.childNodes;
 
     // Col 2 (Monarch Charge): linked price + MM-DD date, no "Monarch ↗" or YYYY-
     assert.equal(tdCharge.childNodes[0].childNodes[0].tagName, "A");
@@ -563,7 +563,11 @@ test("Receipt / Order column & Amazon card scraping: preserves scraped orderUrl 
     assert.equal(tdOrder.childNodes[0].textContent, "$9.54");
     assert.equal(tdOrder.childNodes[1].textContent, "11-30");
 
-    // Col 4 (Details): store link "Amazon ↗", breakdown ($8.98 + $0.56 tax), hides orderId, numbered <ol>, no count
+    // Col 4 (Diff): signed price delta over signed date delta
+    assert.equal(tdDiff.childNodes[0].textContent, "+$0.01");
+    assert.equal(tdDiff.childNodes[1].textContent, "+2d");
+
+    // Col 5 (Details): store link "Amazon ↗", breakdown ($8.98 + $0.56 tax), hides orderId, numbered <ol>, no count
     const headerLine = tdDetails.childNodes[0];
     assert.match(headerLine.textContent, /Amazon ↗/);
     assert.match(headerLine.textContent, /\(\$8\.98 \+ \$0\.56 tax\)/);
@@ -1187,8 +1191,10 @@ test("renderMatchesRows: distinguishes Exact Match from Variance (±$X.XX) toolt
     );
 
     const rowTr = tbody.childNodes[0];
-    const [tdCheck, , , , tdStatus] = rowTr.childNodes;
+    const [tdCheck, , , tdDiff, , tdStatus] = rowTr.childNodes;
     assert.equal(tdCheck.childNodes[0].checked, false, "Risky cent-variance match must be unchecked by default");
+    assert.equal(tdDiff.childNodes[0].textContent, "-$0.04");
+    assert.equal(tdDiff.childNodes[1].textContent, "+13d");
     const statusBtn = tdStatus.childNodes[0];
     assert.equal(statusBtn.tagName, "BUTTON");
     assert.equal(statusBtn.textContent, "Variance (±$0.04)?");

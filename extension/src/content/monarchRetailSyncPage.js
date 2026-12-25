@@ -151,6 +151,20 @@
     return `$${Number(val || 0).toFixed(2)}`;
   }
 
+  function parseUtcDayMs(dateOrIso) {
+    if (!dateOrIso) return null;
+    const iso =
+      dateOrIso instanceof Date
+        ? !isNaN(dateOrIso.getTime())
+          ? dateOrIso.toISOString().split("T")[0]
+          : ""
+        : String(dateOrIso).split("T")[0];
+    const m = /^(\d{4})-(\d{2}-\d{2})$/.exec(iso);
+    if (!m) return null;
+    const [mo, da] = m[2].split("-");
+    return Date.UTC(Number(m[1]), Number(mo) - 1, Number(da));
+  }
+
   function formatMonthDay(dateOrIso) {
     if (!dateOrIso) return "";
     const iso = String(dateOrIso).split("T")[0];
@@ -776,9 +790,10 @@
         font-size: 12.5px;
         --label-2: "Monarch Charge";
         --label-3: "Receipt / Order";
-        --label-4: "Details";
-        --label-5: "Match type";
-        --label-6: "Category";
+        --label-4: "Diff";
+        --label-5: "Details";
+        --label-6: "Match type";
+        --label-7: "Category";
       }
       .mw-rs-table thead {
         position: sticky;
@@ -813,10 +828,38 @@
         inline-size: 1%;
         min-inline-size: 102px;
       }
+      .mw-rs-th-diff {
+        text-align: end !important;
+        inline-size: 1%;
+        min-inline-size: 68px;
+      }
       .mw-rs-th-cmp-end,
-      .mw-rs-order-cmp-cell {
+      .mw-rs-diff-cell {
         border-inline-end: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
         padding-inline-end: 14px;
+      }
+      .mw-rs-diff-cell {
+        text-align: end;
+        white-space: nowrap;
+      }
+      .mw-rs-diff-amount {
+        font-weight: 600;
+        line-height: 1.35;
+      }
+      .mw-rs-diff-days {
+        font-size: 11.5px;
+        line-height: 1.35;
+        color: var(--mw-rs-muted, #62615d);
+        margin-block-start: 2px;
+      }
+      .mw-rs-diff-amount.is-exact,
+      .mw-rs-diff-days.is-exact {
+        color: var(--mw-rs-accent-text, #2d6a4f);
+      }
+      .mw-rs-diff-amount.is-warn,
+      .mw-rs-diff-days.is-warn {
+        color: var(--mw-rs-warn-text, #b45309);
+        font-weight: 650;
       }
       .mw-rs-charge-cell,
       .mw-rs-order-cmp-cell {
@@ -1067,6 +1110,11 @@
         }
         .mw-rs-table td:nth-child(6)::before {
           content: var(--label-6) ": ";
+          font-weight: 600;
+          color: var(--mw-rs-muted, #62615d);
+        }
+        .mw-rs-table td:nth-child(7)::before {
+          content: var(--label-7) ": ";
           font-weight: 600;
           color: var(--mw-rs-muted, #62615d);
         }
@@ -1785,7 +1833,7 @@
 
   function buildInlineSplitDrawerTd(match, index) {
     const td = document.createElement("td");
-    td.colSpan = 6;
+    td.colSpan = 7;
     td.style.padding = "0";
 
     const box = document.createElement("div");
@@ -2647,11 +2695,11 @@
       thCheck.appendChild(selectAllCb);
       headTr.appendChild(thCheck);
 
-      for (const colTitle of ["Monarch Charge", "Receipt / Order", "Details", "Match type", "Category"]) {
+      for (const colTitle of ["Monarch Charge", "Receipt / Order", "Diff", "Details", "Match type", "Category"]) {
         const th = document.createElement("th");
         th.setAttribute("scope", "col");
-        if (colTitle === "Monarch Charge") th.className = "mw-rs-th-cmp";
-        else if (colTitle === "Receipt / Order") th.className = "mw-rs-th-cmp mw-rs-th-cmp-end";
+        if (colTitle === "Monarch Charge" || colTitle === "Receipt / Order") th.className = "mw-rs-th-cmp";
+        else if (colTitle === "Diff") th.className = "mw-rs-th-diff mw-rs-th-cmp-end";
         th.textContent = colTitle;
         headTr.appendChild(th);
       }
@@ -2737,7 +2785,67 @@
           tdOrder.appendChild(dDiv);
         }
 
-        // Col 4: Details (store link, tax/tip/gift breakdown, account, numbered items, Splits & note)
+        // Col 4: Diff (price delta over date delta so exact vs near matches scan vertically)
+        const tdDiff = document.createElement("td");
+        tdDiff.className = "mw-rs-diff-cell tabular";
+        const txList = Array.isArray(match.transactions) ? match.transactions : [];
+        const txTotalSum = txList.reduce((s, t) => s + Math.abs(Number(t?.amount ?? t?.absAmount ?? 0) || 0), 0);
+        const hasMatchedRef = match.matchedAmount !== null && match.matchedAmount !== undefined && Number.isFinite(Number(match.matchedAmount));
+        const refTotal = hasMatchedRef ? Number(match.matchedAmount) : grand;
+        const priceDiff = refTotal !== null && refTotal !== undefined && txList.length > 0
+          ? Math.round((txTotalSum - Number(refTotal)) * 100) / 100
+          : null;
+        const orderDayMs = parseUtcDayMs(order.orderDate);
+        let dateDiffDays = null;
+        if (orderDayMs !== null && txList.length > 0) {
+          let best = null;
+          for (const t of txList) {
+            const txMs = parseUtcDayMs(t?.date);
+            if (txMs === null) continue;
+            const d = Math.round((txMs - orderDayMs) / 86_400_000);
+            if (best === null || Math.abs(d) < Math.abs(best)) best = d;
+          }
+          dateDiffDays = best;
+        }
+        const diffTips = [];
+        const pDiffDiv = document.createElement("div");
+        pDiffDiv.className = "mw-rs-diff-amount";
+        if (priceDiff === null) {
+          pDiffDiv.textContent = "—";
+        } else if (Math.abs(priceDiff) < 0.005) {
+          pDiffDiv.className = "mw-rs-diff-amount is-exact";
+          pDiffDiv.textContent = "$0.00";
+          diffTips.push(`Exact amount match (${formatMoney(txTotalSum)} vs ${formatMoney(refTotal)})`);
+        } else {
+          const sign = priceDiff > 0 ? "+" : "-";
+          pDiffDiv.className = "mw-rs-diff-amount is-warn";
+          pDiffDiv.textContent = `${sign}${formatMoney(Math.abs(priceDiff))}`;
+          diffTips.push(`Monarch ${formatMoney(txTotalSum)} vs receipt ${formatMoney(refTotal)} (${sign}${formatMoney(Math.abs(priceDiff))})`);
+        }
+        tdDiff.appendChild(pDiffDiv);
+
+        const dDiffDiv = document.createElement("div");
+        dDiffDiv.className = "mw-rs-diff-days";
+        if (dateDiffDays === null) {
+          dDiffDiv.textContent = "—";
+        } else if (dateDiffDays === 0) {
+          dDiffDiv.className = "mw-rs-diff-days is-exact";
+          dDiffDiv.textContent = "0d";
+          diffTips.push("Same day");
+        } else {
+          const sign = dateDiffDays > 0 ? "+" : "";
+          if (Math.abs(dateDiffDays) > 7) dDiffDiv.className = "mw-rs-diff-days is-warn";
+          dDiffDiv.textContent = `${sign}${dateDiffDays}d`;
+          diffTips.push(
+            dateDiffDays > 0
+              ? `Posted ${dateDiffDays} ${dateDiffDays === 1 ? "day" : "days"} after order`
+              : `Posted ${Math.abs(dateDiffDays)} ${Math.abs(dateDiffDays) === 1 ? "day" : "days"} before order`
+          );
+        }
+        tdDiff.appendChild(dDiffDiv);
+        if (diffTips.length > 0) tdDiff.title = diffTips.join(" · ");
+
+        // Col 5: Details (store link, tax/tip/gift breakdown, account, numbered items, Splits & note)
         const tdDetails = document.createElement("td");
         tdDetails.className = "mw-rs-details-cell";
         const headLine = document.createElement("div");
@@ -2884,7 +2992,7 @@
         });
         tdCat.appendChild(catSel);
 
-        tr.append(tdCheck, tdCharge, tdOrder, tdDetails, tdStatus, tdCat);
+        tr.append(tdCheck, tdCharge, tdOrder, tdDiff, tdDetails, tdStatus, tdCat);
         tbody.appendChild(tr);
 
         if (drawerOpen) {

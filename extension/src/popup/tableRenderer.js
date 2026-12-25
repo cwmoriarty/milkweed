@@ -52,7 +52,7 @@ export function populateMatchDrawer(drawerTr, match, index, ctx) {
   });
 
   const td = document.createElement("td");
-  td.colSpan = 6;
+  td.colSpan = 7;
   td.style.padding = "0";
 
   const drawerDiv = document.createElement("div");
@@ -175,6 +175,43 @@ export function populateMatchDrawer(drawerTr, match, index, ctx) {
 
 function formatMoney(val) {
   return `$${Number(val || 0).toFixed(2)}`;
+}
+
+function parseUtcDayMs(dateOrIso) {
+  if (!dateOrIso) return null;
+  const iso =
+    dateOrIso instanceof Date
+      ? !isNaN(dateOrIso.getTime())
+        ? dateOrIso.toISOString().split("T")[0]
+        : ""
+      : String(dateOrIso).split("T")[0];
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!m) return null;
+  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+}
+
+function computeMatchDiffMetrics(match, order, grandTotal) {
+  const txs = Array.isArray(match?.transactions) ? match.transactions : [];
+  const txTotal = txs.reduce((s, t) => s + Math.abs(Number(t?.absAmount ?? t?.amount ?? 0) || 0), 0);
+  const hasMatchedRef = match?.matchedAmount !== null && match?.matchedAmount !== undefined && Number.isFinite(Number(match.matchedAmount));
+  const refTotal = hasMatchedRef ? Number(match.matchedAmount) : grandTotal;
+  const priceDiff = refTotal !== null && refTotal !== undefined && txs.length > 0
+    ? Math.round((txTotal - Number(refTotal)) * 100) / 100
+    : null;
+
+  const orderDayMs = parseUtcDayMs(order?.orderDate);
+  let dateDiffDays = null;
+  if (orderDayMs !== null && txs.length > 0) {
+    let best = null;
+    for (const t of txs) {
+      const txMs = parseUtcDayMs(t?.date);
+      if (txMs === null) continue;
+      const d = Math.round((txMs - orderDayMs) / 86_400_000);
+      if (best === null || Math.abs(d) < Math.abs(best)) best = d;
+    }
+    dateDiffDays = best;
+  }
+  return { txTotal, refTotal, priceDiff, dateDiffDays };
 }
 
 function formatMonthDay(dateOrIso) {
@@ -494,7 +531,49 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       tdOrder.appendChild(gtDate);
     }
 
-    // Col 4: Details (store badge link, tax/tip/gift breakdown, masked card, numbered items, Splits & note)
+    // Col 4: Diff (price delta over date delta so exact vs near matches scan vertically)
+    const tdDiff = document.createElement("td");
+    tdDiff.className = "tabular diff-cell";
+    const { txTotal, refTotal, priceDiff, dateDiffDays } = computeMatchDiffMetrics(match, order, grandTotal);
+    const tipParts = [];
+    const priceDiffDiv = document.createElement("div");
+    priceDiffDiv.className = "diff-amount";
+    if (priceDiff === null) {
+      priceDiffDiv.textContent = "—";
+    } else if (Math.abs(priceDiff) < 0.005) {
+      priceDiffDiv.className = "diff-amount is-exact";
+      priceDiffDiv.textContent = "$0.00";
+      tipParts.push(`Exact amount match (${formatMoney(txTotal)} vs ${formatMoney(refTotal)})`);
+    } else {
+      const sign = priceDiff > 0 ? "+" : "-";
+      priceDiffDiv.className = "diff-amount is-warn";
+      priceDiffDiv.textContent = `${sign}${formatMoney(Math.abs(priceDiff))}`;
+      tipParts.push(`Monarch ${formatMoney(txTotal)} vs receipt ${formatMoney(refTotal)} (${sign}${formatMoney(Math.abs(priceDiff))})`);
+    }
+    tdDiff.appendChild(priceDiffDiv);
+
+    const dateDiffDiv = document.createElement("div");
+    dateDiffDiv.className = "diff-days";
+    if (dateDiffDays === null) {
+      dateDiffDiv.textContent = "—";
+    } else if (dateDiffDays === 0) {
+      dateDiffDiv.className = "diff-days is-exact";
+      dateDiffDiv.textContent = "0d";
+      tipParts.push("Same day");
+    } else {
+      const sign = dateDiffDays > 0 ? "+" : "";
+      if (Math.abs(dateDiffDays) > 7) dateDiffDiv.className = "diff-days is-warn";
+      dateDiffDiv.textContent = `${sign}${dateDiffDays}d`;
+      tipParts.push(
+        dateDiffDays > 0
+          ? `Posted ${dateDiffDays} ${dateDiffDays === 1 ? "day" : "days"} after order`
+          : `Posted ${Math.abs(dateDiffDays)} ${Math.abs(dateDiffDays) === 1 ? "day" : "days"} before order`
+      );
+    }
+    tdDiff.appendChild(dateDiffDiv);
+    if (tipParts.length > 0) tdDiff.title = tipParts.join(" · ");
+
+    // Col 5: Details (store badge link, tax/tip/gift breakdown, masked card, numbered items, Splits & note)
     const tdDetails = document.createElement("td");
     tdDetails.className = "order-cell details-cell";
 
@@ -663,7 +742,7 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
     catSel.dataset.matchIndex = String(index);
     tdCat.appendChild(catSel);
 
-    tr.append(tdCheck, tdCharge, tdOrder, tdDetails, tdStatus, tdCat);
+    tr.append(tdCheck, tdCharge, tdOrder, tdDiff, tdDetails, tdStatus, tdCat);
 
     // Empty lazy Line-Item Drawer Row (populated on first expand)
     const drawerTr = document.createElement("tr");

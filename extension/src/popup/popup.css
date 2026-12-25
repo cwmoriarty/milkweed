@@ -832,9 +832,10 @@ table {
   font-size: 13px;
   --label-2: "Monarch Charge";
   --label-3: "Receipt / Order";
-  --label-4: "Details";
-  --label-5: "Match type";
-  --label-6: "Category";
+  --label-4: "Diff";
+  --label-5: "Details";
+  --label-6: "Match type";
+  --label-7: "Category";
 }
 
 thead {
@@ -855,7 +856,8 @@ thead th {
 
 thead th.th-num,
 td.charge-cell,
-td.order-cmp-cell {
+td.order-cmp-cell,
+td.diff-cell {
   text-align: end;
 }
 
@@ -864,10 +866,47 @@ thead th.th-cmp {
   min-inline-size: 102px;
 }
 
+thead th.th-diff {
+  inline-size: 1%;
+  min-inline-size: 68px;
+}
+
 thead th.th-cmp-end,
-td.order-cmp-cell {
+td.diff-cell {
   border-inline-end: 1px solid var(--border);
   padding-inline-end: 14px;
+}
+
+.diff-amount {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+
+.diff-days {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  margin-block-start: 2px;
+}
+
+.diff-amount.is-exact,
+.diff-days.is-exact {
+  color: var(--accent);
+}
+
+.diff-amount.is-warn,
+.diff-days.is-warn {
+  color: #b45309;
+  font-weight: 650;
+}
+
+@media (prefers-color-scheme: dark) {
+  .diff-amount.is-warn,
+  .diff-days.is-warn {
+    color: #fbbf24;
+  }
 }
 
 td {
@@ -1500,6 +1539,10 @@ button.has-reason-tooltip:focus-visible {
 
   tbody tr:not(.drawer-row) td:nth-child(6)::before {
     content: var(--label-6);
+  }
+
+  tbody tr:not(.drawer-row) td:nth-child(7)::before {
+    content: var(--label-7);
   }
 
   .category-select {
