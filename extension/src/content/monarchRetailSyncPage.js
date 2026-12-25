@@ -314,6 +314,9 @@
       #${RETAIL_SYNC_BAR_ID} {
         display: flex;
         flex-direction: column;
+        flex-shrink: 0;
+        position: relative;
+        z-index: 2;
         gap: 12px;
         padding: 14px 16px;
         margin-block-end: 14px;
@@ -1922,17 +1925,19 @@
       document.querySelector('[data-external-id="retail-orders-content"]')?.parentElement ||
       document.querySelector('[data-external-id="retail-sync-banner"]')?.parentElement ||
       document.querySelector('[data-external-id="retail-sync-tab"]') ||
-      document.querySelector("main");
+      document.querySelector("main") ||
+      document.querySelector('[data-external-id="scroll"]') ||
+      document.querySelector('[class*="Scroll__Root"]');
     if (!hostContainer) return;
 
     const dark = isDarkTheme();
+    let bar = document.getElementById(RETAIL_SYNC_BAR_ID);
+    const firstNonBarChild = Array.from(hostContainer.children || []).find((c) => c !== bar) || null;
     const anchorBefore =
       hostContainer.querySelector?.('[data-external-id="retail-orders-content"]') ||
       hostContainer.querySelector?.('[data-external-id="retail-sync-banner"]') ||
-      hostContainer.firstElementChild ||
-      null;
+      firstNonBarChild;
 
-    let bar = document.getElementById(RETAIL_SYNC_BAR_ID);
     if (!bar) {
       bar = document.createElement("section");
       bar.id = RETAIL_SYNC_BAR_ID;
