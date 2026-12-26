@@ -6,6 +6,7 @@ import {
   setScanCacheEntry,
   getScanCacheEntry,
   RETAIL_FRESH_TTL_MS,
+  RETAIL_PARTIAL_FRESH_TTL_MS,
 } from "../extension/src/utils/scanCache.js";
 import { ConnectorRegistry } from "../extension/src/connectors/registry.js";
 import { AmazonConnector } from "../extension/src/connectors/amazonConnector.js";
@@ -74,11 +75,76 @@ test("ConnectorRegistry reuses fresh cache, runs 45d delta sync when stale, hono
   await registry.fetchAllReceipts({ lookbackDays: 365, forceRefresh: true, cache });
   assert.deepEqual(calls, [365, 45, 365]);
 
-  // 5. Empty or warned response never overwrites healthy cache
+  // 5. Empty response never overwrites healthy cache
   mockConnector.fetchRecentReceipts = async () => [];
   await registry.fetchAllReceipts({ lookbackDays: 365, forceRefresh: true, cache });
   const stillHealthy = await getScanCacheEntry("receipts:mockshop", { cache });
   assert.equal(stillHealthy.data.receipts.length, 1);
+});
+
+test("ConnectorRegistry caches non-empty partial/warned scans with shorter TTL without shrinking healthy caches", async () => {
+  const cache = createMemoryScanCache();
+  const registry = new ConnectorRegistry();
+  let calls = 0;
+
+  const partialConnector = {
+    id: "amzmock",
+    displayName: "Amazon Mock",
+    supportedMerchants: ["amazon"],
+    lastFetchWarnings: [],
+    hasPermissions: async () => true,
+    fetchRecentReceipts: async () => {
+      calls += 1;
+      partialConnector.lastFetchWarnings = ["Amazon: invoice enrichment capped"];
+      return [
+        new NormalizedReceipt({
+          sourcePlatform: "amazon",
+          merchantName: "Amazon",
+          orderId: "111-1111111-1111111",
+          orderDate: new Date(),
+          totalAmount: 29.99,
+        }),
+      ];
+    },
+  };
+  registry.connectors = new Map([["amzmock", partialConnector]]);
+  registry.getEnabledConnectorIds = async () => ["amzmock"];
+
+  // 1. Cold scan with warning still caches non-empty receipts with partial=true
+  const first = await registry.fetchAllReceipts({ lookbackDays: 60, cache });
+  assert.equal(calls, 1);
+  assert.equal(first.length, 1);
+  const cached = await getScanCacheEntry("receipts:amzmock", { cache });
+  assert.equal(cached.data.partial, true);
+  assert.equal(cached.data.receipts.length, 1);
+
+  // 2. Immediate repeat hits partial cache with 0 network calls!
+  const second = await registry.fetchAllReceipts({ lookbackDays: 60, cache });
+  assert.equal(calls, 1, "Immediate repeat scan must reuse partial cache instead of re-fetching");
+  assert.equal(second.length, 1);
+
+  // 3. Partial cache expires after RETAIL_PARTIAL_FRESH_TTL_MS (shorter than full TTL)
+  cache._map.get("receipts:amzmock").savedAt = Date.now() - (RETAIL_PARTIAL_FRESH_TTL_MS + 5_000);
+  await registry.fetchAllReceipts({ lookbackDays: 60, cache });
+  assert.equal(calls, 2);
+
+  // 4. Partial forceRefresh never shrinks an existing larger complete cache
+  await setScanCacheEntry(
+    "receipts:amzmock",
+    {
+      lookbackDays: 60,
+      partial: false,
+      receipts: [
+        { sourcePlatform: "amazon", merchantName: "Amazon", orderId: "ORD-A", orderDate: new Date().toISOString(), totalAmount: 10 },
+        { sourcePlatform: "amazon", merchantName: "Amazon", orderId: "ORD-B", orderDate: new Date().toISOString(), totalAmount: 20 },
+      ],
+    },
+    { cache }
+  );
+  await registry.fetchAllReceipts({ lookbackDays: 60, forceRefresh: true, cache });
+  const merged = await getScanCacheEntry("receipts:amzmock", { cache });
+  assert.equal(merged.data.receipts.length, 3, "Existing healthy orders must be preserved when merged with partial refresh");
+  assert.equal(merged.data.partial, false);
 });
 
 test("AmazonConnector reuses cached printable order invoices across scans", async () => {

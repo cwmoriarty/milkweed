@@ -574,6 +574,18 @@ test("monarchMilkweedPage.js uses no innerHTML, adds left Milkweed page, renders
   assert.equal(playBtn.getAttribute("aria-pressed"), null);
   playBtn.click();
   assert.equal(playBtn.textContent, "Play");
+  assert.ok(doc.getElementById("mw-lb-record-video"), "Record Video button must appear on Leaderboard");
+
+  // Switch back to Vendors tab and verify $ Spend + Log scale toggles update the SVG axis
+  doc.getElementById("mw-hub-tab-vendors").click();
+  const spendMetricBtn = doc.getElementById("mw-ven-metric-spend");
+  const logScaleBtn = doc.getElementById("mw-ven-scale-log");
+  assert.ok(spendMetricBtn && logScaleBtn, "Vendors chart must include $ Spend and Log scale toggles");
+  spendMetricBtn.click();
+  assert.equal(doc.getElementById("mw-ven-metric-spend").getAttribute("aria-pressed"), "true");
+  logScaleBtn.click();
+  assert.equal(doc.getElementById("mw-ven-scale-log").getAttribute("aria-pressed"), "true");
+  assert.match(doc.getElementById("mw-vendors-card").textContent, /Spend \(\$\) \(log\)/);
 
   // 4. Navigate back to /transactions -> clean teardown
   win.history.pushState({}, "", "/transactions");
@@ -676,4 +688,18 @@ test("vendorAnalytics handles unsorted transactions accurately and scopes totalT
   assert.equal(lb.startDate, "2026-01-10");
   assert.equal(lb.endDate, "2026-03-15");
   assert.ok(lb.frames.length >= 2);
+});
+
+test("vendorAnalytics excludes generic bank/card fee rows while keeping real coffee/retail merchants", () => {
+  const normalized = normalizeAnalyticsTransactions([
+    { id: "f1", date: "2026-02-01", amount: -1.5, merchant: { name: "Fee" }, category: { name: "Fees" } },
+    { id: "f2", date: "2026-02-02", amount: -3.0, merchant: { name: "Foreign Transaction Fee" }, category: { name: "Shopping" } },
+    { id: "c1", date: "2026-02-03", amount: -6.25, merchant: { name: "Coffee Shop" }, category: { name: "Coffee" } },
+  ]);
+  const timeline = buildVendorTimelineSeries(normalized, { bucketMode: "month" });
+  assert.deepEqual(
+    timeline.vendors.map((v) => v.name),
+    ["Coffee Shop"],
+    "Generic bank fees must be filtered out without affecting Coffee Shop"
+  );
 });

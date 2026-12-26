@@ -14,6 +14,7 @@ const STORE_NAME = "entries";
 const DB_VERSION = 1;
 
 export const RETAIL_FRESH_TTL_MS = 20 * 60 * 1000;
+export const RETAIL_PARTIAL_FRESH_TTL_MS = 8 * 60 * 1000;
 export const RETAIL_DELTA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const RETAIL_DELTA_LOOKBACK_DAYS = 45;
 export const MONARCH_TX_CACHE_TTL_MS = 10 * 60 * 1000;

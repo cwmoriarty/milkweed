@@ -26,6 +26,7 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-retail-sync-page-style";
+  const STYLE_VERSION = "3";
   const RECONCILED_ORDERS_KEY = "milkweed_reconciled_orders";
   const RETAIL_SYNC_BAR_ID = "milkweed-retail-sync-bar";
   const RETAIL_SYNC_ROW_ATTR = "data-milkweed-retail-row";
@@ -275,27 +276,33 @@
     el.style.setProperty("--mw-rs-accent-hover", dark ? "#8fd4b2" : "#23533d");
     el.style.setProperty("--mw-rs-accent-ink", dark ? "#0c1f17" : "#ffffff");
     el.style.setProperty("--mw-rs-accent-text", dark ? "#74c69d" : "#2d6a4f");
+    el.style.setProperty("--mw-rs-brass", dark ? "#d4a259" : "#9c6b27");
     el.style.setProperty("--mw-rs-focus", dark ? "#74c69d" : "#2d6a4f");
     el.style.setProperty("--mw-rs-soft-bg", dark ? "rgba(116, 198, 157, 0.14)" : "rgba(45, 106, 79, 0.11)");
     el.style.setProperty("--mw-rs-soft-hover", dark ? "rgba(116, 198, 157, 0.22)" : "rgba(45, 106, 79, 0.18)");
     el.style.setProperty("--mw-rs-soft-border", dark ? "rgba(116, 198, 157, 0.34)" : "rgba(45, 106, 79, 0.28)");
-    el.style.setProperty("--mw-rs-card-bg", dark ? "#1c1a18" : "#fdfbf7");
-    el.style.setProperty("--mw-rs-surface-2", dark ? "#161513" : "#f7f4ee");
-    el.style.setProperty("--mw-rs-header-bg", dark ? "#23201d" : "#efe9df");
-    el.style.setProperty("--mw-rs-border", dark ? "rgba(239, 233, 222, 0.12)" : "rgba(31, 27, 22, 0.14)");
-    el.style.setProperty("--mw-rs-btn-border", dark ? "rgba(239, 233, 222, 0.20)" : "rgba(31, 27, 22, 0.20)");
-    el.style.setProperty("--mw-rs-text", dark ? "#efe9de" : "#1f1b16");
-    el.style.setProperty("--mw-rs-muted", dark ? "#a69e92" : "#5e554a");
-    el.style.setProperty("--mw-rs-warn-bg", dark ? "rgba(212, 162, 89, 0.15)" : "rgba(156, 107, 39, 0.11)");
+    el.style.setProperty("--mw-rs-card-bg", dark ? "#1b1814" : "#fcf9f2");
+    el.style.setProperty("--mw-rs-surface-2", dark ? "#15120f" : "#f6f0e4");
+    el.style.setProperty("--mw-rs-header-bg", dark ? "#221e19" : "#efe8da");
+    el.style.setProperty("--mw-rs-border", dark ? "rgba(242, 236, 224, 0.14)" : "rgba(31, 27, 22, 0.16)");
+    el.style.setProperty("--mw-rs-btn-border", dark ? "rgba(242, 236, 224, 0.22)" : "rgba(31, 27, 22, 0.22)");
+    el.style.setProperty("--mw-rs-text", dark ? "#f2ece0" : "#1f1b16");
+    el.style.setProperty("--mw-rs-muted", dark ? "#a89f91" : "#5e554a");
+    el.style.setProperty("--mw-rs-warn-bg", dark ? "rgba(212, 162, 89, 0.16)" : "rgba(156, 107, 39, 0.12)");
     el.style.setProperty("--mw-rs-warn-text", dark ? "#d4a259" : "#9c6b27");
     el.style.setProperty("--mw-rs-err-bg", dark ? "rgba(239, 68, 68, 0.16)" : "rgba(185, 28, 28, 0.10)");
     el.style.setProperty("--mw-rs-err-text", dark ? "#fca5a5" : "#b91c1c");
   }
 
   function ensureStylesheet() {
-    if (document.getElementById(STYLE_ID)) return;
-    const style = document.createElement("style");
-    style.id = STYLE_ID;
+    let style = document.getElementById(STYLE_ID);
+    if (style && style.getAttribute("data-mw-style-ver") === STYLE_VERSION) return;
+    const isNew = !style;
+    if (!style) {
+      style = document.createElement("style");
+      style.id = STYLE_ID;
+    }
+    style.setAttribute("data-mw-style-ver", STYLE_VERSION);
     style.textContent = `
       html[data-milkweed-retail-sync-active="1"] [data-external-id="retail-sync-banner"] {
         display: none !important;
@@ -342,12 +349,12 @@
         position: relative;
         z-index: 2;
         gap: 12px;
-        padding: 14px 16px;
+        padding: 15px 18px;
         margin-block-end: 14px;
-        border-radius: 12px;
-        background: var(--mw-rs-card-bg, #ffffff);
-        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        color: var(--mw-rs-text, #191918);
+        border-radius: 4px;
+        background: var(--mw-rs-card-bg, #fcf9f2);
+        border: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+        color: var(--mw-rs-text, #1f1b16);
         box-sizing: border-box;
         font-size: 13px;
         line-height: 1.4;
@@ -362,32 +369,39 @@
       .mw-rs-pagenav {
         display: inline-flex;
         align-items: center;
-        gap: 4px;
+        gap: 2px;
         flex-wrap: wrap;
         align-self: flex-start;
-        padding: 3px;
-        border-radius: 10px;
-        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        background: var(--mw-rs-surface-2, #f7f7f5);
+        padding: 0;
+        border-radius: 0;
+        border: 0;
+        border-bottom: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+        background: transparent;
       }
       .mw-rs-pagenav a {
         display: inline-flex;
         align-items: center;
-        padding: 4px 10px;
-        border-radius: 7px;
-        font-size: 12px;
+        padding: 5px 12px 6px;
+        border-radius: 2px 2px 0 0;
+        border-bottom: 2px solid transparent;
+        margin-bottom: -1px;
+        font-family: Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+        font-size: 13px;
         font-weight: 500;
+        letter-spacing: 0.01em;
         text-decoration: none;
-        color: var(--mw-rs-muted, #62615d);
+        color: var(--mw-rs-muted, #5e554a);
         white-space: nowrap;
+        transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
       }
       .mw-rs-pagenav a:hover {
-        color: var(--mw-rs-text, #191918);
-        background: rgba(116, 198, 157, 0.14);
+        color: var(--mw-rs-text, #1f1b16);
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
       }
       .mw-rs-pagenav a[aria-current="page"] {
-        background: var(--mw-rs-accent-bg, #2d6a4f);
-        color: var(--mw-rs-accent-ink, #ffffff);
+        background: transparent;
+        color: var(--mw-rs-accent-text, #2d6a4f);
+        border-bottom-color: var(--mw-rs-accent-text, #2d6a4f);
         font-weight: 600;
       }
       .mw-rs-top-row {
@@ -507,10 +521,10 @@
       .mw-rs-manual-select {
         min-block-size: 30px;
         padding: 4px 8px;
-        border-radius: 7px;
-        border: 1px solid var(--mw-rs-btn-border, rgba(25, 25, 24, 0.18));
-        background: var(--mw-rs-surface-2, #f7f7f5);
-        color: var(--mw-rs-text, #191918);
+        border-radius: 3px;
+        border: 1px solid var(--mw-rs-btn-border, rgba(31, 27, 22, 0.22));
+        background: var(--mw-rs-surface-2, #f6f0e4);
+        color: var(--mw-rs-text, #1f1b16);
         font-family: inherit;
         font-size: 12.5px;
         cursor: pointer;
@@ -532,13 +546,13 @@
 
       .mw-rs-btn,
       .mw-rs-scan-btn {
-        min-block-size: 32px;
+        min-block-size: 31px;
         min-inline-size: 28px;
-        padding: 5px 12px;
-        border-radius: 8px;
-        border: 1px solid var(--mw-rs-btn-border, rgba(25, 25, 24, 0.18));
+        padding: 5px 11px;
+        border-radius: 3px;
+        border: 1px solid var(--mw-rs-btn-border, rgba(31, 27, 22, 0.22));
         background: transparent;
-        color: var(--mw-rs-text, #191918);
+        color: var(--mw-rs-text, #1f1b16);
         font-family: inherit;
         font-size: 12.5px;
         font-weight: 600;
@@ -662,10 +676,10 @@
         min-block-size: 24px;
         min-inline-size: 24px;
         padding: 2px 8px;
-        border-radius: 999px;
-        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        background: var(--mw-rs-card-bg, #ffffff);
-        color: var(--mw-rs-muted, #62615d);
+        border-radius: 3px;
+        border: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+        background: var(--mw-rs-card-bg, #fcf9f2);
+        color: var(--mw-rs-muted, #5e554a);
         font-family: inherit;
         font-size: 11.5px;
         font-weight: 500;
@@ -740,10 +754,10 @@
       .mw-rs-review-pill {
         min-block-size: 26px;
         padding: 3px 10px;
-        border-radius: 999px;
-        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        background: var(--mw-rs-surface-2, #f7f7f5);
-        color: var(--mw-rs-muted, #62615d);
+        border-radius: 3px;
+        border: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+        background: var(--mw-rs-surface-2, #f6f0e4);
+        color: var(--mw-rs-muted, #5e554a);
         font-family: inherit;
         font-size: 11.5px;
         font-weight: 500;
@@ -771,12 +785,12 @@
       .mw-rs-filter-input {
         flex: 1 1 220px;
         min-inline-size: 0;
-        min-block-size: 34px;
+        min-block-size: 33px;
         padding: 6px 11px;
-        border-radius: 8px;
-        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        background: var(--mw-rs-surface-2, #f7f7f5);
-        color: var(--mw-rs-text, #191918);
+        border-radius: 3px;
+        border: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+        background: var(--mw-rs-surface-2, #f6f0e4);
+        color: var(--mw-rs-text, #1f1b16);
         font-family: inherit;
         font-size: 12.5px;
         box-sizing: border-box;
@@ -851,14 +865,14 @@
         padding: 8px 10px;
       }
 
-      /* Responsive data table (modern-web-guidance: responsive-table) */
+      /* Responsive data table — vintage archival ledger columns */
       .mw-rs-table-wrapper {
         overflow: auto;
         max-inline-size: 100%;
         max-block-size: min(500px, 74vh);
         container-type: inline-size;
-        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        border-radius: 10px;
+        border: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+        border-radius: 3px;
       }
       .mw-rs-table {
         inline-size: 100%;
@@ -877,22 +891,24 @@
         position: sticky;
         inset-block-start: 0;
         z-index: 2;
-        background: var(--mw-rs-header-bg, #f2f3f0);
+        background: var(--mw-rs-header-bg, #efe8da);
       }
       .mw-rs-table th {
         text-align: left;
-        padding: 9px 10px;
-        font-size: 11.5px;
-        font-weight: 600;
-        color: var(--mw-rs-muted, #62615d);
-        border-block-end: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        background: var(--mw-rs-header-bg, #f2f3f0);
+        padding: 8px 10px;
+        font-size: 10.5px;
+        font-weight: 650;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--mw-rs-muted, #5e554a);
+        border-block-end: 2px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+        background: var(--mw-rs-header-bg, #efe8da);
         white-space: nowrap;
       }
       .mw-rs-table td {
         padding: 10px;
         vertical-align: top;
-        border-block-end: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        border-block-end: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.12));
       }
       .mw-rs-table tbody tr:last-child td {
         border-block-end: 0;
@@ -903,21 +919,26 @@
       }
       .mw-rs-th-cmp {
         text-align: end !important;
-        inline-size: 136px;
+        inline-size: 142px;
+        border-inline-end: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.12));
       }
       .mw-rs-th-diff {
         text-align: end !important;
         inline-size: 86px;
       }
       .mw-rs-table th:nth-child(6) {
-        inline-size: 118px;
+        inline-size: 122px;
       }
       .mw-rs-table th:nth-child(7) {
         inline-size: 176px;
       }
+      .mw-rs-charge-cell,
+      .mw-rs-order-cmp-cell {
+        border-inline-end: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.12));
+      }
       .mw-rs-th-cmp-end,
       .mw-rs-diff-cell {
-        border-inline-end: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        border-inline-end: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
         padding-inline-end: 14px;
       }
       .mw-rs-diff-cell {
@@ -1065,35 +1086,38 @@
       .mw-rs-tier-tag {
         display: inline-flex;
         align-items: center;
-        padding: 0;
-        border-radius: 6px;
-        font-size: 11.5px;
-        font-weight: 500;
+        padding: 2px 6px;
+        border-radius: 2px;
+        font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+        font-size: 10px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
         white-space: nowrap;
-        color: var(--mw-rs-muted, #62615d);
+        color: var(--mw-rs-muted, #5e554a);
         background: transparent;
-        border: 1px solid transparent;
+        border: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
       }
       .mw-rs-tier-tag.is-synced {
-        padding: 2px 7px;
+        padding: 2px 6px;
         background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
-        border-color: var(--mw-rs-soft-border, rgba(45, 106, 79, 0.28));
+        border-color: var(--mw-rs-soft-border, rgba(45, 106, 79, 0.34));
         color: var(--mw-rs-accent-text, #2d6a4f);
-        font-weight: 600;
+        font-weight: 700;
       }
       .mw-rs-tier-tag.is-warn {
-        padding: 2px 7px;
-        background: var(--mw-rs-warn-bg, rgba(217, 119, 6, 0.11));
-        border-color: transparent;
-        color: var(--mw-rs-warn-text, #b45309);
-        font-weight: 600;
+        padding: 2px 6px;
+        background: var(--mw-rs-warn-bg, rgba(156, 107, 39, 0.12));
+        border-color: var(--mw-rs-warn-text, #9c6b27);
+        color: var(--mw-rs-warn-text, #9c6b27);
+        font-weight: 700;
       }
       .mw-rs-tier-tag.is-failed {
-        padding: 2px 7px;
-        background: var(--mw-rs-err-bg, rgba(220, 38, 38, 0.10));
-        border-color: transparent;
+        padding: 2px 6px;
+        background: var(--mw-rs-err-bg, rgba(185, 28, 28, 0.10));
+        border-color: var(--mw-rs-err-text, #b91c1c);
         color: var(--mw-rs-err-text, #b91c1c);
-        font-weight: 600;
+        font-weight: 700;
       }
 
       .mw-rs-inline-drawer {
@@ -1330,7 +1354,255 @@
         outline-offset: 2px;
       }
     `;
-    (document.head || document.documentElement)?.appendChild?.(style);
+    if (isNew) {
+      (document.head || document.documentElement)?.appendChild?.(style);
+    }
+  }
+
+  function csvSafeCell(val) {
+    let s = String(val ?? "");
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+
+  function escapeHtmlText(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function triggerLedgerDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  function getFilteredMatchesForExport() {
+    const q = state.filterQuery.trim().toLowerCase();
+    return state.matches.filter((m) => {
+      if (!m) return false;
+      if (state.reviewFilter === "ready" && !isMatchReady(m)) return false;
+      if (state.reviewFilter === "review" && !isMatchReview(m)) return false;
+      if (state.reviewFilter === "synced" && !isMatchSynced(m)) return false;
+      if (q && !getMatchSearchText(m).includes(q)) return false;
+      return true;
+    });
+  }
+
+  function exportCpaItemizedCsv(matchesList) {
+    const list = Array.isArray(matchesList) && matchesList.length > 0 ? matchesList : state.matches;
+    if (!list.length) return;
+    const headers = [
+      "Monarch Date",
+      "Monarch Amount",
+      "Receipt Date",
+      "Receipt Total",
+      "Price Diff",
+      "Days Diff",
+      "Store",
+      "Order ID",
+      "Item #",
+      "Item Name",
+      "Qty",
+      "Unit Price",
+      "Line Total",
+      "Order Subtotal",
+      "Tax",
+      "Shipping",
+      "Tip",
+      "Gift Card Credit",
+      "Card",
+      "Category",
+      "Match Type",
+      "Status",
+      "Order URL",
+    ];
+    const lines = [headers.map(csvSafeCell).join(",")];
+    for (const m of list) {
+      const o = m.order || {};
+      const txs = Array.isArray(m.transactions) ? m.transactions : [];
+      const txDate = txs[0]?.date ? String(txs[0].date).slice(0, 10) : "";
+      const txSum = txs.reduce((s, t) => s + Math.abs(Number(t?.amount ?? t?.absAmount ?? 0) || 0), 0);
+      const orderDate = o.orderDate ? String(o.orderDate).slice(0, 10) : "";
+      const grand = resolveOrderGrandTotal(o);
+      const refTotal =
+        m.matchedAmount !== null && m.matchedAmount !== undefined && Number.isFinite(Number(m.matchedAmount))
+          ? Number(m.matchedAmount)
+          : grand;
+      const priceDiff = refTotal !== null && txs.length > 0 ? (txSum - refTotal).toFixed(2) : "";
+      const oMs = parseUtcDayMs(orderDate);
+      const tMs = parseUtcDayMs(txDate);
+      const daysDiff = oMs !== null && tMs !== null ? String(Math.round((tMs - oMs) / 86_400_000)) : "";
+      const status = isMatchSynced(m) ? (m.syncState === "split" ? "Split" : "Synced") : m.syncState === "failed" ? "Failed" : "Pending";
+      const realItems = (o.items || []).filter((it) => !isSyntheticOrderStubItem(it, o));
+      const rowsToEmit = realItems.length > 0 ? realItems : [{ name: o.merchantName || "Order", quantity: 1, unitPrice: grand }];
+      rowsToEmit.forEach((it, idx) => {
+        const qty = Math.max(1, Number(it?.quantity) || 1);
+        const uVal = it?.unitPrice ?? it?.price;
+        const unitStr = uVal !== null && uVal !== undefined && Number.isFinite(Number(uVal)) ? Number(uVal).toFixed(2) : "";
+        const lineStr = unitStr ? (Number(uVal) * qty).toFixed(2) : "";
+        const catName =
+          (Array.isArray(m.itemCategories) && m.itemCategories[idx]) ||
+          m.selectedCategoryName ||
+          m.categoryId ||
+          "";
+        lines.push(
+          [
+            txDate,
+            txs.length > 0 ? txSum.toFixed(2) : "",
+            orderDate,
+            grand !== null ? grand.toFixed(2) : "",
+            priceDiff,
+            daysDiff,
+            o.merchantName || "",
+            o.orderId || "",
+            realItems.length > 0 ? idx + 1 : "",
+            it?.name || it?.title || "",
+            qty,
+            unitStr,
+            lineStr,
+            o.subtotal != null ? Number(o.subtotal).toFixed(2) : "",
+            o.tax != null ? Number(o.tax).toFixed(2) : "",
+            o.shipping != null ? Number(o.shipping).toFixed(2) : "",
+            o.tip != null ? Number(o.tip).toFixed(2) : "",
+            o.giftCardAmount != null ? Number(o.giftCardAmount).toFixed(2) : "",
+            o.paymentMethod || txs[0]?.accountName || "",
+            catName,
+            m.tier || "Direct Match",
+            status,
+            safeHttpUrl(o.orderUrl),
+          ]
+            .map(csvSafeCell)
+            .join(",")
+        );
+      });
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    triggerLedgerDownload(blob, `milkweed-ledger-${today}.csv`);
+  }
+
+  function printReconciliationLedger(matchesList) {
+    const list = Array.isArray(matchesList) && matchesList.length > 0 ? matchesList : state.matches;
+    if (!list.length) return;
+    const today = new Date().toISOString().slice(0, 10);
+    let totalMonarch = 0;
+    let totalOrders = 0;
+    let totalItems = 0;
+    const rowHtml = list
+      .map((m) => {
+        const o = m.order || {};
+        const txs = Array.isArray(m.transactions) ? m.transactions : [];
+        const txDate = txs[0]?.date ? String(txs[0].date).slice(0, 10) : "—";
+        const txSum = txs.reduce((s, t) => s + Math.abs(Number(t?.amount ?? t?.absAmount ?? 0) || 0), 0);
+        const orderDate = o.orderDate ? String(o.orderDate).slice(0, 10) : "—";
+        const grand = resolveOrderGrandTotal(o);
+        const refTotal =
+          m.matchedAmount !== null && m.matchedAmount !== undefined && Number.isFinite(Number(m.matchedAmount))
+            ? Number(m.matchedAmount)
+            : grand;
+        const pDiff = refTotal !== null && txs.length > 0 ? Math.round((txSum - refTotal) * 100) / 100 : null;
+        totalMonarch += txSum;
+        if (grand !== null) totalOrders += grand;
+        const realItems = (o.items || []).filter((it) => !isSyntheticOrderStubItem(it, o));
+        totalItems += Math.max(1, realItems.length);
+        const itemsHtml =
+          realItems.length > 0
+            ? `<ol class="items">${realItems
+                .map((it) => {
+                  const qty = Number(it?.quantity || 1) > 1 ? `${it.quantity}× ` : "";
+                  const uVal = it?.unitPrice ?? it?.price;
+                  const pStr = uVal != null && Number.isFinite(Number(uVal)) ? ` <span>${formatMoney(Number(uVal) * (Number(it.quantity) || 1))}</span>` : "";
+                  return `<li>${escapeHtmlText(`${qty}${it.name || it.title || "Item"}`)}${pStr}</li>`;
+                })
+                .join("")}</ol>`
+            : `<span class="muted">Order #${escapeHtmlText(o.orderId || "—")}</span>`;
+        const status = isMatchSynced(m) ? (m.syncState === "split" ? "SPLIT" : "SYNCED") : m.tier === "Near Match" ? "REVIEW" : "READY";
+        const diffStr = pDiff === null ? "—" : Math.abs(pDiff) < 0.005 ? "$0.00" : `${pDiff > 0 ? "+" : "-"}${formatMoney(Math.abs(pDiff))}`;
+        return `<tr>
+          <td class="num">${escapeHtmlText(txDate)}<div class="sub">${escapeHtmlText(formatMoney(txSum))}</div></td>
+          <td class="num">${escapeHtmlText(orderDate)}<div class="sub">${grand !== null ? escapeHtmlText(formatMoney(grand)) : "—"}</div></td>
+          <td class="num">${escapeHtmlText(diffStr)}</td>
+          <td><strong>${escapeHtmlText(o.merchantName || "Retail")}</strong> <span class="muted">#${escapeHtmlText(o.orderId || "")}</span>${itemsHtml}</td>
+          <td>${escapeHtmlText(m.selectedCategoryName || m.categoryId || "—")}</td>
+          <td><span class="stamp">${escapeHtmlText(status)}</span></td>
+        </tr>`;
+      })
+      .join("\n");
+
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Milkweed Reconciliation Ledger — ${today}</title>
+<style>
+  body { margin: 0; padding: 28px 36px; background: #f6f0e4; color: #1f1b16; font: 12.5px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  .sheet { max-width: 1020px; margin: 0 auto; background: #fcf9f2; border: 1px solid rgba(31,27,22,0.22); padding: 28px 32px; }
+  header { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 3px double rgba(31,27,22,0.3); padding-bottom: 12px; margin-bottom: 16px; }
+  h1 { margin: 0; font: 500 26px/1.15 Georgia, "Iowan Old Style", serif; letter-spacing: -0.015em; }
+  .colophon { font: 600 12px Georgia, serif; color: #2d6a4f; }
+  .meta { display: flex; gap: 22px; flex-wrap: wrap; font: 500 11.5px ui-monospace, Menlo, monospace; color: #5e554a; margin-bottom: 16px; }
+  .actions { margin-bottom: 14px; display: flex; gap: 8px; }
+  .btn { padding: 6px 14px; border: 1px solid #2d6a4f; background: #2d6a4f; color: #fff; font: 600 12px inherit; border-radius: 3px; cursor: pointer; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { text-align: left; padding: 7px 8px; font: 600 10px ui-monospace, Menlo, monospace; text-transform: uppercase; letter-spacing: 0.06em; color: #5e554a; background: #efe8da; border-bottom: 2px solid rgba(31,27,22,0.25); }
+  td { padding: 8px; vertical-align: top; border-bottom: 1px solid rgba(31,27,22,0.12); }
+  .num { text-align: right; font-family: ui-monospace, Menlo, monospace; white-space: nowrap; }
+  .sub { color: #5e554a; font-size: 11px; margin-top: 2px; }
+  .muted { color: #5e554a; font-size: 11px; }
+  .items { margin: 4px 0 0 16px; padding: 0; }
+  .items li { margin: 1px 0; }
+  .items span { font-family: ui-monospace, Menlo, monospace; color: #5e554a; }
+  .stamp { display: inline-block; padding: 1px 6px; border: 1px solid #2d6a4f; color: #2d6a4f; font: 700 9.5px ui-monospace, Menlo, monospace; letter-spacing: 0.05em; }
+  @media print { body { background: #fff; padding: 0; } .sheet { border: 0; padding: 0; } .actions { display: none; } }
+</style>
+</head>
+<body>
+  <div class="sheet">
+    <div class="actions"><button class="btn" onclick="window.print()">Print / Save PDF</button></div>
+    <header>
+      <div><h1>Reconciliation Ledger</h1></div>
+      <div class="colophon">Milkweed Ledger · milkweed.app</div>
+    </header>
+    <div class="meta">
+      <span>Generated: ${today}</span>
+      <span>Window: ${state.settings.lookbackDays || 60}d</span>
+      <span>Matched Orders: ${list.length}</span>
+      <span>Line Items: ${totalItems}</span>
+      <span>Monarch Total: ${formatMoney(totalMonarch)}</span>
+      <span>Receipt Total: ${formatMoney(totalOrders)}</span>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th class="num">Monarch</th>
+          <th class="num">Receipt</th>
+          <th class="num">Diff</th>
+          <th>Order &amp; Itemized Goods</th>
+          <th>Category</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>${rowHtml}</tbody>
+    </table>
+  </div>
+</body>
+</html>`;
+    const blob = new Blob([html], { type: "text/html;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const win = window.open?.(url, "_blank", "noopener");
+    if (!win) {
+      triggerLedgerDownload(blob, `milkweed-ledger-${today}.html`);
+    } else {
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    }
   }
 
   function sendRuntimeMessage(payload) {
@@ -2225,7 +2497,7 @@
         pill.setAttribute("rel", "noopener noreferrer");
         pill.title = `${shortLabel}: sign in required — click to open ${shortLabel}`;
       } else {
-        pill.title = r.email ? `${shortLabel}: ${r.email}` : `${shortLabel}: connected`;
+        pill.title = r.email || r.userIdentifier ? `${shortLabel}: ${r.email || r.userIdentifier}` : `${shortLabel}: connected`;
       }
 
       const dot = document.createElement("span");
@@ -2401,9 +2673,22 @@
     scanBtn.className = "mw-rs-scan-btn";
     scanBtn.disabled = state.scanning || state.applying;
     scanBtn.textContent = state.scanning ? "Scanning…" : "Scan receipts";
-    scanBtn.title = "Uses cached retailer receipts and Monarch pages (Shift+click for full refresh).";
+    scanBtn.title = "Uses cached retailer receipts and Monarch pages (click ↻ for live refresh).";
     scanBtn.addEventListener("click", (e) => runInPageScan({ forceRefresh: Boolean(e?.shiftKey) }));
     actionsGroup.appendChild(scanBtn);
+
+    if (!state.scanning) {
+      const freshBtn = document.createElement("button");
+      freshBtn.type = "button";
+      freshBtn.id = "mw-rs-refresh-btn";
+      freshBtn.className = "mw-rs-btn mw-rs-btn-xs";
+      freshBtn.disabled = state.applying;
+      freshBtn.textContent = "↻";
+      freshBtn.title = "Force live refresh (bypass local scan cache)";
+      freshBtn.setAttribute("aria-label", "Force live refresh");
+      freshBtn.addEventListener("click", () => runInPageScan({ forceRefresh: true }));
+      actionsGroup.appendChild(freshBtn);
+    }
 
     if (state.scanning) {
       const cancelBtn = document.createElement("button");
@@ -2434,6 +2719,26 @@
       undoBtn.textContent = state.undoing ? "Reverting…" : `${prefix} (${state.undoSummary.count})`;
       undoBtn.addEventListener("click", () => undoLastSync());
       actionsGroup.appendChild(undoBtn);
+    }
+
+    if (state.matches.length > 0) {
+      const csvBtn = document.createElement("button");
+      csvBtn.type = "button";
+      csvBtn.id = "mw-rs-export-csv";
+      csvBtn.className = "mw-rs-btn mw-rs-btn-xs";
+      csvBtn.textContent = "Export CSV";
+      csvBtn.title = "Download itemized CPA-ready ledger CSV for visible matches";
+      csvBtn.addEventListener("click", () => exportCpaItemizedCsv(getFilteredMatchesForExport()));
+      actionsGroup.appendChild(csvBtn);
+
+      const printBtn = document.createElement("button");
+      printBtn.type = "button";
+      printBtn.id = "mw-rs-print-ledger";
+      printBtn.className = "mw-rs-btn mw-rs-btn-xs";
+      printBtn.textContent = "Print Ledger";
+      printBtn.title = "Open a printable / Save-as-PDF reconciliation statement";
+      printBtn.addEventListener("click", () => printReconciliationLedger(getFilteredMatchesForExport()));
+      actionsGroup.appendChild(printBtn);
     }
 
     if (state.verboseLog.length > 0) {

@@ -12,6 +12,7 @@ import { logDiag, throwIfAborted, isAbortError } from "../utils/diag.js";
 import { NormalizedReceipt } from "../engine/models.js";
 import {
   RETAIL_FRESH_TTL_MS,
+  RETAIL_PARTIAL_FRESH_TTL_MS,
   RETAIL_DELTA_MAX_AGE_MS,
   RETAIL_DELTA_LOOKBACK_DAYS,
   getScanCacheEntry,
@@ -194,11 +195,13 @@ export class ConnectorRegistry {
           Number(cached.data.lookbackDays || 0) >= lookbackDays;
 
         // Tier 1: Fresh full cache hit -> 0 network requests
-        if (cachedCoversWindow && cached.ageMs < RETAIL_FRESH_TTL_MS) {
+        const freshTtlMs = cached?.data?.partial ? RETAIL_PARTIAL_FRESH_TTL_MS : RETAIL_FRESH_TTL_MS;
+        if (cachedCoversWindow && cached.ageMs < freshTtlMs) {
           const allHydrated = hydrateCachedReceipts(cached.data.receipts);
           const inWindow = allHydrated.filter((r) => !r.orderDate || r.orderDate >= cutoff);
+          const partialNote = cached.data.partial ? " (partial cache)" : "";
           onProgress?.(
-            `${c.displayName}: cached ${inWindow.length} receipt(s) (${formatCacheAge(cached.ageMs)}, 0 network calls).`
+            `${c.displayName}: cached ${inWindow.length} receipt(s)${partialNote} (${formatCacheAge(cached.ageMs)}, 0 network calls).`
           );
           c.lastFetchWarnings = [];
           return inWindow;
@@ -246,10 +249,14 @@ export class ConnectorRegistry {
           if (useDelta) {
             const olderHydrated = hydrateCachedReceipts(cached.data.receipts);
             const mergedAll = mergeReceiptsByKey(olderHydrated, freshList);
-            if (Array.isArray(freshList) && freshList.length > 0 && !hasWarnings && !signal?.aborted) {
+            if (Array.isArray(freshList) && freshList.length > 0 && !signal?.aborted) {
               await setScanCacheEntry(
                 cacheKey,
-                { lookbackDays: Math.max(Number(cached.data.lookbackDays || 0), lookbackDays), receipts: serializeReceiptsForCache(mergedAll) },
+                {
+                  lookbackDays: Math.max(Number(cached.data.lookbackDays || 0), lookbackDays),
+                  partial: Boolean(hasWarnings || cached.data.partial),
+                  receipts: serializeReceiptsForCache(mergedAll),
+                },
                 { cache }
               );
             }
@@ -261,21 +268,40 @@ export class ConnectorRegistry {
           }
 
           const count = Array.isArray(freshList) ? freshList.length : 0;
-          // Only cache healthy non-empty scans so transient blocks never freeze a 0-receipt result,
-          // and never shrink a still-valid larger lookback cache when a shorter scan runs.
-          if (count > 0 && !hasWarnings && !signal?.aborted) {
-            const existingLarger = cached?.data && Array.isArray(cached.data.receipts) && Number(cached.data.lookbackDays || 0) > lookbackDays;
-            if (existingLarger) {
-              const merged = mergeReceiptsByKey(hydrateCachedReceipts(cached.data.receipts), freshList);
+          // Cache non-empty scans so repeat scans hit 0 network calls, including partial scans
+          // that encountered rate limits or invoice caps (cached with a shorter TTL). Never cache
+          // 0-receipt scans, and never let a partial or narrower scan shrink an existing healthy cache.
+          if (count > 0 && !signal?.aborted) {
+            const existingEntry =
+              cached ||
+              (hasWarnings
+                ? await getScanCacheEntry(cacheKey, { maxAgeMs: RETAIL_DELTA_MAX_AGE_MS, cache })
+                : null);
+            const prevReceipts = Array.isArray(existingEntry?.data?.receipts) ? existingEntry.data.receipts : [];
+            const prevLookback = Number(existingEntry?.data?.lookbackDays || 0);
+            const prevComplete = prevReceipts.length > 0 && !existingEntry?.data?.partial;
+            const shouldMergeWithExisting =
+              (prevLookback > lookbackDays && prevReceipts.length > 0) ||
+              (hasWarnings && prevComplete && prevReceipts.length >= count);
+            if (shouldMergeWithExisting) {
+              const merged = mergeReceiptsByKey(hydrateCachedReceipts(prevReceipts), freshList);
               await setScanCacheEntry(
                 cacheKey,
-                { lookbackDays: Number(cached.data.lookbackDays), receipts: serializeReceiptsForCache(merged) },
+                {
+                  lookbackDays: Math.max(prevLookback, lookbackDays),
+                  partial: Boolean(hasWarnings && !prevComplete),
+                  receipts: serializeReceiptsForCache(merged),
+                },
                 { cache }
               );
             } else {
               await setScanCacheEntry(
                 cacheKey,
-                { lookbackDays, receipts: serializeReceiptsForCache(freshList) },
+                {
+                  lookbackDays,
+                  partial: hasWarnings,
+                  receipts: serializeReceiptsForCache(freshList),
+                },
                 { cache }
               );
             }

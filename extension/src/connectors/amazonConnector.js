@@ -15,7 +15,12 @@ import {
   getCachedConnectorLabel,
 } from "../utils/accountEmail.js";
 import { mapItemToCategory } from "../engine/categoryMapper.js";
-import { AMAZON_INVOICE_TTL_MS, getScanCacheEntriesBatch, setScanCacheEntriesBatch } from "../utils/scanCache.js";
+import {
+  AMAZON_INVOICE_TTL_MS,
+  getScanCacheEntriesBatch,
+  setScanCacheEntriesBatch,
+  deleteScanCacheByPrefix,
+} from "../utils/scanCache.js";
 
 const AMAZON_INVOICE_CACHE_PREFIX = "amz_inv_v3:";
 
@@ -117,8 +122,27 @@ export class AmazonConnector extends BaseConnector {
     }
   }
 
+  async _pruneLegacyInvoiceCache(cache) {
+    const FLAG = "amz_inv_pruned_v3";
+    try {
+      const api = globalThis.browser || globalThis.chrome;
+      if (api?.storage?.local?.get && api?.storage?.local?.set) {
+        const stored = await api.storage.local.get(FLAG);
+        if (stored?.[FLAG]) return;
+        await Promise.all([
+          deleteScanCacheByPrefix("amz_inv:", { cache }),
+          deleteScanCacheByPrefix("amz_inv_v2:", { cache }),
+        ]);
+        await api.storage.local.set({ [FLAG]: true });
+      }
+    } catch (e) {
+      logDiag("amazonConnector.pruneLegacyInvoiceCache", e);
+    }
+  }
+
   async _fetchRecentReceiptsInner({ lookbackDays = 60, onProgress = null, signal = null, forceRefresh = false, cache = null }) {
     this.lastFetchWarnings = [];
+    await this._pruneLegacyInvoiceCache(cache);
     const [ordersRes, paymentsRes] = await Promise.allSettled([
       this.client.fetchRecentOrders({ lookbackDays, onProgress, signal }),
       this.client.fetchPaymentsFeed({ lookbackDays, onProgress, signal }),
@@ -210,7 +234,7 @@ export class AmazonConnector extends BaseConnector {
 
     // Lazily enrich multi-item or missing-price orders via Amazon's printable order summary
     const invoiceCap =
-      lookbackDays >= 3650 ? 600 : lookbackDays >= 1825 ? 400 : lookbackDays >= 1095 ? 250 : lookbackDays >= 365 ? 120 : 40;
+      lookbackDays >= 3650 ? 1200 : lookbackDays >= 1825 ? 800 : lookbackDays >= 1095 ? 500 : lookbackDays >= 365 ? 300 : 180;
     const allNeedsInvoice = inWindowOrders
       .filter(
         o =>
@@ -268,7 +292,7 @@ export class AmazonConnector extends BaseConnector {
         onProgress?.(`Amazon: loading itemized invoice prices for ${toFetch.length} multi-item order(s) (cap=${invoiceCap})...`);
       }
       const toPersist = [];
-      const concurrency = 6;
+      const concurrency = 10;
       for (let i = 0; i < toFetch.length; i += concurrency) {
         throwIfAborted(signal);
         const batch = toFetch.slice(i, i + concurrency);

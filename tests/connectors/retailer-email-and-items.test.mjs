@@ -347,3 +347,51 @@ test("Amazon email extraction ignores <script> developer emails, skips order-his
   assert.equal(cpcRes.ok, true);
   assert.equal(cpcRes.accountEmail, "real-buyer@example.net");
 });
+
+test("TargetConnector extracts first_name from order addresses[] array and memoizes 404 profile endpoint", async () => {
+  const storage = makeMemoryStorage();
+  globalThis.browser = {
+    storage,
+    tabs: { query: async () => [] },
+    cookies: { getAll: async () => [{ name: "SECTOK", value: "member-session-token-123456" }] },
+  };
+  const tgt = new TargetConnector();
+  let profileHits = 0;
+  tgt._fetchTargetApiJson = async (url) => {
+    if (url.includes("/guest_profile/v1/profile")) {
+      profileHits += 1;
+      return { ok: false, status: 404, url, data: null };
+    }
+    return {
+      ok: true,
+      status: 200,
+      url,
+      data: {
+        orders: [
+          {
+            order_number: "999999999",
+            addresses: [{ address_id: "1", first_name: "Christopher", last_name: "M", state: "MA", zip_code: "01923" }],
+          },
+        ],
+      },
+    };
+  };
+
+  const first = await tgt.checkAuthStatus();
+  assert.equal(first.authenticated, true);
+  assert.equal(first.userIdentifier, "Christopher");
+  assert.equal(profileHits, 1);
+
+  const second = await tgt.checkAuthStatus();
+  assert.equal(second.userIdentifier, "Christopher");
+  assert.equal(profileHits, 1, "404 profile endpoint must be memoized and not queried again");
+
+  // Store-pickup / in-store register receipts with types:["STORE"] must never be mistaken for the user's name
+  assert.equal(
+    tgt._extractNameFromOrderPayload({
+      addresses: [{ first_name: "Danvers", city: "Danvers", types: ["STORE"] }],
+    }),
+    null,
+    "Target store address city must not be extracted as user's first name"
+  );
+});

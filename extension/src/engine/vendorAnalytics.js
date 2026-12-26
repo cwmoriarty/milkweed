@@ -39,6 +39,9 @@ const TRANSFER_CATEGORY_RE =
 const TRANSFER_MERCHANT_RE =
   /\b(?:autopay|online payment|ach\b|wire transfer|direct dep|payroll|plan contribution|money market|index fund|fidelity|vanguard|schwab|401k|roth ira|chase credit crd|amex epayment|citi card online|capital one mobile pmt|discover e-payment)\b/i;
 
+const BANK_FEE_MERCHANT_RE =
+  /^(?:fee|fees|bank fee|atm fee|service fee|monthly fee|maintenance fee|overdraft fee|late fee|foreign transaction fee|finance charge|interest charge|annual fee|wire fee|nsf fee|returned item fee)$|\b(?:foreign transaction fee|overdraft fee|atm fee|finance charge|interest charge|monthly maintenance fee)\b/i;
+
 export function normalizeVendorKey(name) {
   return String(name || "Unknown")
     .trim()
@@ -51,7 +54,12 @@ export function isTransferTransaction(tx) {
   const cat = String(tx?.category?.name || tx?.category || "").trim();
   const merch = String(tx?.merchant?.name || tx?.merchant || tx?.plaidName || "").trim();
   const plaid = String(tx?.plaidName || "").trim();
-  return TRANSFER_CATEGORY_RE.test(cat) || TRANSFER_MERCHANT_RE.test(`${merch} ${plaid}`);
+  return (
+    TRANSFER_CATEGORY_RE.test(cat) ||
+    TRANSFER_MERCHANT_RE.test(`${merch} ${plaid}`) ||
+    BANK_FEE_MERCHANT_RE.test(merch) ||
+    BANK_FEE_MERCHANT_RE.test(plaid)
+  );
 }
 
 export function normalizeAnalyticsTransactions(rawRows) {

@@ -18,7 +18,7 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-monarch-enhancements-style";
-  const STYLE_VERSION = "13";
+  const STYLE_VERSION = "14";
   const KILL_GOLDI_DIRECT_KEY = "milkweed_kill_goldi";
   const RECONCILED_ORDERS_KEY = "milkweed_reconciled_orders";
   const ACCOUNTS_AVG_ATTR = "data-milkweed-accounts-avg";
@@ -2161,11 +2161,13 @@
       }
       .mw-accounts-avg-change {
         display: inline-flex;
-        flex-wrap: wrap;
+        flex-wrap: nowrap;
+        flex-shrink: 0;
+        white-space: nowrap;
         align-items: baseline;
         gap: 0.25em;
-        margin-inline-start: 0.4em;
-        font-size: 0.92em;
+        margin-inline-start: 0.45em;
+        font-size: 0.88em;
         font-weight: 400;
         line-height: 1.35;
         font-variant-numeric: tabular-nums;
@@ -2562,32 +2564,39 @@
       .mw-cfg-pagenav {
         display: inline-flex;
         align-items: center;
-        gap: 4px;
+        gap: 2px;
         flex-wrap: wrap;
-        padding: 3px;
-        border-radius: 10px;
-        border: 1px solid var(--mw-cfg-border, rgba(128,128,128,0.22));
-        background: var(--mw-cfg-surface-2, rgba(128,128,128,0.08));
+        align-self: flex-start;
+        padding: 0;
+        border-radius: 0;
+        border: 0;
+        border-bottom: 1px solid var(--mw-cfg-border, rgba(239, 233, 222, 0.16));
+        background: transparent;
       }
       .mw-cfg-pagenav a {
         display: inline-flex;
         align-items: center;
-        padding: 5px 11px;
-        border-radius: 7px;
-        font-size: 12.5px;
+        padding: 6px 12px 7px;
+        border-radius: 2px 2px 0 0;
+        border-bottom: 2px solid transparent;
+        margin-bottom: -1px;
+        font-family: Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+        font-size: 13px;
         font-weight: 500;
+        letter-spacing: 0.01em;
         text-decoration: none;
-        color: var(--mw-cfg-muted, #62615d);
+        color: var(--mw-cfg-muted, #a69e92);
         white-space: nowrap;
-        transition: background-color 120ms ease, color 120ms ease;
+        transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
       }
       .mw-cfg-pagenav a:hover {
         color: var(--mw-cfg-text, inherit);
-        background: rgba(116, 198, 157, 0.12);
+        background: rgba(116, 198, 157, 0.08);
       }
       .mw-cfg-pagenav a[aria-current="page"] {
-        background: var(--mw-cfg-accent, #74c69d);
-        color: var(--mw-cfg-accent-ink, #0c1f17);
+        background: transparent;
+        color: var(--mw-cfg-accent, #74c69d);
+        border-bottom-color: var(--mw-cfg-accent, #74c69d);
         font-weight: 600;
       }
       .mw-cfg-pagenav a:focus-visible {
@@ -2778,13 +2787,13 @@
         flex-wrap: wrap;
       }
       #${CONFIG_PAGE_ID} .mw-cfg-card {
-        border-radius: 12px;
-        background: var(--mw-cfg-card-bg, #1c1a18);
-        border: 1px solid var(--mw-cfg-border, rgba(239, 233, 222, 0.12));
-        padding: 16px 18px;
+        border-radius: 4px;
+        background: var(--mw-cfg-card-bg, #1b1814);
+        border: 1px solid var(--mw-cfg-border, rgba(239, 233, 222, 0.14));
+        padding: 15px 18px;
         display: flex;
         flex-direction: column;
-        gap: 12px;
+        gap: 11px;
       }
       #${CONFIG_PAGE_ID} .mw-cfg-card-head {
         display: flex;

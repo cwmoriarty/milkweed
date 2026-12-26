@@ -17,7 +17,7 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-transaction-map-style";
-  const STYLE_VERSION = "2";
+  const STYLE_VERSION = "3";
   const SIDEBAR_MAP_NAV_ID = "milkweed-sidebar-map-nav";
   const MAP_TAB_LINK_ATTR = "data-milkweed-map-tab-link";
   const HIDDEN_NATIVE_MAP_ATTR = "data-milkweed-hidden-map-native";
@@ -121,6 +121,15 @@
     return lut;
   })();
 
+  const MAP_SORT_MODES = [
+    { key: "distance_asc", label: "Sort: Near → Far", title: "Sorted by distance from current location (closest first). Click to rotate." },
+    { key: "distance_desc", label: "Sort: Far → Near", title: "Sorted by distance from current location (farthest first). Click to rotate." },
+    { key: "count_desc", label: "Sort: Qty High–Low", title: "Sorted by transaction quantity (highest first). Click to rotate." },
+    { key: "count_asc", label: "Sort: Qty Low–High", title: "Sorted by transaction quantity (lowest first). Click to rotate." },
+    { key: "spend_desc", label: "Sort: Amount High–Low", title: "Sorted by spend amount (highest first). Click to rotate." },
+    { key: "spend_asc", label: "Sort: Amount Low–High", title: "Sorted by spend amount (lowest first). Click to rotate." },
+  ];
+
   const state = {
     loading: false,
     loaded: false,
@@ -144,6 +153,9 @@
     searchQuery: "",
     selectedDate: "",
     sidebarTab: "locations", // "locations" | "transactions" | "unlocated"
+    sortModeIdx: 4, // default: spend_desc (rotates through all 6 modes)
+    userLocation: null,
+    geoRequested: false,
     selectedPlaceKey: null,
     hoveredClusterKey: null,
     txVisibleLimit: 150,
@@ -352,6 +364,162 @@
     return worldPxToLatLng(center.x + (sx - width / 2), center.y + (sy - height / 2), state.zoom);
   }
 
+  function haversineMiles(lat1, lng1, lat2, lng2) {
+    if (![lat1, lng1, lat2, lng2].every(Number.isFinite)) return Infinity;
+    const R = 3958.7613;
+    const toRad = Math.PI / 180;
+    const dLat = (lat2 - lat1) * toRad;
+    const dLng = (lng2 - lng1) * toRad;
+    const a =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+  }
+
+  function formatDistanceMiles(mi) {
+    if (!Number.isFinite(mi)) return "";
+    if (mi < 0.1) return "<0.1 mi";
+    if (mi < 10) return `${mi.toFixed(1)} mi`;
+    return `${Math.round(mi).toLocaleString("en-US")} mi`;
+  }
+
+  function formatCoordsBadge(lat, lng, zoom) {
+    const la = Number(lat) || 0;
+    const ln = Number(lng) || 0;
+    const ns = la >= 0 ? "N" : "S";
+    const ew = ln >= 0 ? "E" : "W";
+    return `${Math.abs(la).toFixed(4)}° ${ns}, ${Math.abs(ln).toFixed(4)}° ${ew} · Z${Number(zoom || 4).toFixed(1)}`;
+  }
+
+  function requestUserLocationIfNeeded() {
+    if (state.geoRequested || state.userLocation) return;
+    state.geoRequested = true;
+    try {
+      const geo = navigator?.geolocation;
+      if (!geo || typeof geo.getCurrentPosition !== "function") return;
+      geo.getCurrentPosition(
+        (pos) => {
+          const lat = Number(pos?.coords?.latitude);
+          const lng = Number(pos?.coords?.longitude);
+          if (Number.isFinite(lat) && Number.isFinite(lng)) {
+            state.userLocation = { lat, lng };
+            derivedCache = { key: "", data: null };
+            if (isOnMapRoute()) renderMapPageContents();
+          }
+        },
+        () => {},
+        { enableHighAccuracy: false, timeout: 5000, maximumAge: 600_000 }
+      );
+    } catch (_) {}
+  }
+
+  function exportMapAtlasPng() {
+    if (!mapCanvasEl) return;
+    const { locations, totalSpend } = getDerivedMapData();
+    const W = 1280;
+    const H = 800;
+    const dpr = 2;
+    const out = document.createElement("canvas");
+    out.width = W * dpr;
+    out.height = H * dpr;
+    const ctx = out.getContext?.("2d");
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+
+    const dark = state.dark;
+    const bg = dark ? "#15120f" : "#f6f0e4";
+    const paper = dark ? "#1b1814" : "#fcf9f2";
+    const ink = dark ? "#f2ece0" : "#1f1b16";
+    const muted = dark ? "#a89f91" : "#5e554a";
+    const rule = dark ? "rgba(242,236,224,0.18)" : "rgba(31,27,22,0.18)";
+    const accent = dark ? "#74c69d" : "#2d6a4f";
+    const brass = dark ? "#d4a259" : "#9c6b27";
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = paper;
+    ctx.fillRect(24, 22, W - 48, H - 44);
+    ctx.strokeStyle = rule;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(24.5, 22.5, W - 49, H - 45);
+
+    ctx.fillStyle = ink;
+    ctx.font = '500 28px Georgia, "Iowan Old Style", serif';
+    ctx.fillText("Spending Atlas", 52, 66);
+
+    ctx.fillStyle = muted;
+    ctx.font = '500 12.5px ui-monospace, Menlo, monospace';
+    const rangeTxt = `${state.startDate || (state.daysBack === "all" ? "All time" : `${state.daysBack}d`)} — ${state.endDate || "today"}  ·  ${formatMoney(totalSpend)} across ${locations.length} places  ·  ${formatCoordsBadge(state.centerLat, state.centerLng, state.zoom)}`;
+    ctx.fillText(rangeTxt, 52, 88);
+
+    ctx.fillStyle = accent;
+    ctx.font = '600 12px Georgia, serif';
+    ctx.textAlign = "right";
+    ctx.fillText("Milkweed Atlas · milkweed.app", W - 52, 66);
+    ctx.textAlign = "left";
+
+    ctx.strokeStyle = brass;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(52, 102);
+    ctx.lineTo(W - 52, 102);
+    ctx.moveTo(52, 106);
+    ctx.lineTo(W - 52, 106);
+    ctx.stroke();
+
+    // Draw live map viewport inside double cartographic mat
+    const mapX = 52;
+    const mapY = 122;
+    const mapW = W - 104;
+    const mapH = H - 216;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(mapX, mapY, mapW, mapH);
+    ctx.clip();
+    try {
+      ctx.drawImage(mapCanvasEl, mapX, mapY, mapW, mapH);
+    } catch (_) {
+      ctx.fillStyle = dark ? "#141614" : "#ebe5d8";
+      ctx.fillRect(mapX, mapY, mapW, mapH);
+    }
+    ctx.restore();
+    ctx.strokeStyle = rule;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(mapX + 0.5, mapY + 0.5, mapW - 1, mapH - 1);
+
+    // Bottom top-places ledger bar
+    ctx.fillStyle = muted;
+    ctx.font = '600 11px ui-monospace, Menlo, monospace';
+    ctx.fillText("TOP LOCATIONS", 52, H - 64);
+    let tx = 52;
+    const ty = H - 44;
+    ctx.font = '500 12.5px system-ui, -apple-system, sans-serif';
+    for (const loc of locations.slice(0, 5)) {
+      const seg = `${loc.label} (${formatMoney(loc.spend)} · ${loc.count})`;
+      const sw = ctx.measureText(seg).width + 24;
+      if (tx + sw > W - 52) break;
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.arc(tx + 4, ty - 4, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = ink;
+      ctx.fillText(seg, tx + 12, ty);
+      tx += sw + 10;
+    }
+
+    out.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `milkweed-atlas-${state.startDate || "map"}.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    }, "image/png");
+  }
+
   // --- Filtering & Grouping ---
 
   function filterTransactionsList({ ignoreSelectedDate = false } = {}) {
@@ -376,10 +544,13 @@
   }
 
   function getDerivedMapData() {
+    const refOrigin = state.userLocation || state.homeCenter;
     const key = [
       dataVersion,
       state.includeOnline ? 1 : 0,
       state.weightMode,
+      state.sortModeIdx,
+      refOrigin ? `${refOrigin.lat.toFixed(3)},${refOrigin.lng.toFixed(3)}` : "",
       state.categoryFilter,
       state.selectedDate,
       state.searchQuery.trim().toLowerCase(),
@@ -439,16 +610,30 @@
     }
 
     const locations = Array.from(map.values());
-    locations.sort((a, b) =>
-      state.weightMode === "count" ? b.count - a.count || b.spend - a.spend : b.spend - a.spend || b.count - a.count
-    );
+    const refOrigin = state.userLocation || state.homeCenter;
     for (const loc of locations) {
+      loc.distanceMi = refOrigin
+        ? haversineMiles(refOrigin.lat, refOrigin.lng, loc.lat, loc.lng)
+        : Infinity;
       loc.transactions.sort((a, b) => String(b.date).localeCompare(String(a.date)));
       loc.topMerchants = Array.from(loc.merchants.entries())
         .sort((a, b) => b[1] - a[1])
         .slice(0, 3)
         .map(([name]) => name);
     }
+    const sortKey = MAP_SORT_MODES[state.sortModeIdx % MAP_SORT_MODES.length]?.key || "spend_desc";
+    locations.sort((a, b) => {
+      if (sortKey === "distance_asc") return a.distanceMi - b.distanceMi || b.spend - a.spend;
+      if (sortKey === "distance_desc") {
+        const ad = Number.isFinite(a.distanceMi) ? a.distanceMi : -1;
+        const bd = Number.isFinite(b.distanceMi) ? b.distanceMi : -1;
+        return bd - ad || b.spend - a.spend;
+      }
+      if (sortKey === "count_desc") return b.count - a.count || b.spend - a.spend;
+      if (sortKey === "count_asc") return a.count - b.count || a.spend - b.spend;
+      if (sortKey === "spend_asc") return a.spend - b.spend || a.count - b.count;
+      return b.spend - a.spend || b.count - a.count;
+    });
 
     unlocated.sort((a, b) => b.spend - a.spend || String(b.date).localeCompare(String(a.date)));
     return { locations, unlocated };
@@ -634,14 +819,15 @@
         --mw-map-accent-hover: #8fd4b2;
         --mw-map-accent-soft: rgba(116, 198, 157, 0.14);
         --mw-map-accent-ink: #0c1f17;
-        --mw-map-bg: #161513;
-        --mw-map-card: #1c1a18;
-        --mw-map-border: rgba(239, 233, 222, 0.11);
-        --mw-map-divider: rgba(239, 233, 222, 0.08);
-        --mw-map-text: #efe9de;
-        --mw-map-muted: #a69e92;
-        --mw-map-input-bg: #131210;
-        --mw-map-hover: rgba(239, 233, 222, 0.06);
+        --mw-map-brass: #d4a259;
+        --mw-map-bg: #15120f;
+        --mw-map-card: #1b1814;
+        --mw-map-border: rgba(242, 236, 224, 0.14);
+        --mw-map-divider: rgba(242, 236, 224, 0.09);
+        --mw-map-text: #f2ece0;
+        --mw-map-muted: #a89f91;
+        --mw-map-input-bg: #12100d;
+        --mw-map-hover: rgba(242, 236, 224, 0.06);
         --mw-serif: Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
         --mw-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
         width: 100%;
@@ -663,13 +849,14 @@
         --mw-map-accent-hover: #23533d;
         --mw-map-accent-soft: rgba(45, 106, 79, 0.11);
         --mw-map-accent-ink: #ffffff;
-        --mw-map-bg: #f7f4ee;
-        --mw-map-card: #fdfbf7;
-        --mw-map-border: rgba(31, 27, 22, 0.13);
-        --mw-map-divider: rgba(31, 27, 22, 0.09);
+        --mw-map-brass: #9c6b27;
+        --mw-map-bg: #f6f0e4;
+        --mw-map-card: #fcf9f2;
+        --mw-map-border: rgba(31, 27, 22, 0.16);
+        --mw-map-divider: rgba(31, 27, 22, 0.1);
         --mw-map-text: #1f1b16;
         --mw-map-muted: #5e554a;
-        --mw-map-input-bg: #efe9df;
+        --mw-map-input-bg: #efe8da;
         --mw-map-hover: rgba(31, 27, 22, 0.05);
       }
       @media (forced-colors: active) {
@@ -733,7 +920,7 @@
       }
       #${MAP_PAGE_ID} .mw-map-seg {
         display: inline-flex;
-        border-radius: 8px;
+        border-radius: 3px;
         border: 1px solid var(--mw-map-border);
         background: var(--mw-map-input-bg);
         padding: 2px;
@@ -744,7 +931,7 @@
         min-inline-size: 40px;
         padding: 3px 9px;
         border: 0;
-        border-radius: 6px;
+        border-radius: 2px;
         background: transparent;
         color: var(--mw-map-muted);
         font-family: inherit;
@@ -764,7 +951,7 @@
         min-block-size: 30px;
         min-inline-size: 28px;
         padding: 4px 10px;
-        border-radius: 8px;
+        border-radius: 3px;
         border: 1px solid var(--mw-map-border);
         background: var(--mw-map-card);
         color: var(--mw-map-text);
@@ -795,7 +982,7 @@
       #${MAP_PAGE_ID} .mw-map-input {
         min-block-size: 30px;
         padding: 4px 10px;
-        border-radius: 8px;
+        border-radius: 3px;
         border: 1px solid var(--mw-map-border);
         background: var(--mw-map-input-bg);
         color: var(--mw-map-text);
@@ -833,7 +1020,7 @@
 
       /* Calendar Heat Map Strip */
       #${MAP_PAGE_ID} .mw-map-calendar-card {
-        border-radius: 12px;
+        border-radius: 4px;
         background: var(--mw-map-card);
         border: 1px solid var(--mw-map-border);
         padding: 10px 14px;
@@ -904,33 +1091,39 @@
       #${MAP_PAGE_ID} .mw-pagenav {
         display: inline-flex;
         align-items: center;
-        gap: 4px;
+        gap: 2px;
         flex-wrap: wrap;
         align-self: flex-start;
-        padding: 3px;
-        border-radius: 10px;
-        border: 1px solid var(--mw-map-border);
-        background: var(--mw-map-card);
+        padding: 0;
+        border-radius: 0;
+        border: 0;
+        border-bottom: 1px solid var(--mw-map-border);
+        background: transparent;
       }
       #${MAP_PAGE_ID} .mw-pagenav a {
         display: inline-flex;
         align-items: center;
-        padding: 5px 11px;
-        border-radius: 7px;
-        font-size: 12.5px;
+        padding: 6px 12px 7px;
+        border-radius: 2px 2px 0 0;
+        border-bottom: 2px solid transparent;
+        margin-bottom: -1px;
+        font-family: var(--mw-serif);
+        font-size: 13px;
         font-weight: 500;
+        letter-spacing: 0.01em;
         text-decoration: none;
         color: var(--mw-map-muted);
         white-space: nowrap;
-        transition: background-color 120ms ease, color 120ms ease;
+        transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
       }
       #${MAP_PAGE_ID} .mw-pagenav a:hover {
         color: var(--mw-map-text);
-        background: rgba(116, 198, 157, 0.12);
+        background: rgba(116, 198, 157, 0.08);
       }
       #${MAP_PAGE_ID} .mw-pagenav a[aria-current="page"] {
-        background: var(--mw-map-accent);
-        color: var(--mw-map-accent-ink);
+        background: transparent;
+        color: var(--mw-map-accent);
+        border-bottom-color: var(--mw-map-accent);
         font-weight: 600;
       }
       #${MAP_PAGE_ID} .mw-pagenav a:focus-visible {
@@ -962,7 +1155,7 @@
 
       #${MAP_PAGE_ID} .mw-map-stage {
         position: relative;
-        border-radius: 12px;
+        border-radius: 4px;
         border: 1px solid var(--mw-map-border);
         background: #141918;
         overflow: clip;
@@ -999,7 +1192,7 @@
         inline-size: 32px;
         block-size: 32px;
         padding: 0;
-        border-radius: 8px;
+        border-radius: 3px;
         border: 1px solid var(--mw-map-border);
         background: var(--mw-map-card);
         color: var(--mw-map-text);
@@ -1045,16 +1238,33 @@
         inset-block-end: 8px;
         inset-inline-end: 10px;
         padding: 2px 7px;
-        border-radius: 6px;
-        background: rgba(0, 0, 0, 0.45);
-        color: #d6d6d2;
+        border-radius: 2px;
+        background: rgba(21, 18, 15, 0.72);
+        border: 1px solid rgba(242, 236, 224, 0.14);
+        color: #d6d0c4;
+        font-family: var(--mw-mono);
         font-size: 10.5px;
+        pointer-events: none;
+      }
+      #${MAP_PAGE_ID} .mw-map-coords {
+        position: absolute;
+        inset-block-end: 8px;
+        inset-inline-start: 10px;
+        padding: 2px 8px;
+        border-radius: 2px;
+        background: rgba(21, 18, 15, 0.74);
+        border: 1px solid rgba(242, 236, 224, 0.16);
+        color: #e6dfd2;
+        font-family: var(--mw-mono);
+        font-size: 10.5px;
+        font-variant-numeric: tabular-nums;
+        letter-spacing: 0.02em;
         pointer-events: none;
       }
 
       /* Right Scrollable Locations Sidebar */
       #${MAP_PAGE_ID} .mw-map-sidebar {
-        border-radius: 12px;
+        border-radius: 4px;
         border: 1px solid var(--mw-map-border);
         background: var(--mw-map-card);
         display: flex;
@@ -1062,6 +1272,39 @@
         min-inline-size: 0;
         max-block-size: calc(100dvh - 190px);
         min-block-size: 460px;
+      }
+      #${MAP_PAGE_ID} .mw-map-sort-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 8px;
+        border-bottom: 1px solid var(--mw-map-divider);
+        background: var(--mw-map-input-bg);
+      }
+      #${MAP_PAGE_ID} .mw-map-sort-btn {
+        font-family: var(--mw-mono);
+        font-size: 11px;
+        letter-spacing: 0.02em;
+      }
+      #${MAP_PAGE_ID} .mw-map-card-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--mw-map-muted);
+        font-variant-numeric: tabular-nums;
+      }
+      #${MAP_PAGE_ID} .mw-map-card-gmaps {
+        color: var(--mw-map-accent);
+        text-decoration: none;
+        font-size: 11px;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      #${MAP_PAGE_ID} .mw-map-card-gmaps:hover {
+        text-decoration: underline;
       }
       #${MAP_PAGE_ID} .mw-map-tablist {
         display: flex;
@@ -1103,7 +1346,7 @@
         gap: 6px;
       }
       #${MAP_PAGE_ID} .mw-map-loc-card {
-        border-radius: 9px;
+        border-radius: 3px;
         border: 1px solid var(--mw-map-divider);
         background: var(--mw-map-input-bg);
         padding: 9px 10px;
@@ -1172,10 +1415,14 @@
       #${MAP_PAGE_ID} .mw-map-badge {
         display: inline-flex;
         align-items: center;
-        padding: 1px 6px;
-        border-radius: 999px;
-        font-size: 10.5px;
+        padding: 1px 5px;
+        border-radius: 2px;
+        border: 1px solid var(--mw-map-border);
+        font-family: var(--mw-mono);
+        font-size: 10px;
         font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
         background: var(--mw-map-accent-soft);
         color: var(--mw-map-accent);
         flex-shrink: 0;
@@ -1496,6 +1743,10 @@
     ctx.globalAlpha = state.layerMode === "heat" ? 0.88 : 0.72;
     ctx.drawImage(heatOffscreenCanvas, 0, 0, width, height);
     ctx.restore();
+    const coordsEl = document.querySelector?.(`#${MAP_PAGE_ID} .mw-map-coords`);
+    if (coordsEl) {
+      coordsEl.textContent = formatCoordsBadge(state.centerLat, state.centerLng, state.zoom);
+    }
   }
 
   function clusterLocationsOnScreen(locations, width, height) {
@@ -1652,6 +1903,10 @@
     }
 
     ctx.restore();
+    const coordsEl = document.querySelector?.(`#${MAP_PAGE_ID} .mw-map-coords`);
+    if (coordsEl) {
+      coordsEl.textContent = formatCoordsBadge(state.centerLat, state.centerLng, state.zoom);
+    }
   }
 
   // --- Data Loading & Geocoding ---
@@ -2044,8 +2299,8 @@
         const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 120 : 1;
         const dy = Number(e.deltaY) * unit;
         if (!Number.isFinite(dy) || dy === 0) return;
-        const sensitivity = e.ctrlKey ? 0.006 : 0.0025;
-        const delta = Math.max(-0.45, Math.min(0.45, -dy * sensitivity));
+        const sensitivity = e.ctrlKey ? 0.003 : 0.0011;
+        const delta = Math.max(-0.18, Math.min(0.18, -dy * sensitivity));
         zoomAtPoint(delta, sx, sy);
       },
       { passive: false }
@@ -2463,6 +2718,7 @@
     providerSel.setAttribute("aria-label", "Map provider");
     for (const p of [
       { v: "esri", l: "ArcGIS Map" },
+      { v: "osm", l: "OpenStreetMap" },
       { v: "esri-street", l: "Street Map" },
       { v: "esri-sat", l: "Satellite" },
       { v: "vector", l: "Vector" },
@@ -2523,6 +2779,16 @@
       }
       toolbar.appendChild(locBtn);
     }
+
+    const pngBtn = document.createElement("button");
+    pngBtn.type = "button";
+    pngBtn.id = "mw-map-export-png";
+    pngBtn.className = "mw-map-btn";
+    pngBtn.textContent = "Save PNG";
+    pngBtn.title = "Download a high-resolution vintage Spending Atlas PNG";
+    pngBtn.disabled = state.loading;
+    pngBtn.addEventListener("click", () => exportMapAtlasPng());
+    toolbar.appendChild(pngBtn);
 
     const refreshBtn = document.createElement("button");
     refreshBtn.type = "button";
@@ -2678,7 +2944,11 @@
       credit.className = "mw-map-credit";
       credit.textContent = !state.hasTilePermission || state.provider === "vector" ? "Offline basemap" : state.provider === "osm" ? "© OpenStreetMap" : "© Esri";
 
-      stage.append(mapCanvasEl, tooltipEl, zoomControls, credit);
+      const coords = document.createElement("div");
+      coords.className = "mw-map-coords";
+      coords.textContent = formatCoordsBadge(state.centerLat, state.centerLng, state.zoom);
+
+      stage.append(mapCanvasEl, tooltipEl, zoomControls, coords, credit);
       wireCanvasInteractions(mapCanvasEl, tooltipEl);
 
       if (typeof ResizeObserver === "function") {
@@ -2738,6 +3008,32 @@
     }
     sidebar.appendChild(tablist);
 
+    if (state.sidebarTab === "locations") {
+      const sortBar = document.createElement("div");
+      sortBar.className = "mw-map-sort-bar";
+      const curSort = MAP_SORT_MODES[state.sortModeIdx % MAP_SORT_MODES.length];
+      const sortBtn = document.createElement("button");
+      sortBtn.type = "button";
+      sortBtn.id = "mw-map-sort-btn";
+      sortBtn.className = "mw-map-btn mw-map-btn-xs mw-map-sort-btn";
+      sortBtn.textContent = curSort.label;
+      sortBtn.title = curSort.title;
+      sortBtn.setAttribute("aria-label", `${curSort.label}. Click to rotate sort order.`);
+      sortBtn.addEventListener("click", () => {
+        state.sortModeIdx = (state.sortModeIdx + 1) % MAP_SORT_MODES.length;
+        const nextKey = MAP_SORT_MODES[state.sortModeIdx].key;
+        if (nextKey === "distance_asc" || nextKey === "distance_desc") {
+          requestUserLocationIfNeeded();
+        }
+        renderMapPageContents();
+      });
+      const sortHint = document.createElement("span");
+      sortHint.className = "mw-map-summary";
+      sortHint.textContent = state.userLocation ? "GPS" : state.homeCenter ? "Home area" : "";
+      sortBar.append(sortBtn, sortHint);
+      sidebar.appendChild(sortBar);
+    }
+
     const listScroll = document.createElement("div");
     listScroll.className = "mw-map-list-scroll";
     const ul = document.createElement("ul");
@@ -2785,6 +3081,27 @@
           renderMapPageContents();
         });
         li.appendChild(trigger);
+
+        const cardGmapsUrl = buildGoogleMapsUrl(loc.lat, loc.lng, loc.label);
+        const distTxt = formatDistanceMiles(loc.distanceMi);
+        if (distTxt || cardGmapsUrl) {
+          const foot = document.createElement("div");
+          foot.className = "mw-map-card-foot";
+          const distEl = document.createElement("span");
+          distEl.textContent = distTxt || "";
+          foot.appendChild(distEl);
+          if (cardGmapsUrl) {
+            const quickMaps = document.createElement("a");
+            quickMaps.className = "mw-map-card-gmaps";
+            quickMaps.href = cardGmapsUrl;
+            quickMaps.target = "_blank";
+            quickMaps.rel = "noopener noreferrer";
+            quickMaps.textContent = "Google Maps ↗";
+            quickMaps.setAttribute("aria-label", `Open ${loc.label} in Google Maps`);
+            foot.appendChild(quickMaps);
+          }
+          li.appendChild(foot);
+        }
 
         if (isSel) {
           const subList = document.createElement("div");

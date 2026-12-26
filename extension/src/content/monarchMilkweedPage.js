@@ -16,7 +16,7 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-analytics-page-style";
-  const STYLE_VERSION = "3";
+  const STYLE_VERSION = "5";
   const SIDEBAR_HUB_NAV_ID = "milkweed-sidebar-hub-nav";
   const PAGE_ID = "milkweed-analytics-page";
   const HIDDEN_NATIVE_ATTR = "data-milkweed-hidden-hub-native";
@@ -51,6 +51,8 @@
     topN: 8,
     bucketMode: "auto", // "auto" | "day" | "week" | "month"
     cumulativeVendors: false,
+    vendorMetric: "count", // "count" | "spend"
+    vendorScale: "linear", // "linear" | "log"
     hiddenVendorKeys: new Set(),
     hoveredBucketIdx: -1,
     // Leaderboard Race options & animation state
@@ -59,6 +61,8 @@
     lbTopN: 10,
     lbSpeed: 1,
     lbPlaying: false,
+    lbRecording: false,
+    lbRecordPct: 0,
     lbFloatIndex: 0,
     lbData: null,
     // Smooth compositor rank positions per merchant key
@@ -72,6 +76,7 @@
   let lbRafId = null;
   let lbSettleRafId = null;
   let lbLastTs = 0;
+  let lbRecordAbortCtrl = null;
   let chartResizeObserver = null;
   let lastChartWidth = 860;
   const sampledNavStyleByTheme = { dark: null, light: null };
@@ -299,7 +304,11 @@
 
     const palette = state.dark ? VENDOR_PALETTE_DARK : VENDOR_PALETTE_LIGHT;
     const vendors = Array.from(agg.values())
-      .sort((a, b) => b.totalCount - a.totalCount || b.totalSpend - a.totalSpend)
+      .sort((a, b) =>
+        state.vendorMetric === "spend"
+          ? b.totalSpend - a.totalSpend || b.totalCount - a.totalCount
+          : b.totalCount - a.totalCount || b.totalSpend - a.totalSpend
+      )
       .slice(0, state.topN)
       .map((v, idx) => {
         const cumulativeCounts = [];
@@ -576,14 +585,15 @@
         --mw-accent-hover: #8fd4b2;
         --mw-accent-soft: rgba(116, 198, 157, 0.14);
         --mw-accent-ink: #0c1f17;
-        --mw-bg: #161513;
-        --mw-card: #1c1a18;
-        --mw-surface: #131210;
-        --mw-border: rgba(239, 233, 222, 0.11);
-        --mw-divider: rgba(239, 233, 222, 0.08);
-        --mw-text: #efe9de;
-        --mw-muted: #a69e92;
-        --mw-hover: rgba(239, 233, 222, 0.06);
+        --mw-brass: #d4a259;
+        --mw-bg: #15120f;
+        --mw-card: #1b1814;
+        --mw-surface: #12100d;
+        --mw-border: rgba(242, 236, 224, 0.14);
+        --mw-divider: rgba(242, 236, 224, 0.09);
+        --mw-text: #f2ece0;
+        --mw-muted: #a89f91;
+        --mw-hover: rgba(242, 236, 224, 0.06);
         --mw-serif: Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
         --mw-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
         width: 100%;
@@ -605,11 +615,12 @@
         --mw-accent-hover: #23533d;
         --mw-accent-soft: rgba(45, 106, 79, 0.11);
         --mw-accent-ink: #ffffff;
-        --mw-bg: #f7f4ee;
-        --mw-card: #fdfbf7;
-        --mw-surface: #efe9df;
-        --mw-border: rgba(31, 27, 22, 0.13);
-        --mw-divider: rgba(31, 27, 22, 0.09);
+        --mw-brass: #9c6b27;
+        --mw-bg: #f6f0e4;
+        --mw-card: #fcf9f2;
+        --mw-surface: #efe8da;
+        --mw-border: rgba(31, 27, 22, 0.16);
+        --mw-divider: rgba(31, 27, 22, 0.1);
         --mw-text: #1f1b16;
         --mw-muted: #5e554a;
         --mw-hover: rgba(31, 27, 22, 0.05);
@@ -641,33 +652,39 @@
       #${PAGE_ID} .mw-pagenav {
         display: inline-flex;
         align-items: center;
-        gap: 4px;
+        gap: 2px;
         flex-wrap: wrap;
         align-self: flex-start;
-        padding: 3px;
-        border-radius: 10px;
-        border: 1px solid var(--mw-border);
-        background: var(--mw-card);
+        padding: 0;
+        border-radius: 0;
+        border: 0;
+        border-bottom: 1px solid var(--mw-border);
+        background: transparent;
       }
       #${PAGE_ID} .mw-pagenav a {
         display: inline-flex;
         align-items: center;
-        padding: 5px 11px;
-        border-radius: 7px;
-        font-size: 12.5px;
+        padding: 6px 12px 7px;
+        border-radius: 2px 2px 0 0;
+        border-bottom: 2px solid transparent;
+        margin-bottom: -1px;
+        font-family: var(--mw-serif);
+        font-size: 13px;
         font-weight: 500;
+        letter-spacing: 0.01em;
         text-decoration: none;
         color: var(--mw-muted);
         white-space: nowrap;
-        transition: background-color 120ms ease, color 120ms ease;
+        transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
       }
       #${PAGE_ID} .mw-pagenav a:hover {
         color: var(--mw-text);
         background: var(--mw-accent-soft);
       }
       #${PAGE_ID} .mw-pagenav a[aria-current="page"] {
-        background: var(--mw-accent);
-        color: var(--mw-accent-ink);
+        background: transparent;
+        color: var(--mw-accent);
+        border-bottom-color: var(--mw-accent);
         font-weight: 600;
       }
       #${PAGE_ID} .mw-hub-header {
@@ -695,21 +712,21 @@
       }
       #${PAGE_ID} .mw-hub-tablist {
         display: inline-flex;
-        padding: 3px;
-        border-radius: 10px;
+        padding: 2px;
+        border-radius: 3px;
         border: 1px solid var(--mw-border);
         background: var(--mw-surface);
-        gap: 3px;
+        gap: 2px;
       }
       #${PAGE_ID} .mw-hub-tab {
         min-block-size: 30px;
         padding: 4px 13px;
         border: 0;
-        border-radius: 7px;
+        border-radius: 2px;
         background: transparent;
         color: var(--mw-muted);
         font-family: inherit;
-        font-size: 13px;
+        font-size: 12.5px;
         font-weight: 600;
         cursor: pointer;
       }
@@ -728,7 +745,7 @@
         min-block-size: 30px;
         min-inline-size: 28px;
         padding: 4px 10px;
-        border-radius: 8px;
+        border-radius: 3px;
         border: 1px solid var(--mw-border);
         background: var(--mw-card);
         color: var(--mw-text);
@@ -761,20 +778,20 @@
       #${PAGE_ID} .mw-hub-seg {
         display: inline-flex;
         padding: 2px;
-        border-radius: 8px;
+        border-radius: 3px;
         border: 1px solid var(--mw-border);
         background: var(--mw-surface);
         gap: 2px;
       }
       #${PAGE_ID} .mw-hub-seg button {
-        min-block-size: 28px;
-        padding: 4px 11px;
+        min-block-size: 26px;
+        padding: 3px 10px;
         border: 0;
-        border-radius: 6px;
+        border-radius: 2px;
         background: transparent;
         color: var(--mw-muted);
         font-family: inherit;
-        font-size: 12.5px;
+        font-size: 12px;
         font-weight: 600;
         cursor: pointer;
       }
@@ -783,7 +800,7 @@
         color: var(--mw-accent-ink);
       }
       #${PAGE_ID} .mw-hub-card {
-        border-radius: 14px;
+        border-radius: 4px;
         border: 1px solid var(--mw-border);
         background: var(--mw-card);
         padding: 16px 18px;
@@ -875,9 +892,9 @@
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        min-block-size: 28px;
-        padding: 4px 10px;
-        border-radius: 999px;
+        min-block-size: 27px;
+        padding: 3px 9px;
+        border-radius: 3px;
         border: 1px solid var(--mw-border);
         background: var(--mw-surface);
         color: var(--mw-text);
@@ -1030,14 +1047,15 @@
         position: relative;
         inline-size: 100%;
         block-size: 26px;
-        border-radius: 7px;
+        border-radius: 2px;
         background: var(--mw-surface);
+        border: 1px solid var(--mw-divider);
         overflow: clip;
       }
       #${PAGE_ID} .mw-lb-bar-fill {
         position: absolute;
         inset: 0;
-        border-radius: 7px;
+        border-radius: 1px;
         transform-origin: left center;
         will-change: transform;
       }
@@ -1051,7 +1069,7 @@
       }
       #${PAGE_ID} .mw-lb-watermark {
         position: absolute;
-        inset-inline-end: 10px;
+        inset-inline-end: 108px;
         inset-block-end: 8px;
         text-align: right;
         pointer-events: none;
@@ -1161,6 +1179,69 @@
     triggerBlobDownload(blob, `milkweed-vendors-${data.startDate || "range"}-to-${data.endDate || "now"}.csv`);
   }
 
+  function getVendorSeriesValues(v) {
+    if (state.vendorMetric === "spend") {
+      return state.cumulativeVendors ? v.cumulativeSpends : v.spends;
+    }
+    return state.cumulativeVendors ? v.cumulativeCounts : v.counts;
+  }
+
+  function formatAxisTick(val, isSpend) {
+    if (!isSpend) return String(Math.round(val));
+    if (val >= 10000) return `$${Math.round(val / 1000)}k`;
+    if (val >= 1000) return `$${(val / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+    return `$${Math.round(val)}`;
+  }
+
+  function computeVendorAxisScale(maxVal, { isSpend = false, isLog = false } = {}) {
+    const safeMax = Math.max(1, Number(maxVal) || 1);
+    if (isLog) {
+      const candidates = isSpend
+        ? [0, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000]
+        : [0, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2500, 5000];
+      const topTick = candidates.find((c) => c >= safeMax) || Math.ceil(safeMax);
+      let ticks = candidates.filter((c) => c <= topTick);
+      if (ticks.length > 6) {
+        const picked = [0];
+        const step = Math.ceil((ticks.length - 1) / 5);
+        for (let i = step; i < ticks.length - 1; i += step) picked.push(ticks[i]);
+        picked.push(topTick);
+        ticks = picked;
+      }
+      const denom = Math.log10(topTick + 1);
+      return {
+        ticks,
+        yMax: topTick,
+        normalize: (v) => (denom > 0 ? Math.log10(Math.max(0, Number(v) || 0) + 1) / denom : 0),
+      };
+    }
+    if (isSpend) {
+      const rough = safeMax / 4;
+      const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, rough))));
+      const norm = rough / mag;
+      const niceMult = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
+      const step = niceMult * mag;
+      const ticks = [];
+      for (let v = 0; v <= safeMax + step; v += step) {
+        ticks.push(v);
+        if (ticks.length >= 6 || v >= safeMax) break;
+      }
+      const yMax = ticks[ticks.length - 1] || 1;
+      return {
+        ticks,
+        yMax,
+        normalize: (v) => Math.max(0, Number(v) || 0) / yMax,
+      };
+    }
+    const ticks = computeNiceIntTicks(safeMax);
+    const yMax = ticks[ticks.length - 1] || 1;
+    return {
+      ticks,
+      yMax,
+      normalize: (v) => Math.max(0, Number(v) || 0) / yMax,
+    };
+  }
+
   function exportVendorsSharePng(data, visibleVendors) {
     if (!data || !data.buckets?.length || !visibleVendors?.length) return;
     const W = 1200;
@@ -1173,14 +1254,17 @@
     if (!ctx) return;
     ctx.scale(dpr, dpr);
 
+    const isSpend = state.vendorMetric === "spend";
+    const isLog = state.vendorScale === "log";
     const dark = state.dark;
-    const bg = dark ? "#161513" : "#f7f4ee";
-    const paper = dark ? "#1c1a18" : "#fdfbf7";
-    const ink = dark ? "#efe9de" : "#1f1b16";
-    const muted = dark ? "#a69e92" : "#5e554a";
-    const rule = dark ? "rgba(239,233,222,0.16)" : "rgba(31,27,22,0.16)";
-    const grid = dark ? "rgba(239,233,222,0.08)" : "rgba(31,27,22,0.08)";
+    const bg = dark ? "#15120f" : "#f6f0e4";
+    const paper = dark ? "#1b1814" : "#fcf9f2";
+    const ink = dark ? "#f2ece0" : "#1f1b16";
+    const muted = dark ? "#a89f91" : "#5e554a";
+    const rule = dark ? "rgba(242,236,224,0.18)" : "rgba(31,27,22,0.18)";
+    const grid = dark ? "rgba(242,236,224,0.08)" : "rgba(31,27,22,0.08)";
     const accent = dark ? "#74c69d" : "#2d6a4f";
+    const brass = dark ? "#d4a259" : "#9c6b27";
 
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, W, H);
@@ -1190,19 +1274,17 @@
     ctx.lineWidth = 1;
     ctx.strokeRect(28.5, 24.5, W - 57, H - 49);
 
-    // Editorial broadsheet masthead
     ctx.fillStyle = ink;
     ctx.font = '500 30px Georgia, "Iowan Old Style", serif';
-    ctx.fillText("Top Vendors Over Time", 60, 74);
+    ctx.fillText(isSpend ? "Top Vendors by Spend" : "Top Vendors Over Time", 60, 74);
 
     ctx.fillStyle = muted;
     ctx.font = '500 13px ui-monospace, Menlo, monospace';
-    const rangeTxt = `${data.startDate || ""} — ${data.endDate || ""}  ·  ${data.totalTransactions.toLocaleString("en-US")} transactions  ·  ${state.cumulativeVendors ? "Cumulative" : `Per ${data.granularity}`}`;
+    const rangeTxt = `${data.startDate || ""} — ${data.endDate || ""}  ·  ${data.totalTransactions.toLocaleString("en-US")} transactions  ·  ${state.cumulativeVendors ? "Cumulative" : `Per ${data.granularity}`}${isLog ? "  ·  Log scale" : ""}`;
     ctx.fillText(rangeTxt, 60, 98);
 
-    // Classic double ledger rule
-    ctx.strokeStyle = rule;
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = brass;
+    ctx.lineWidth = 1.25;
     ctx.beginPath();
     ctx.moveTo(60, 114);
     ctx.lineTo(W - 60, 114);
@@ -1210,7 +1292,6 @@
     ctx.lineTo(W - 60, 118);
     ctx.stroke();
 
-    // Plot area
     const padL = 104;
     const padR = 70;
     const padT = 148;
@@ -1220,17 +1301,16 @@
 
     let maxY = 1;
     for (const v of visibleVendors) {
-      const arr = state.cumulativeVendors ? v.cumulativeCounts : v.counts;
+      const arr = getVendorSeriesValues(v);
       for (const val of arr) if (val > maxY) maxY = val;
     }
-    const yTicks = computeNiceIntTicks(maxY);
-    const yMax = yTicks[yTicks.length - 1] || 1;
+    const axis = computeVendorAxisScale(maxY, { isSpend, isLog });
     const nBuckets = data.buckets.length;
     const xAt = (i) => (nBuckets <= 1 ? padL + plotW / 2 : padL + (i / (nBuckets - 1)) * plotW);
-    const yAt = (val) => padT + plotH - (val / yMax) * plotH;
+    const yAt = (val) => padT + plotH - axis.normalize(val) * plotH;
 
     ctx.font = '500 12px ui-monospace, Menlo, monospace';
-    for (const tick of yTicks) {
+    for (const tick of axis.ticks) {
       const y = yAt(tick);
       ctx.strokeStyle = grid;
       ctx.lineWidth = 1;
@@ -1240,7 +1320,7 @@
       ctx.stroke();
       ctx.fillStyle = muted;
       ctx.textAlign = "right";
-      ctx.fillText(String(tick), padL - 12, y + 4);
+      ctx.fillText(formatAxisTick(tick, isSpend), padL - 12, y + 4);
     }
 
     const xStep = Math.max(1, Math.ceil(nBuckets / 8));
@@ -1252,7 +1332,7 @@
     ctx.textAlign = "left";
 
     for (const v of visibleVendors) {
-      const arr = state.cumulativeVendors ? v.cumulativeCounts : v.counts;
+      const arr = getVendorSeriesValues(v);
       ctx.strokeStyle = v.color;
       ctx.lineWidth = 2.75;
       ctx.lineJoin = "round";
@@ -1267,7 +1347,6 @@
       ctx.stroke();
     }
 
-    // Legend row
     let lx = 60;
     let ly = H - 72;
     ctx.font = '500 12.5px system-ui, -apple-system, sans-serif';
@@ -1287,7 +1366,6 @@
       lx += tw + 10;
     }
 
-    // Colophon
     ctx.fillStyle = accent;
     ctx.font = '600 12px Georgia, serif';
     ctx.textAlign = "right";
@@ -1298,27 +1376,16 @@
     }, "image/png");
   }
 
-  function exportLeaderboardSharePng() {
-    const snap = interpolateLeaderboard(state.lbFloatIndex);
-    if (!snap || !snap.rows?.length) return;
-    const W = 1200;
-    const H = 680;
-    const dpr = 2;
-    const canvas = document.createElement("canvas");
-    canvas.width = W * dpr;
-    canvas.height = H * dpr;
-    const ctx = canvas.getContext?.("2d");
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
-
+  function paintLeaderboardBroadsheetFrame(ctx, W, H, snap, { visualRank = null, visualVal = null, progress = null } = {}) {
     const dark = state.dark;
-    const bg = dark ? "#161513" : "#f7f4ee";
-    const paper = dark ? "#1c1a18" : "#fdfbf7";
-    const track = dark ? "#262421" : "#efe9df";
-    const ink = dark ? "#efe9de" : "#1f1b16";
-    const muted = dark ? "#a69e92" : "#5e554a";
-    const rule = dark ? "rgba(239,233,222,0.16)" : "rgba(31,27,22,0.16)";
+    const bg = dark ? "#15120f" : "#f6f0e4";
+    const paper = dark ? "#1b1814" : "#fcf9f2";
+    const track = dark ? "#25211c" : "#efe8da";
+    const ink = dark ? "#f2ece0" : "#1f1b16";
+    const muted = dark ? "#a89f91" : "#5e554a";
+    const rule = dark ? "rgba(242,236,224,0.18)" : "rgba(31,27,22,0.18)";
     const accent = dark ? "#74c69d" : "#2d6a4f";
+    const brass = dark ? "#d4a259" : "#9c6b27";
 
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, W, H);
@@ -1330,6 +1397,7 @@
 
     ctx.fillStyle = ink;
     ctx.font = '500 30px Georgia, "Iowan Old Style", serif';
+    ctx.textAlign = "left";
     ctx.fillText("Merchant Leaderboard", 60, 74);
 
     ctx.fillStyle = muted;
@@ -1346,8 +1414,8 @@
     ctx.fillText("Milkweed Ledger · milkweed.app", W - 60, 74);
     ctx.textAlign = "left";
 
-    ctx.strokeStyle = rule;
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = brass;
+    ctx.lineWidth = 1.25;
     ctx.beginPath();
     ctx.moveTo(60, 114);
     ctx.lineTo(W - 60, 114);
@@ -1355,13 +1423,30 @@
     ctx.lineTo(W - 60, 118);
     ctx.stroke();
 
-    const rows = snap.rows.slice(0, 10);
-    const maxV = Math.max(1, rows[0]?.value || 1);
-    const barX = 320;
+    const rows = (snap.rows || []).slice(0, 10);
+    let maxV = 1;
+    for (const r of rows) {
+      const v = visualVal?.get(r.key) ?? r.value;
+      if (v > maxV) maxV = v;
+    }
+    const barX = 330;
     const barW = W - barX - 180;
-    const rowStep = 48;
-    rows.forEach((r, idx) => {
-      const y = 148 + idx * rowStep;
+    const rowStep = Math.floor((H - 196) / 10);
+
+    // Date watermark in lower right
+    ctx.save();
+    ctx.fillStyle = dark ? "rgba(242,236,224,0.14)" : "rgba(31,27,22,0.11)";
+    ctx.font = '500 46px Georgia, "Iowan Old Style", serif';
+    ctx.textAlign = "right";
+    ctx.fillText(snap.label || snap.date || "", W - 62, H - 62);
+    ctx.restore();
+
+    for (let idx = 0; idx < rows.length; idx++) {
+      const r = rows[idx];
+      const rankPos = visualRank?.has(r.key) ? visualRank.get(r.key) : idx;
+      const valNow = visualVal?.has(r.key) ? visualVal.get(r.key) : r.value;
+      const y = 144 + rankPos * rowStep;
+
       ctx.fillStyle = muted;
       ctx.font = '600 13px ui-monospace, Menlo, monospace';
       ctx.textAlign = "right";
@@ -1375,17 +1460,143 @@
       ctx.fillStyle = track;
       ctx.fillRect(barX, y + 5, barW, 24);
       ctx.fillStyle = r.color;
-      ctx.fillRect(barX, y + 5, Math.max(8, (r.value / maxV) * barW), 24);
+      ctx.fillRect(barX, y + 5, Math.max(8, (valNow / maxV) * barW), 24);
 
       ctx.fillStyle = ink;
       ctx.font = '600 13px ui-monospace, Menlo, monospace';
       ctx.textAlign = "right";
-      ctx.fillText(state.lbMetric === "count" ? formatCount(r.count) : formatMoney(r.spend), W - 60, y + 22);
-    });
+      ctx.fillText(state.lbMetric === "count" ? formatCount(valNow) : formatMoney(valNow), W - 60, y + 22);
+    }
 
+    if (typeof progress === "number") {
+      const pW = W - 120;
+      ctx.fillStyle = track;
+      ctx.fillRect(60, H - 42, pW, 4);
+      ctx.fillStyle = accent;
+      ctx.fillRect(60, H - 42, Math.max(0, Math.min(1, progress)) * pW, 4);
+    }
+  }
+
+  function exportLeaderboardSharePng() {
+    const snap = interpolateLeaderboard(state.lbFloatIndex);
+    if (!snap || !snap.rows?.length) return;
+    const W = 1200;
+    const H = 680;
+    const dpr = 2;
+    const canvas = document.createElement("canvas");
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    const ctx = canvas.getContext?.("2d");
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+    paintLeaderboardBroadsheetFrame(ctx, W, H, snap);
     canvas.toBlob((blob) => {
       if (blob) triggerBlobDownload(blob, `milkweed-leaderboard-${snap.date || "snapshot"}.png`);
     }, "image/png");
+  }
+
+  function stopVideoRecording() {
+    if (lbRecordAbortCtrl) {
+      lbRecordAbortCtrl.abort();
+      lbRecordAbortCtrl = null;
+    }
+    state.lbRecording = false;
+    state.lbRecordPct = 0;
+    updateRecordButtonLabel();
+  }
+
+  function updateRecordButtonLabel() {
+    const btn = document.getElementById("mw-lb-record-video");
+    if (!btn) return;
+    btn.textContent = state.lbRecording ? `Stop (${state.lbRecordPct}%)` : "Record Video";
+  }
+
+  async function recordLeaderboardVideo() {
+    if (state.lbRecording) {
+      stopVideoRecording();
+      return;
+    }
+    const frames = state.lbData?.frames || [];
+    if (frames.length <= 1 || typeof MediaRecorder !== "function") return;
+    const canvas = document.createElement("canvas");
+    const W = 1280;
+    const H = 720;
+    canvas.width = W;
+    canvas.height = H;
+    if (typeof canvas.captureStream !== "function") return;
+    const ctx = canvas.getContext?.("2d");
+    if (!ctx) return;
+
+    const mimeCandidates = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
+    const mimeType =
+      typeof MediaRecorder.isTypeSupported === "function"
+        ? mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || ""
+        : "";
+
+    const ctrl = new AbortController();
+    lbRecordAbortCtrl = ctrl;
+    state.lbRecording = true;
+    state.lbRecordPct = 0;
+    updateRecordButtonLabel();
+
+    const stream = canvas.captureStream(30);
+    const chunks = [];
+    const recorder = new MediaRecorder(
+      stream,
+      mimeType ? { mimeType, videoBitsPerSecond: 4_500_000 } : { videoBitsPerSecond: 4_500_000 }
+    );
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    };
+
+    const donePromise = new Promise((resolve) => {
+      recorder.onstop = () => resolve();
+    });
+    recorder.start(250);
+
+    const maxIdx = frames.length - 1;
+    const fps = 30;
+    const raceFrames = Math.max(90, Math.min(300, Math.round(9.5 * fps)));
+    const holdFrames = Math.round(1.5 * fps);
+    const totalOutFrames = raceFrames + holdFrames;
+    const visualRank = new Map();
+    const visualVal = new Map();
+
+    try {
+      for (let f = 0; f <= totalOutFrames; f++) {
+        if (ctrl.signal.aborted) break;
+        const progress = Math.min(1, f / raceFrames);
+        const snap = interpolateLeaderboard(progress * maxIdx);
+        for (const r of snap.rows) {
+          const prevR = visualRank.has(r.key) ? visualRank.get(r.key) : state.lbTopN;
+          visualRank.set(r.key, f === 0 ? r.rank : prevR + (r.rank - prevR) * 0.24);
+          const prevV = visualVal.has(r.key) ? visualVal.get(r.key) : r.value;
+          visualVal.set(r.key, f === 0 ? r.value : prevV + (r.value - prevV) * 0.35);
+        }
+        paintLeaderboardBroadsheetFrame(ctx, W, H, snap, { visualRank, visualVal, progress });
+        const pct = Math.min(99, Math.round((f / totalOutFrames) * 100));
+        if (pct !== state.lbRecordPct) {
+          state.lbRecordPct = pct;
+          updateRecordButtonLabel();
+        }
+        await new Promise((r) => setTimeout(r, Math.round(1000 / fps)));
+      }
+    } finally {
+      try {
+        if (recorder.state !== "inactive") recorder.stop();
+      } catch (_) {}
+      stream.getTracks?.().forEach((t) => t.stop?.());
+      await donePromise;
+      const wasAborted = ctrl.signal.aborted;
+      if (lbRecordAbortCtrl === ctrl) lbRecordAbortCtrl = null;
+      state.lbRecording = false;
+      state.lbRecordPct = 0;
+      updateRecordButtonLabel();
+      if (!wasAborted && chunks.length > 0) {
+        const blob = new Blob(chunks, { type: mimeType || "video/webm" });
+        triggerBlobDownload(blob, `milkweed-leaderboard-race-${state.startDate || "range"}.webm`);
+      }
+    }
   }
 
   // --- Vendors Over Time SVG Renderer ---
@@ -1459,6 +1670,48 @@
       renderPageContents();
     });
 
+    const metricSeg = document.createElement("div");
+    metricSeg.className = "mw-hub-seg";
+    metricSeg.setAttribute("role", "group");
+    metricSeg.setAttribute("aria-label", "Y-axis metric");
+    for (const m of [
+      { k: "count", l: "# Txns" },
+      { k: "spend", l: "$ Spend" },
+    ]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.id = `mw-ven-metric-${m.k}`;
+      b.textContent = m.l;
+      b.setAttribute("aria-pressed", state.vendorMetric === m.k ? "true" : "false");
+      b.addEventListener("click", () => {
+        if (state.vendorMetric === m.k) return;
+        state.vendorMetric = m.k;
+        renderPageContents();
+      });
+      metricSeg.appendChild(b);
+    }
+
+    const scaleSeg = document.createElement("div");
+    scaleSeg.className = "mw-hub-seg";
+    scaleSeg.setAttribute("role", "group");
+    scaleSeg.setAttribute("aria-label", "Y-axis scale");
+    for (const sc of [
+      { k: "linear", l: "Linear" },
+      { k: "log", l: "Log" },
+    ]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.id = `mw-ven-scale-${sc.k}`;
+      b.textContent = sc.l;
+      b.setAttribute("aria-pressed", state.vendorScale === sc.k ? "true" : "false");
+      b.addEventListener("click", () => {
+        if (state.vendorScale === sc.k) return;
+        state.vendorScale = sc.k;
+        renderPageContents();
+      });
+      scaleSeg.appendChild(b);
+    }
+
     const modeSeg = document.createElement("div");
     modeSeg.className = "mw-hub-seg";
     modeSeg.setAttribute("role", "group");
@@ -1498,7 +1751,7 @@
     csvBtn.disabled = data.vendors.length === 0;
     csvBtn.addEventListener("click", () => exportVendorsCsv(data));
 
-    controls.append(topSel, bucketSel, modeSeg, pngBtn, csvBtn);
+    controls.append(topSel, bucketSel, metricSeg, scaleSeg, modeSeg, pngBtn, csvBtn);
     head.append(title, controls);
     card.appendChild(head);
     const chartWrap = document.createElement("div");
@@ -1525,29 +1778,30 @@
     const plotW = svgWidth - padL - padR;
     const plotH = svgHeight - padT - padB;
 
+    const isSpend = state.vendorMetric === "spend";
+    const isLog = state.vendorScale === "log";
     let maxY = 1;
     for (const v of visibleVendors) {
-      const arr = state.cumulativeVendors ? v.cumulativeCounts : v.counts;
+      const arr = getVendorSeriesValues(v);
       for (const val of arr) if (val > maxY) maxY = val;
     }
-    const yTicks = computeNiceIntTicks(maxY);
-    const yMax = yTicks[yTicks.length - 1] || 1;
+    const axis = computeVendorAxisScale(maxY, { isSpend, isLog });
     const nBuckets = data.buckets.length;
     const xAt = (i) => (nBuckets <= 1 ? padL + plotW / 2 : padL + (i / (nBuckets - 1)) * plotW);
-    const yAt = (val) => padT + plotH - (val / yMax) * plotH;
+    const yAt = (val) => padT + plotH - axis.normalize(val) * plotH;
 
     const svg = createSvgEl("svg", {
       class: "mw-ven-svg",
       viewBox: `0 0 ${svgWidth} ${svgHeight}`,
       role: "img",
-      "aria-label": `Top ${visibleVendors.length} vendors by number of transactions over time`,
+      "aria-label": `Top ${visibleVendors.length} vendors by ${isSpend ? "spend" : "number of transactions"} over time`,
     });
 
     const axisColor = state.dark ? "rgba(255,255,255,0.09)" : "rgba(25,25,24,0.1)";
-    const labelColor = state.dark ? "#a1a19d" : "#5d5d59";
+    const labelColor = state.dark ? "#a89f91" : "#5e554a";
 
-    // Horizontal Y gridlines & integer ticks
-    for (const tick of yTicks) {
+    // Horizontal Y gridlines & ticks
+    for (const tick of axis.ticks) {
       const y = yAt(tick);
       svg.appendChild(
         createSvgEl("line", { x1: padL, y1: y, x2: svgWidth - padR, y2: y, stroke: axisColor, "stroke-width": 1 })
@@ -1559,7 +1813,7 @@
         fill: labelColor,
         "font-size": "11",
       });
-      t.textContent = String(tick);
+      t.textContent = formatAxisTick(tick, isSpend);
       svg.appendChild(t);
     }
 
@@ -1573,7 +1827,14 @@
       "font-size": "11",
       "font-weight": "600",
     });
-    yTitle.textContent = state.cumulativeVendors ? "Cumulative transactions" : "# of transactions";
+    const baseAxisLabel = isSpend
+      ? state.cumulativeVendors
+        ? "Cumulative spend ($)"
+        : "Spend ($)"
+      : state.cumulativeVendors
+        ? "Cumulative transactions"
+        : "# of transactions";
+    yTitle.textContent = isLog ? `${baseAxisLabel} (log)` : baseAxisLabel;
     svg.appendChild(yTitle);
 
     // X axis labels (~7 evenly spaced)
@@ -1592,7 +1853,7 @@
 
     // Vendor polylines
     for (const v of visibleVendors) {
-      const arr = state.cumulativeVendors ? v.cumulativeCounts : v.counts;
+      const arr = getVendorSeriesValues(v);
       const pts = arr.map((val, i) => `${xAt(i).toFixed(1)},${yAt(val).toFixed(1)}`).join(" ");
       svg.appendChild(
         createSvgEl("polyline", {
@@ -1654,21 +1915,22 @@
         .map((v) => {
           const count = (state.cumulativeVendors ? v.cumulativeCounts : v.counts)[idx] || 0;
           const spend = (state.cumulativeVendors ? v.cumulativeSpends : v.spends)[idx] || 0;
-          if (count > 0) {
+          const plotted = isSpend ? spend : count;
+          if (plotted > 0) {
             dotNodes.push(
               createSvgEl("circle", {
                 cx: bx.toFixed(1),
-                cy: yAt(count).toFixed(1),
+                cy: yAt(plotted).toFixed(1),
                 r: "4.5",
                 fill: v.color,
-                stroke: state.dark ? "#161615" : "#ffffff",
+                stroke: state.dark ? "#15120f" : "#fcf9f2",
                 "stroke-width": "1.5",
               })
             );
           }
-          return { v, count, spend };
+          return { v, count, spend, plotted };
         })
-        .sort((a, b) => b.count - a.count || b.spend - a.spend);
+        .sort((a, b) => (isSpend ? b.spend - a.spend || b.count - a.count : b.count - a.count || b.spend - a.spend));
       replaceChildrenSafe(hoverDotsGroup, dotNodes);
 
       const tipChildren = [];
@@ -2009,7 +2271,16 @@
     lbPngBtn.disabled = frames.length === 0;
     lbPngBtn.addEventListener("click", () => exportLeaderboardSharePng());
 
-    topControls.append(playBtn, replayBtn, speedSel, lbPngBtn);
+    const lbVideoBtn = document.createElement("button");
+    lbVideoBtn.type = "button";
+    lbVideoBtn.id = "mw-lb-record-video";
+    lbVideoBtn.className = "mw-hub-btn";
+    lbVideoBtn.textContent = state.lbRecording ? `Stop (${state.lbRecordPct}%)` : "Record Video";
+    lbVideoBtn.title = "Record the animated merchant leaderboard race as a 1280×720 WebM video";
+    lbVideoBtn.disabled = frames.length <= 1;
+    lbVideoBtn.addEventListener("click", () => recordLeaderboardVideo());
+
+    topControls.append(playBtn, replayBtn, speedSel, lbPngBtn, lbVideoBtn);
     head.append(title, topControls);
     card.appendChild(head);
 
@@ -2497,6 +2768,7 @@
 
   function teardownHubPage() {
     stopLeaderboardLoop();
+    stopVideoRecording();
     document.documentElement?.removeAttribute?.("data-milkweed-hub-route");
     document.querySelectorAll?.(`[${HIDDEN_NATIVE_ATTR}="1"]`)?.forEach((el) => {
       el.removeAttribute?.(HIDDEN_NATIVE_ATTR);

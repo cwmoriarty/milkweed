@@ -641,7 +641,7 @@ export class AmazonClient {
 
     // 1. Fetch Physical Orders across relevant years with parallel batch pagination
     this.lastFetchWarnings = [];
-    const maxPagesPerYear = lookbackDays >= 365 ? 100 : lookbackDays >= 90 ? 25 : 8;
+    const maxPagesPerYear = lookbackDays >= 365 ? 100 : lookbackDays >= 90 ? 40 : 30;
     try {
       for (const year of years) {
         throwIfAborted(signal);

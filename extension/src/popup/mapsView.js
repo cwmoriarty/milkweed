@@ -24,6 +24,7 @@ export const RANGES = [
 
 export const PROVIDERS = [
   ["esri", "ArcGIS Map"],
+  ["osm", "OpenStreetMap"],
   ["esri-street", "Street Map"],
   ["esri-sat", "Satellite"],
   ["vector", "Vector only"],
@@ -715,8 +716,8 @@ export function createMapsView({ browserAPI, mountEl }) {
         const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 120 : 1;
         const dy = Number(e.deltaY) * unit;
         if (!Number.isFinite(dy) || dy === 0) return;
-        const sensitivity = e.ctrlKey ? 0.006 : 0.0025;
-        const delta = Math.max(-0.45, Math.min(0.45, -dy * sensitivity));
+        const sensitivity = e.ctrlKey ? 0.003 : 0.0011;
+        const delta = Math.max(-0.18, Math.min(0.18, -dy * sensitivity));
         zoomAt(delta, e.clientX - rect.left, e.clientY - rect.top);
       },
       { passive: false }

@@ -23,6 +23,12 @@ import {
   mergeAndDeduplicateReceipts,
   readReconciledOrdersLedger,
 } from "./officialRetailSync.js";
+import {
+  MONARCH_TX_CACHE_TTL_MS,
+  getScanCacheEntry,
+  setScanCacheEntry,
+  formatCacheAge,
+} from "../utils/scanCache.js";
 
 const AUTH_STATE_MAX_AGE_MS = 30 * 60 * 1000;
 
@@ -95,13 +101,38 @@ export async function runReconciliationScan({
   const [directReceipts, officialReceipts, importedReceipts, basePatterns] = await Promise.all([
     registry.fetchAllReceipts({ lookbackDays: receiptLookbackDays, onProgress, signal, forceRefresh }),
     typeof monarchClient?.fetchUnmatchedOfficialRetailOrders === "function"
-      ? monarchClient
-          .fetchUnmatchedOfficialRetailOrders({ daysBack: receiptLookbackDays, onProgress, signal })
-          .catch((e) => {
-            if (e?.name === "AbortError") throw e;
-            logDiag("scanPipeline.officialRetailOrders", e);
-            return [];
-          })
+      ? (async () => {
+          const officialCacheKey = "monarch:official_retail_orders";
+          if (!forceRefresh) {
+            const cachedOff = await getScanCacheEntry(officialCacheKey, { maxAgeMs: MONARCH_TX_CACHE_TTL_MS });
+            if (cachedOff?.data && Array.isArray(cachedOff.data.receipts) && Number(cachedOff.data.daysBack || 0) >= receiptLookbackDays) {
+              const cutoff = new Date();
+              cutoff.setDate(cutoff.getDate() - receiptLookbackDays);
+              const hydrated = cachedOff.data.receipts
+                .map((r) => (r instanceof NormalizedReceipt ? r : new NormalizedReceipt(r)))
+                .filter((r) => !r.orderDate || r.orderDate >= cutoff);
+              onProgress?.(
+                `Monarch Retail Sync: cached ${hydrated.length} unmatched official order(s) (${formatCacheAge(cachedOff.ageMs)}, 0 GraphQL calls).`
+              );
+              return hydrated;
+            }
+          }
+          const freshOff = await monarchClient
+            .fetchUnmatchedOfficialRetailOrders({ daysBack: receiptLookbackDays, onProgress, signal })
+            .catch((e) => {
+              if (e?.name === "AbortError") throw e;
+              logDiag("scanPipeline.officialRetailOrders", e);
+              return null;
+            });
+          if (Array.isArray(freshOff) && !signal?.aborted) {
+            await setScanCacheEntry(officialCacheKey, {
+              daysBack: receiptLookbackDays,
+              receipts: serializeCompact(freshOff),
+            });
+            return freshOff;
+          }
+          return [];
+        })()
       : Promise.resolve([]),
     (async () => {
       try {

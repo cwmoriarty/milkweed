@@ -475,6 +475,11 @@ test("monarchRetailSyncPage includes modern filter chips, search input, Copy tex
   assert.match(rsSrc, /"Issues"/);
   assert.match(rsSrc, /"Copy all"/);
   assert.match(rsSrc, /mw-rs-log-status/);
+  assert.match(rsSrc, /mw-rs-export-csv/);
+  assert.match(rsSrc, /mw-rs-print-ledger/);
+  assert.match(rsSrc, /mw-rs-refresh-btn/);
+  assert.match(rsSrc, /exportCpaItemizedCsv/);
+  assert.match(rsSrc, /printReconciliationLedger/);
 });
 
 test("Walmart fixes: captures yearless DOM dates, purchaseDate/totals/lineItems, _next/data buildId, and emits verbose logs", async () => {

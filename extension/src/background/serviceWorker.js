@@ -22,6 +22,7 @@ const MILKWEED_APP_PATH = "src/popup/popup.html";
 const MONARCH_MAIN_SCRIPT_ID = "milkweed-monarch-main-hook";
 
 let mainScriptRegPromise = null;
+let cachedScanMonarchClient = null;
 
 async function ensureMonarchMainWorldScript({ force = false } = {}) {
   const scripting = browserAPI?.scripting;
@@ -503,10 +504,15 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, t
 
     try {
       const stored = await browserAPI?.storage?.local?.get(["monarch_token", "learned_category_rules"]);
-      const monarchClient = new MonarchClient(stored?.monarch_token || null);
+      const storedToken = stored?.monarch_token || null;
+      let monarchClient = cachedScanMonarchClient;
+      if (!monarchClient || (storedToken && monarchClient.token !== storedToken)) {
+        monarchClient = new MonarchClient(storedToken);
+      }
       if (!monarchClient.token) {
         await monarchClient.autoDetectToken();
       }
+      cachedScanMonarchClient = monarchClient;
 
       const { state } = await runReconciliationScan({
         registry: new ConnectorRegistry(),

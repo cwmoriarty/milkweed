@@ -654,6 +654,30 @@ test("monarchTransactionMap.js uses no innerHTML, adds Monarch sidebar Map tab, 
   assert.match(page.textContent, /2 places · 0 unlocated/);
   assert.match(page.textContent, /Neighborhood Cafe, Cambridge, MA/);
 
+  // Verify OpenStreetMap option, Save PNG button, coords badge, direct Google Maps links, and 6-mode rotating sort
+  const providerSel = ctx.document.getElementById("mw-map-provider");
+  assert.ok(providerSel);
+  assert.ok(
+    providerSel.children.some((o) => o.value === "osm" && /OpenStreetMap/i.test(o.textContent)),
+    "In-Monarch Map provider dropdown must include OpenStreetMap"
+  );
+  assert.ok(ctx.document.getElementById("mw-map-export-png"), "Save PNG atlas export button must exist");
+  assert.ok(page.querySelector(".mw-map-coords"), "Cartographic coordinate readout must render");
+  assert.ok(page.querySelector(".mw-map-card-gmaps"), "Direct Google Maps link must appear on unexpanded place cards");
+
+  const sortBtn = ctx.document.getElementById("mw-map-sort-btn");
+  assert.ok(sortBtn, "Rotating sort button must exist in Places sidebar");
+  assert.equal(sortBtn.textContent, "Sort: Amount High–Low");
+  // Click 6 times to rotate cleanly through all 6 modes back to start
+  const seenSortLabels = [sortBtn.textContent];
+  for (let i = 0; i < 6; i++) {
+    ctx.document.getElementById("mw-map-sort-btn").click();
+    seenSortLabels.push(ctx.document.getElementById("mw-map-sort-btn").textContent);
+  }
+  assert.equal(seenSortLabels[0], seenSortLabels[6], "Sort button must wrap back around after 6 clicks");
+  assert.ok(seenSortLabels.includes("Sort: Near → Far"));
+  assert.ok(seenSortLabels.includes("Sort: Qty High–Low"));
+
   // Also test live progress message listener, persistent search input node, and non-destructive calendar day filter
   assert.equal(typeof runtimeMsgListener, "function");
   const searchBefore = ctx.document.getElementById("mw-map-search");

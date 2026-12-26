@@ -121,6 +121,7 @@ export class TargetConnector extends BaseConnector {
     this.baseUrl = "https://www.target.com";
     this._cachedApiKey = null;
     this._refreshedApiKeyFromWeb = false;
+    this._profileEndpointUnavailable = false;
     this.preferTabProxy = false;
     this._autoProxyTabId = null;
     this._autoProxyTabPromise = null;
@@ -534,12 +535,17 @@ export class TargetConnector extends BaseConnector {
   }
 
   async _fetchTargetProfileEmail({ allowAutoTab = false, signal = null } = {}) {
+    if (this._profileEndpointUnavailable) return null;
     try {
       const apiKey = await this._resolveApiKey();
       const res = await this._fetchTargetApiJson(
         `${TARGET_API_BASE}/guest_profile/v1/profile?key=${encodeURIComponent(apiKey)}`,
         { allowAutoTab, signal }
       );
+      if (res && Number(res.status) === 404) {
+        this._profileEndpointUnavailable = true;
+        return null;
+      }
       const d = res?.data;
       const candidates = [
         d?.email,
@@ -571,6 +577,11 @@ export class TargetConnector extends BaseConnector {
 
   _extractEmailFromOrderPayload(obj) {
     if (!obj || typeof obj !== "object") return null;
+    const addrList = Array.isArray(obj.addresses)
+      ? obj.addresses
+      : obj.addresses && typeof obj.addresses === "object"
+        ? [obj.addresses]
+        : [];
     const candidates = [
       obj.guest_email,
       obj.customer_email,
@@ -580,6 +591,7 @@ export class TargetConnector extends BaseConnector {
       obj.guest?.email_address,
       obj.billing_address?.email,
       obj.shipping_address?.email,
+      ...addrList.flatMap((a) => [a?.email, a?.email_address]),
       obj.payment_summary?.email,
       obj.fulfillments?.[0]?.recipient?.email,
       obj.order_information?.[0]?.guest_email,
@@ -593,12 +605,34 @@ export class TargetConnector extends BaseConnector {
 
   _extractNameFromOrderPayload(obj) {
     if (!obj || typeof obj !== "object") return null;
+    const addrList = (Array.isArray(obj.addresses)
+      ? obj.addresses
+      : obj.addresses && typeof obj.addresses === "object"
+        ? [obj.addresses]
+        : []
+    ).filter((a) => {
+      if (!a || typeof a !== "object") return false;
+      const types = Array.isArray(a.types) ? a.types : a.address_type ? [a.address_type] : a.type ? [a.type] : [];
+      if (types.some((t) => /store|pickup|warehouse|location/i.test(String(t || "")))) return false;
+      if (a.store_id || a.location_id) return false;
+      const fn = String(a.first_name || a.firstName || "").trim();
+      if (fn && a.city && fn.toLowerCase() === String(a.city).trim().toLowerCase()) return false;
+      return true;
+    });
+    const addrFirst =
+      addrList.map((a) => a?.first_name || a?.firstName || "").find((v) => String(v || "").trim().length >= 2) || "";
     const first =
       obj.guest?.first_name ||
+      obj.guest?.firstName ||
       obj.billing_address?.first_name ||
+      obj.billing_address?.firstName ||
       obj.shipping_address?.first_name ||
+      obj.shipping_address?.firstName ||
+      addrFirst ||
       obj.fulfillments?.[0]?.recipient?.first_name ||
+      obj.fulfillments?.[0]?.recipient?.firstName ||
       obj.first_name ||
+      obj.firstName ||
       "";
     const clean = String(first || "").replace(/\s+/g, " ").trim();
     return clean.length >= 2 && clean.length <= 32 ? clean : null;
@@ -641,7 +675,7 @@ export class TargetConnector extends BaseConnector {
           email =
             this._extractEmailFromOrderPayload(firstOrder) ||
             this._extractEmailFromOrderPayload(probe?.data);
-          if (!email && !accountLabel) {
+          if (!email) {
             const firstName = this._extractNameFromOrderPayload(firstOrder);
             if (firstName) {
               accountLabel = firstName;
@@ -690,16 +724,25 @@ export class TargetConnector extends BaseConnector {
 
       if (validOrdersPayload) {
         const firstOrder = (data.orders || data.order_summaries || [])[0];
-        let apiEmail = normalizeAccountEmail(firstOrder?.guest_email || firstOrder?.email || data?.guest_email);
+        let apiEmail =
+          this._extractEmailFromOrderPayload(firstOrder) || this._extractEmailFromOrderPayload(data);
         if (!apiEmail) {
           apiEmail = await this._fetchTargetProfileEmail({ allowAutoTab: Boolean(allowEmailTabLookup) });
         }
         const email = apiEmail || (await getCachedConnectorEmail(this.id));
         if (apiEmail) await cacheConnectorEmail(this.id, apiEmail);
+        let accountLabel = email || (await getCachedConnectorLabel(this.id));
+        if (!accountLabel) {
+          const firstName = this._extractNameFromOrderPayload(firstOrder);
+          if (firstName) {
+            accountLabel = firstName;
+            await cacheConnectorLabel(this.id, firstName);
+          }
+        }
         return {
           authenticated: true,
           email: email || undefined,
-          userIdentifier: email || "Target Circle Session",
+          userIdentifier: accountLabel || "Target Circle Session",
         };
       }
       await cacheConnectorEmail(this.id, null);
@@ -784,7 +827,7 @@ export class TargetConnector extends BaseConnector {
           const ordEmail = this._extractEmailFromOrderPayload(rawOrder);
           if (ordEmail) {
             cacheConnectorEmail(this.id, ordEmail).catch(() => {});
-          } else {
+          } else if (purchaseType !== "STORE") {
             const ordName = this._extractNameFromOrderPayload(rawOrder);
             if (ordName) cacheConnectorLabel(this.id, ordName).catch(() => {});
           }
