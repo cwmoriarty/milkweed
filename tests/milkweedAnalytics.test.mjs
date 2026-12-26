@@ -652,3 +652,28 @@ test("Maps tab supports 5 years / All time ranges and rotates sort through dista
   assert.deepEqual(sortPurchasePlaces(sample, "spend_desc", origin).map((p) => p.key), ["cambridge", "sf", "ny"]);
   assert.deepEqual(sortPurchasePlaces(sample, "spend_asc", origin).map((p) => p.key), ["ny", "sf", "cambridge"]);
 });
+
+test("vendorAnalytics handles unsorted transactions accurately and scopes totalTransactions to active window", () => {
+  const unsorted = [
+    { id: "3", date: "2026-03-15", amount: -30, spend: 30, merchant: "Whole Foods", merchantKey: "whole foods", category: "Groceries", isTransfer: false },
+    { id: "1", date: "2026-01-10", amount: -12, spend: 12, merchant: "Tatte", merchantKey: "tatte", category: "Coffee", isTransfer: false },
+    { id: "2", date: "2026-02-20", amount: -45, spend: 45, merchant: "Whole Foods", merchantKey: "whole foods", category: "Groceries", isTransfer: false },
+  ];
+  const timeline = buildVendorTimelineSeries(unsorted, { bucketMode: "month" });
+  assert.equal(timeline.startDate, "2026-01-10");
+  assert.equal(timeline.endDate, "2026-03-15");
+  assert.equal(timeline.buckets.length, 3);
+  assert.equal(timeline.totalTransactions, 3);
+
+  const clipped = buildVendorTimelineSeries(unsorted, {
+    startDate: "2026-02-01",
+    endDate: "2026-03-31",
+    bucketMode: "month",
+  });
+  assert.equal(clipped.totalTransactions, 2, "Out-of-window rows must not inflate totalTransactions");
+
+  const lb = buildMerchantLeaderboardFrames(unsorted);
+  assert.equal(lb.startDate, "2026-01-10");
+  assert.equal(lb.endDate, "2026-03-15");
+  assert.ok(lb.frames.length >= 2);
+});

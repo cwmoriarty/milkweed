@@ -5,39 +5,39 @@
 
 export const VENDOR_PALETTE = Object.freeze([
   "#74c69d", // milkweed green
-  "#ff692d", // monarch orange
-  "#38bdf8", // sky
-  "#f59e0b", // amber
-  "#a78bfa", // violet
-  "#fb7185", // coral
-  "#2dd4bf", // teal
-  "#a3e635", // lime
-  "#818cf8", // indigo
-  "#f472b6", // rose
-  "#22d3ee", // cyan
-  "#eab308", // gold
+  "#e07a5f", // terracotta
+  "#d4a359", // brass ochre
+  "#7ba6c2", // slate steel
+  "#b5838d", // vintage rose
+  "#a3b18a", // sage olive
+  "#c98a5b", // burnt sienna
+  "#8fa8c8", // denim slate
+  "#d69f7e", // sandstone
+  "#6b9080", // verdigris
+  "#bc6c64", // rust crimson
+  "#c4b28a", // parchment gold
 ]);
 
 export const VENDOR_PALETTE_LIGHT = Object.freeze([
   "#2d6a4f", // milkweed light-mode green
-  "#e8591c", // monarch orange
-  "#0284c7", // sky
-  "#d97706", // amber
-  "#7c3aed", // violet
-  "#e11d48", // coral
-  "#0d9488", // teal
-  "#65a30d", // lime
-  "#4f46e5", // indigo
-  "#db2777", // rose
-  "#0891b2", // cyan
-  "#ca8a04", // gold
+  "#b84a27", // terracotta ink
+  "#9c6b27", // antique brass
+  "#2c5d7c", // prussian blue
+  "#844052", // burgundy
+  "#5a7247", // moss olive
+  "#a0522d", // sienna
+  "#48607e", // slate indigo
+  "#9a5b32", // copper
+  "#38665c", // pine teal
+  "#8f3b3b", // brick red
+  "#7c6a3e", // raw umber
 ]);
 
 const TRANSFER_CATEGORY_RE =
   /\b(?:transfer|credit card payment|payment|paycheck|income|interest|dividend|investment|brokerage|401k|ira|internal|balance adjustment)\b/i;
 
 const TRANSFER_MERCHANT_RE =
-  /\b(?:autopay|online payment|ach\b|wire transfer|direct dep|payroll|chase credit crd|amex epayment|citi card online|capital one mobile pmt|discover e-payment)\b/i;
+  /\b(?:autopay|online payment|ach\b|wire transfer|direct dep|payroll|plan contribution|money market|index fund|fidelity|vanguard|schwab|401k|roth ira|chase credit crd|amex epayment|citi card online|capital one mobile pmt|discover e-payment)\b/i;
 
 export function normalizeVendorKey(name) {
   return String(name || "Unknown")
@@ -164,13 +164,15 @@ export function buildVendorTimelineSeries(
     dark = true,
   } = {}
 ) {
-  const rows = (transactions || []).filter((t) => {
-    if (!t || !t.date) return false;
-    if (!includeTransfers && t.isTransfer) return false;
-    if (t.amount >= 0) return false; // Spending transactions
-    if (categoryFilter && t.category !== categoryFilter) return false;
-    return true;
-  });
+  const rows = (transactions || [])
+    .filter((t) => {
+      if (!t || !t.date) return false;
+      if (!includeTransfers && t.isTransfer) return false;
+      if (t.amount >= 0) return false; // Spending transactions
+      if (categoryFilter && t.category !== categoryFilter) return false;
+      return true;
+    })
+    .sort((a, b) => String(a.date).localeCompare(String(b.date)));
 
   const minDate = startDate || rows[0]?.date || formatUtcIso(new Date());
   const maxDate = endDate || rows[rows.length - 1]?.date || formatUtcIso(new Date());
@@ -188,10 +190,13 @@ export function buildVendorTimelineSeries(
 
   // Aggregate vendor totals and per-bucket arrays
   const vendorAgg = new Map();
+  let inWindowCount = 0;
   for (const t of rows) {
+    if (t.date < minDate || t.date > maxDate) continue;
     const bKey = bucketStartForDate(t.date, granularity);
     const bi = bucketIdx.get(bKey);
     if (bi === undefined) continue;
+    inWindowCount += 1;
     const vKey = t.merchantKey || normalizeVendorKey(t.merchant);
     let rec = vendorAgg.get(vKey);
     if (!rec) {
@@ -253,7 +258,7 @@ export function buildVendorTimelineSeries(
     vendors: topVendors,
     maxCount: Math.max(1, maxCount),
     maxCumulativeCount: Math.max(1, maxCumulativeCount),
-    totalTransactions: rows.length,
+    totalTransactions: inWindowCount,
   };
 }
 
@@ -271,13 +276,15 @@ export function buildMerchantLeaderboardFrames(
     dark = true,
   } = {}
 ) {
-  const rows = (transactions || []).filter((t) => {
-    if (!t || !t.date) return false;
-    if (!includeTransfers && t.isTransfer) return false;
-    if (t.amount >= 0) return false;
-    if (categoryFilter && t.category !== categoryFilter) return false;
-    return true;
-  });
+  const rows = (transactions || [])
+    .filter((t) => {
+      if (!t || !t.date) return false;
+      if (!includeTransfers && t.isTransfer) return false;
+      if (t.amount >= 0) return false;
+      if (categoryFilter && t.category !== categoryFilter) return false;
+      return true;
+    })
+    .sort((a, b) => String(a.date).localeCompare(String(b.date)));
 
   if (rows.length === 0) {
     return { frames: [], merchants: {}, startDate, endDate, windowMode };

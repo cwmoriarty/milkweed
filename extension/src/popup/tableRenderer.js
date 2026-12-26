@@ -425,6 +425,8 @@ function getMatchSortKeyValue(match, sortBy) {
   }
 }
 
+const MATCH_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
 export function sortMatchEntries(entries, sortBy = "default") {
   if (!sortBy || sortBy === "default") return entries;
   const asc = sortBy.endsWith("_asc");
@@ -435,7 +437,7 @@ export function sortMatchEntries(entries, sortBy = "default") {
     if (va === null) return 1;
     if (vb === null) return -1;
     if (typeof va === "string" || typeof vb === "string") {
-      const cmp = String(va).localeCompare(String(vb));
+      const cmp = MATCH_SORT_COLLATOR.compare(String(va), String(vb));
       if (cmp !== 0) return asc ? cmp : -cmp;
       return a.index - b.index;
     }

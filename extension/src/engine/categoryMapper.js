@@ -138,7 +138,8 @@ const CATEGORY_RULES = [
       "ottoman", "rug", "curtain", "curtains", "lamp", "cookware", "skillet",
       "frying pan", "saucepan", "dutch oven", "baking sheet", "kettle", "blender",
       "toaster", "air fryer", "coffee maker", "aeropress", "mug", "tumbler",
-      "water bottle", "dinnerware", "utensil", "tupperware", "storage bin"
+      "water bottle", "dinnerware", "utensil", "tupperware", "storage bin",
+      "candle", "candles", "tea light", "candle holder", "bird feeder", "birdhouse"
     ],
   },
   {
@@ -159,14 +160,21 @@ const CATEGORY_RULES = [
       "food", "snack", "snacks", "coffee", "espresso", "tea", "matcha", "organic",
       "seasoning", "sauce", "salsa", "spice", "cereal", "oatmeal", "granola", "candy",
       "chocolate", "protein bar", "protein", "bars", "apricot", "gummy", "soda",
-      "sparkling water", "juice", "kombucha", "whole foods", "amazon fresh", "roast",
-      "salmon", "chicken", "beef", "turkey", "bacon", "sausage", "cheese", "yogurt",
-      "butter", "eggs", "bread", "bagel", "tortilla", "pasta", "rice", "quinoa",
-      "beans", "lentils", "olive oil", "avocado oil", "vinegar", "honey", "syrup",
-      "flour", "sugar", "baking", "almonds", "cashews", "walnuts", "pistachios",
-      "peanut butter", "jelly", "crackers", "chips", "popcorn", "pretzels", "cookies",
-      "adobo", "milk", "water", "grocery", "groceries", "produce", "berries", "apples",
-      "bananas", "spinach", "salad", "frozen pizza", "broth", "soup"
+      "sparkling water", "seltzer", "juice", "kombucha", "whole foods", "365 by whole foods",
+      "amazon fresh", "roast", "salmon", "chicken", "beef", "steak", "pork", "turkey",
+      "bacon", "sausage", "shrimp", "tuna", "deli", "cheese", "cheddar", "mozzarella",
+      "parmesan", "feta", "brie", "cream cheese", "yogurt", "butter", "eggs", "bread",
+      "sourdough", "baguette", "croissant", "bagel", "tortilla", "pasta", "noodles",
+      "marinara", "rice", "quinoa", "beans", "lentils", "tofu", "hummus", "guacamole",
+      "pesto", "olive oil", "avocado oil", "vinegar", "honey", "syrup", "mustard",
+      "ketchup", "mayo", "mayonnaise", "pickles", "olives", "flour", "sugar", "baking",
+      "almonds", "cashews", "walnuts", "pistachios", "peanut butter", "jelly", "crackers",
+      "chips", "popcorn", "pretzels", "cookies", "ice cream", "oat milk", "almond milk",
+      "adobo", "milk", "water", "grocery", "groceries", "produce", "berries", "strawberries",
+      "blueberries", "apples", "bananas", "avocado", "avocados", "tomato", "tomatoes",
+      "onion", "onions", "garlic", "potato", "potatoes", "carrot", "carrots", "broccoli",
+      "asparagus", "cucumber", "lettuce", "arugula", "kale", "lemon", "lime", "mushroom",
+      "mushrooms", "spinach", "salad", "frozen pizza", "broth", "soup"
     ],
   },
 ];

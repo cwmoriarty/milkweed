@@ -18,7 +18,7 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-monarch-enhancements-style";
-  const STYLE_VERSION = "12";
+  const STYLE_VERSION = "13";
   const KILL_GOLDI_DIRECT_KEY = "milkweed_kill_goldi";
   const RECONCILED_ORDERS_KEY = "milkweed_reconciled_orders";
   const ACCOUNTS_AVG_ATTR = "data-milkweed-accounts-avg";
@@ -565,6 +565,7 @@
       "auto_sync_tier1",
       "lookback_days",
       "tolerance",
+      "tolerance_days",
       "split_mode",
       "custom_tag",
     ];
@@ -632,6 +633,13 @@
           const tol = Number(changes.tolerance.newValue);
           if (Number.isFinite(tol) && tol >= 0) {
             sidebarSettings.tolerance = tol;
+            sidebarFieldsChanged = true;
+          }
+        }
+        if (changes?.tolerance_days !== undefined) {
+          const days = Number(changes.tolerance_days.newValue);
+          if (Number.isFinite(days) && days >= 0) {
+            sidebarSettings.toleranceDays = days;
             sidebarFieldsChanged = true;
           }
         }
@@ -719,6 +727,10 @@
     if (data.tolerance !== undefined) {
       const tol = Number(data.tolerance);
       if (Number.isFinite(tol) && tol >= 0) sidebarSettings.tolerance = tol;
+    }
+    if (data.tolerance_days !== undefined) {
+      const days = Number(data.tolerance_days);
+      if (Number.isFinite(days) && days >= 0) sidebarSettings.toleranceDays = days;
     }
     if (data.split_mode) {
       sidebarSettings.splitMode = String(data.split_mode);
@@ -2705,7 +2717,7 @@
         }
       }
 
-      /* Full In-Monarch Milkweed Config Page (/settings/referrals) */
+      /* Full In-Monarch Milkweed Config Page (/settings/referrals) — Vintage Ledger */
       #${CONFIG_PAGE_ID} {
         max-inline-size: 780px;
         width: 100%;
@@ -2715,7 +2727,7 @@
         display: flex;
         flex-direction: column;
         gap: 18px;
-        color: var(--mw-cfg-text, #f3f3f1);
+        color: var(--mw-cfg-text, #efe9de);
         font-size: 14px;
         line-height: 1.45;
       }
@@ -2728,7 +2740,8 @@
         justify-content: space-between;
         gap: 16px;
         flex-wrap: wrap;
-        padding-bottom: 6px;
+        padding-bottom: 12px;
+        border-bottom: 3px double var(--mw-cfg-border, rgba(239, 233, 222, 0.14));
       }
       #${CONFIG_PAGE_ID} .mw-cfg-title-group {
         display: flex;
@@ -2737,23 +2750,26 @@
       }
       #${CONFIG_PAGE_ID} .mw-cfg-h1 {
         margin: 0;
-        font-size: 22px;
-        font-weight: 650;
-        line-height: 1.2;
+        font-family: Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+        font-size: 25px;
+        font-weight: 500;
+        letter-spacing: -0.015em;
+        line-height: 1.18;
         display: flex;
         align-items: baseline;
         gap: 8px;
       }
       #${CONFIG_PAGE_ID} .mw-cfg-ver {
-        font-size: 12.5px;
+        font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+        font-size: 12px;
         font-weight: 500;
-        font-style: italic;
-        color: var(--mw-cfg-muted, #a1a19d);
+        font-style: normal;
+        color: var(--mw-cfg-muted, #a69e92);
       }
       #${CONFIG_PAGE_ID} .mw-cfg-subtitle {
         margin: 3px 0 0 0;
         font-size: 13px;
-        color: var(--mw-cfg-muted, #a1a19d);
+        color: var(--mw-cfg-muted, #a69e92);
       }
       #${CONFIG_PAGE_ID} .mw-cfg-header-actions {
         display: flex;
@@ -2763,8 +2779,8 @@
       }
       #${CONFIG_PAGE_ID} .mw-cfg-card {
         border-radius: 12px;
-        background: var(--mw-cfg-card-bg, #222220);
-        border: 1px solid var(--mw-cfg-border, rgba(255, 255, 255, 0.1));
+        background: var(--mw-cfg-card-bg, #1c1a18);
+        border: 1px solid var(--mw-cfg-border, rgba(239, 233, 222, 0.12));
         padding: 16px 18px;
         display: flex;
         flex-direction: column;
@@ -2779,9 +2795,22 @@
       }
       #${CONFIG_PAGE_ID} .mw-cfg-card-title {
         margin: 0;
-        font-size: 15px;
-        font-weight: 600;
+        font-family: Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+        font-size: 16.5px;
+        font-weight: 500;
         line-height: 1.3;
+      }
+      @media (forced-colors: active) {
+        #${CONFIG_PAGE_ID} .mw-cfg-card,
+        #${CONFIG_PAGE_ID} .mw-cfg-btn,
+        #${CONFIG_PAGE_ID} .mw-cfg-select {
+          border: 1px solid CanvasText;
+        }
+        #${CONFIG_PAGE_ID} .mw-cfg-btn-primary {
+          forced-color-adjust: auto;
+          background: Highlight;
+          color: HighlightText;
+        }
       }
       #${CONFIG_PAGE_ID} .mw-cfg-row {
         display: flex;
@@ -6418,6 +6447,9 @@
     const selTol = page.querySelector?.("#mw-cfg-tolerance");
     if (selTol) selTol.value = Number(sidebarSettings.tolerance ?? 0.01).toFixed(2);
 
+    const selTolDays = page.querySelector?.("#mw-cfg-tolerance-days");
+    if (selTolDays) selTolDays.value = String(sidebarSettings.toleranceDays ?? 14);
+
     const selSplit = page.querySelector?.("#mw-cfg-split-mode");
     if (selSplit) selSplit.value = String(sidebarSettings.splitMode || "split");
 
@@ -6542,15 +6574,18 @@
     page.style.setProperty("--mw-cfg-soft", palette.dark ? "rgba(116, 198, 157, 0.14)" : "rgba(45, 106, 79, 0.11)");
     page.style.setProperty("--mw-cfg-card-bg", palette.cardBg);
     page.style.setProperty("--mw-cfg-border", palette.menuBorder);
-    page.style.setProperty("--mw-cfg-divider", palette.divider);
-    page.style.setProperty("--mw-cfg-btn-border", palette.buttonBorder);
-    page.style.setProperty("--mw-cfg-hover-bg", palette.menuHoverBg);
-    page.style.setProperty("--mw-cfg-input-bg", palette.dark ? "#181817" : "#f7f7f6");
-    page.style.setProperty("--mw-cfg-text", palette.textPrimary);
-    page.style.setProperty("--mw-cfg-muted", palette.textSecondary);
+    page.style.setProperty("color-scheme", palette.dark ? "dark" : "light");
+    page.style.setProperty("--mw-cfg-card-bg", palette.dark ? "#1c1a18" : "#fdfbf7");
+    page.style.setProperty("--mw-cfg-border", palette.dark ? "rgba(239, 233, 222, 0.12)" : "rgba(31, 27, 22, 0.14)");
+    page.style.setProperty("--mw-cfg-divider", palette.dark ? "rgba(239, 233, 222, 0.08)" : "rgba(31, 27, 22, 0.09)");
+    page.style.setProperty("--mw-cfg-btn-border", palette.dark ? "rgba(239, 233, 222, 0.20)" : "rgba(31, 27, 22, 0.20)");
+    page.style.setProperty("--mw-cfg-hover-bg", palette.dark ? "rgba(239, 233, 222, 0.06)" : "rgba(31, 27, 22, 0.05)");
+    page.style.setProperty("--mw-cfg-input-bg", palette.dark ? "#151412" : "#efe9df");
+    page.style.setProperty("--mw-cfg-text", palette.dark ? "#efe9de" : "#1f1b16");
+    page.style.setProperty("--mw-cfg-muted", palette.dark ? "#a69e92" : "#5e554a");
     page.style.setProperty(
       "--mw-cfg-switch-off",
-      palette.dark ? "rgba(255, 255, 255, 0.24)" : "rgba(25, 25, 24, 0.22)"
+      palette.dark ? "rgba(239, 233, 222, 0.24)" : "rgba(31, 27, 22, 0.22)"
     );
   }
 
@@ -6757,7 +6792,22 @@
       dot.className = `mw-cfg-dot ${!conn.enabled ? "is-off" : live?.authenticated ? "is-ok" : "is-warn"}`;
       dot.setAttribute("aria-hidden", "true");
 
-      const openHref = live?.signinUrl || conn.signinUrl || DEFAULT_CONNECTOR_SIGNIN_URLS[conn.id] || null;
+      const toSafeHttpHref = (u) => {
+        if (!u) return null;
+        const s = String(u).trim();
+        if (!/^https?:\/\//i.test(s)) return null;
+        if (typeof URL === "function") {
+          try {
+            const p = new URL(s);
+            return p.protocol === "https:" || p.protocol === "http:" ? p.href : null;
+          } catch (_) {
+            return null;
+          }
+        }
+        return s;
+      };
+
+      const openHref = toSafeHttpHref(live?.signinUrl || conn.signinUrl || DEFAULT_CONNECTOR_SIGNIN_URLS[conn.id]);
       let nameNode;
       if (openHref) {
         nameNode = document.createElement("a");
@@ -6785,6 +6835,9 @@
             ? conn.lastScanCount
             : 0;
       const acctEmail = live?.email || conn.email || null;
+      const friendlyIdentity =
+        acctEmail ||
+        (live?.userIdentifier && !/\bsession\b/i.test(String(live.userIdentifier)) ? live.userIdentifier : null);
 
       if (!conn.enabled) {
         const meta = document.createElement("span");
@@ -6792,8 +6845,8 @@
         meta.textContent = `Disabled · ${txCount} ${txCount === 1 ? "transaction" : "transactions"}`;
         right.appendChild(meta);
       } else if (live?.authenticated) {
-        const accountLabel = acctEmail || "Connected";
-        const logoutHref = live?.logoutUrl || conn.logoutUrl || DEFAULT_CONNECTOR_LOGOUT_URLS[conn.id] || null;
+        const accountLabel = friendlyIdentity || "Connected";
+        const logoutHref = toSafeHttpHref(live?.logoutUrl || conn.logoutUrl || DEFAULT_CONNECTOR_LOGOUT_URLS[conn.id]);
         if (logoutHref) {
           const outA = document.createElement("a");
           outA.className = "mw-cfg-ext-link";
@@ -7441,11 +7494,11 @@
       scheduleSync({ structural: hasChildList });
     });
     if (document.body) {
-      docObserver.observe(document.body, { childList: true, characterData: true, subtree: true });
+      docObserver.observe(document.body, { childList: true, subtree: true });
     } else {
       document.addEventListener("DOMContentLoaded", () => {
         if (document.body) {
-          docObserver.observe(document.body, { childList: true, characterData: true, subtree: true });
+          docObserver.observe(document.body, { childList: true, subtree: true });
         }
       });
     }

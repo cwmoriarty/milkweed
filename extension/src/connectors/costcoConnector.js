@@ -311,6 +311,7 @@ export class CostcoConnector extends BaseConnector {
     this._autoTabGen = 0;
     this._lastAuthDiag = null;
     this._lastGqlDiag = null;
+    this._workingSummaryVariant = null;
   }
 
   _isJwtTokenFresh(token) {
@@ -1041,11 +1042,16 @@ export class CostcoConnector extends BaseConnector {
     for (const tab of tabs) {
       throwIfAborted(signal);
       try {
-        const res = await this._sendTabMessageWithEnsure(tab.id, {
-          type: "COSTCO_DOM_SCRAPE",
-          lookbackDays,
-          waitForHydration: true,
-        });
+        const res = await this._sendTabMessageWithEnsure(
+          tab.id,
+          {
+            type: "COSTCO_DOM_SCRAPE",
+            lookbackDays,
+            waitForHydration: true,
+          },
+          "src/content/retailerProxy.js",
+          { signal, timeoutMs: 45_000 }
+        );
         if (res?.diag) {
           onProgress?.(
             `Costco (DOM tab #${tab.id}): quarters=${res.diag.quartersScanned ?? 1}, cards=${res.diag.candidateCards ?? 0}, warehouseCards=${res.diag.warehouseCards ?? 0}, receiptsParsed=${res.diag.warehouseModalsParsed ?? 0}, extracted=${res.orders?.length || 0}.`
@@ -1142,42 +1148,51 @@ export class CostcoConnector extends BaseConnector {
   }
 
   async _queryWarehouseSummaryChunk(headers, startDateObj, endDateObj, signal) {
-    const slashVars = {
-      startDate: fmtSlashDate(startDateObj),
-      endDate: fmtSlashDate(endDateObj),
-      documentType: "all",
-      documentSubType: "all",
-    };
-
-    let whJson = await this._postCostcoGraphql(
-      headers,
-      { query: COSTCO_RECEIPT_SUMMARY_GQL, variables: slashVars },
-      signal
-    );
-    if (!whJson?.data?.receiptsWithCounts) {
-      const isoVars = {
-        ...slashVars,
-        startDate: fmtIsoDate(startDateObj),
-        endDate: fmtIsoDate(endDateObj),
-      };
-      whJson = await this._postCostcoGraphql(
-        headers,
-        { query: COSTCO_RECEIPT_SUMMARY_GQL, variables: isoVars },
-        signal
-      );
+    const variants = [
+      {
+        key: "slash_all",
+        vars: {
+          startDate: fmtSlashDate(startDateObj),
+          endDate: fmtSlashDate(endDateObj),
+          documentType: "all",
+          documentSubType: "all",
+        },
+      },
+      {
+        key: "iso_all",
+        vars: {
+          startDate: fmtIsoDate(startDateObj),
+          endDate: fmtIsoDate(endDateObj),
+          documentType: "all",
+          documentSubType: "all",
+        },
+      },
+      {
+        key: "iso_upper",
+        vars: {
+          startDate: fmtIsoDate(startDateObj),
+          endDate: fmtIsoDate(endDateObj),
+          documentType: "RECEIPT",
+          documentSubType: "ALL",
+        },
+      },
+    ];
+    // Try memoized working variant first so multi-year chunk loops avoid 2 wasted GraphQL round-trips per chunk
+    if (this._workingSummaryVariant) {
+      variants.sort((a, b) => (a.key === this._workingSummaryVariant ? -1 : b.key === this._workingSummaryVariant ? 1 : 0));
     }
-    if (!whJson?.data?.receiptsWithCounts) {
-      const upperVars = {
-        startDate: fmtIsoDate(startDateObj),
-        endDate: fmtIsoDate(endDateObj),
-        documentType: "RECEIPT",
-        documentSubType: "ALL",
-      };
+
+    let whJson = null;
+    for (const v of variants) {
       whJson = await this._postCostcoGraphql(
         headers,
-        { query: COSTCO_RECEIPT_SUMMARY_GQL, variables: upperVars },
+        { query: COSTCO_RECEIPT_SUMMARY_GQL, variables: v.vars },
         signal
       );
+      if (whJson?.data?.receiptsWithCounts) {
+        this._workingSummaryVariant = v.key;
+        return whJson;
+      }
     }
     return whJson;
   }

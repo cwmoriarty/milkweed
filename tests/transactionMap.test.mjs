@@ -686,3 +686,146 @@ test("monarchTransactionMap.js uses no innerHTML, adds Monarch sidebar Map tab, 
   assert.equal(nativeTxList.getAttribute("data-milkweed-hidden-map-native"), null);
   assert.equal(ctx.document.title, "Dashboard | Monarch");
 });
+
+test("locationResolver avoids brand-name city, ambiguous airport, and company-suffix false positives + mounts cleanly without <main>", async () => {
+  // 1. False-positive guards
+  const bww = extractTransactionLocationClue({
+    merchant: "Buffalo Wild Wings",
+    plaidName: "BUFFALO WILD WINGS #0123",
+  });
+  assert.equal(bww.source, "unlocated", "Buffalo Wild Wings must not geocode to Buffalo, NY");
+
+  const bm = extractTransactionLocationClue({
+    merchant: "Boston Market",
+    plaidName: "BOSTON MARKET 442",
+  });
+  assert.equal(bm.source, "unlocated", "Boston Market must not geocode to Boston, MA");
+
+  const uaSf = extractTransactionLocationClue({
+    merchant: "United Airlines",
+    plaidName: "UNITED AIRLINES SAN FRANCISCO",
+  });
+  assert.notEqual(uaSf.label, "San Diego Airport (SAN)", "SAN FRANCISCO must never false-match SAN airport");
+
+  const roofing = extractTransactionLocationClue({
+    merchant: "Acme Roofing Co",
+    plaidName: "ACME ROOFING CO",
+  });
+  assert.equal(roofing.source, "unlocated", "ROOFING CO must not geocode to Colorado");
+
+  // 2. Binary-search temporal bias still locates travel-day unlocated merchant accurately
+  const travelBatch = resolveTransactionLocations([
+    { id: "t1", date: "2026-06-10", amount: -20, merchant: { name: "Blue Bottle" }, plaidName: "BLUE BOTTLE SAN FRANCISCO CA" },
+    { id: "t2", date: "2026-06-11", amount: -8, merchant: { name: "Corner Espresso" }, plaidName: "CORNER ESPRESSO" },
+    { id: "t3", date: "2026-06-01", amount: -50, merchant: { name: "Tatte" }, plaidName: "TATTE BOSTON MA" },
+    { id: "t4", date: "2026-06-02", amount: -40, merchant: { name: "Flour" }, plaidName: "FLOUR BOSTON MA" },
+  ]);
+  const espressoJob = travelBatch.pendingGeocodes.find((j) => /corner espresso/i.test(j.query));
+  assert.ok(espressoJob, "Unlocated physical coffee shop must produce a pending geocode job");
+  assert.ok(Math.abs(espressoJob.biasLat - 37.77) < 0.2, `Expected SF travel bias, got ${espressoJob.biasLat}`);
+
+  // 3. <main>-less Monarch shell: Map mounts inside wide right-hand sibling, leaving left sidebar untouched
+  const src = fs.readFileSync(
+    path.resolve(__dirname, "../extension/src/content/monarchTransactionMap.js"),
+    "utf8"
+  );
+  function mkEl(tag, rect) {
+    const attrs = new Map();
+    const styleProps = new Map();
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id: "",
+      className: "",
+      children: [],
+      parentElement: null,
+      style: {
+        setProperty(k, v) { styleProps.set(k, String(v)); },
+        getPropertyValue(k) { return styleProps.get(k) || ""; },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === "id") this.id = String(v); if (k === "class") this.className = String(v); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener() {},
+      appendChild(c) { c.parentElement = this; if (!this.children.includes(c)) this.children.push(c); return c; },
+      append(...ns) { ns.forEach((n) => this.appendChild(n)); },
+      replaceChildren(...ns) { this.children = []; ns.forEach((n) => this.appendChild(n)); },
+      remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter((x) => x !== this); },
+      getBoundingClientRect() { return rect || { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const ch of n.children || []) {
+            if (sel === "main" && ch.tagName === "MAIN") out.push(ch);
+            else if (sel.includes('a[href="/transactions"]') && ch.tagName === "A" && ch.getAttribute("href") === "/transactions") out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      closest() { return null; },
+    };
+    return el;
+  }
+  const rootEl = mkEl("div", { left: 0, width: 1440, right: 1440, top: 0, height: 900 });
+  rootEl.id = "root";
+  const shell = mkEl("div", { left: 0, width: 1440, right: 1440, top: 0, height: 900 });
+  const leftRail = mkEl("div", { left: 0, width: 216, right: 216, top: 0, height: 900 });
+  const txNav = mkEl("a", { left: 12, width: 192, right: 204, top: 120, height: 36 });
+  txNav.setAttribute("href", "/transactions");
+  leftRail.appendChild(txNav);
+  const rightPane = mkEl("div", { left: 216, width: 1224, right: 1440, top: 0, height: 900 });
+  const nativeContent = mkEl("div", { left: 216, width: 1224, right: 1440, top: 0, height: 900 });
+  rightPane.appendChild(nativeContent);
+  shell.append(leftRail, rightPane);
+  rootEl.appendChild(shell);
+
+  const docEl = mkEl("html");
+  const head = mkEl("head");
+  const body = mkEl("body", { left: 0, width: 1440, right: 1440, top: 0, height: 900 });
+  body.appendChild(rootEl);
+
+  const ctx = vm.createContext({
+    console,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn) => { fn(0); return 1; },
+    cancelAnimationFrame: () => {},
+    window: null,
+    document: {
+      title: "Transactions | Monarch",
+      documentElement: docEl,
+      head,
+      body,
+      createElement: (t) => mkEl(t),
+      createElementNS: (_ns, t) => mkEl(t),
+      getElementById: (id) => {
+        const find = (n) => {
+          if (n.id === id) return n;
+          for (const ch of n.children || []) { const r = find(ch); if (r) return r; }
+          return null;
+        };
+        return find(head) || find(body);
+      },
+      querySelector: (s) => body.querySelector(s),
+      querySelectorAll: (s) => body.querySelectorAll(s),
+    },
+    location: { pathname: "/transactions", search: "?view=milkweed-map" },
+    history: { pushState() {} },
+    addEventListener() {},
+    dispatchEvent() {},
+    getComputedStyle: () => ({ backgroundColor: "rgb(22,21,19)" }),
+    browser: { runtime: { sendMessage: async () => ({ ok: true, transactions: [], pendingGeocodes: [] }), onMessage: { addListener() {} } } },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.runInContext(src, ctx);
+
+  const mapPage = ctx.document.getElementById("milkweed-transaction-map-page");
+  assert.ok(mapPage, "Map page must mount even when Monarch omits <main>");
+  assert.equal(mapPage.parentElement, rightPane, "Map page must mount inside the right content pane, never document.body");
+  assert.equal(nativeContent.getAttribute("data-milkweed-hidden-map-native"), "1", "Native right-pane content must be hidden");
+  assert.equal(leftRail.getAttribute("data-milkweed-hidden-map-native"), null, "Left sidebar must remain visible");
+});

@@ -352,8 +352,9 @@ export class AmazonClient {
 
   async _fetchHtmlWithTabFallback(
     url,
-    { allowAutoTab = true, allowIframeHydration = true, method = "GET", headers = null, body = null } = {}
+    { allowAutoTab = true, allowIframeHydration = true, method = "GET", headers = null, body = null, signal = null } = {}
   ) {
+    throwIfAborted(signal);
     let directRedirected = false;
     const isOrdersPage =
       method === "GET" && (url.includes("/your-orders/orders") || url.includes("/order-history"));
@@ -376,6 +377,7 @@ export class AmazonClient {
       const fetchOpts = { method, credentials: "include" };
       if (headers) fetchOpts.headers = headers;
       if (method === "POST" && body !== null) fetchOpts.body = body;
+      if (signal) fetchOpts.signal = signal;
       const resp = await fetchWithTimeout(url, fetchOpts, 20_000);
       if (resp.ok && !this._isSigninUrl(resp.url)) {
         const html = await resp.text();
@@ -395,8 +397,12 @@ export class AmazonClient {
       } else if (this._isSigninUrl(resp.url)) {
         directRedirected = true;
       }
-    } catch (e) { logDiag("amazonClient:134", e); }
+    } catch (e) {
+      if (signal?.aborted || e?.name === "AbortError") throw e;
+      logDiag("amazonClient:134", e);
+    }
 
+    throwIfAborted(signal);
     // Safari strips SameSite=Lax Amazon cookies on cross-origin extension fetch();
     // proxy through any open https://www.amazon.com/* tab (or temporary background tab during scans).
     const proxied = await this._tryTabProxyFetch(url, {
@@ -456,6 +462,31 @@ export class AmazonClient {
           logDiag("amazonClient.emailCookies", e);
         }
       }
+    }
+    return null;
+  }
+
+  /**
+   * Direct-only fetch of `/gp/css/homepage.html` to extract the signed-in account greeting
+   * (`Hello, <Name>`) when Amazon hides raw email behind passkey re-auth.
+   */
+  async fetchAccountGreetingDirect() {
+    try {
+      const resp = await fetchWithTimeout(`${this.baseUrl}/gp/css/homepage.html`, { credentials: "include" }, 8000);
+      if (!resp?.ok || this._isSigninUrl(resp.url)) return null;
+      const html = await resp.text();
+      if (this._isSigninHtml(resp.url, html)) return null;
+      const doc = parseHtmlDocument(html);
+      const navText = (doc?.querySelector?.("#nav-link-accountList-nav-line-1")?.textContent || "").trim();
+      const m = navText.match(/^hello[,\s]+(.+)$/i);
+      if (m && m[1]) {
+        const candidate = m[1].replace(/\s+/g, " ").trim();
+        if (candidate.length >= 2 && candidate.length <= 40 && !/sign\s*in/i.test(candidate)) {
+          return candidate;
+        }
+      }
+    } catch (e) {
+      logDiag("amazonClient.fetchAccountGreetingDirect", e);
     }
     return null;
   }
@@ -616,7 +647,7 @@ export class AmazonClient {
         throwIfAborted(signal);
         const yearState = { addedNewInYear: false };
         const url0 = `${this.baseUrl}/your-orders/orders?timeFilter=year-${year}&startIndex=0&language=en_US`;
-        let firstPage = await this._fetchOrdersPageWithMeta(url0, diag);
+        let firstPage = await this._fetchOrdersPageWithMeta(url0, diag, { signal });
 
         // Fallback on current-year page 0: try default `/your-orders/orders` without timeFilter if year filter returned 0
         if (
@@ -625,7 +656,7 @@ export class AmazonClient {
           !diag.redirectedToSignin &&
           !firstPage.explicitZeroOrders
         ) {
-          firstPage = await this._fetchOrdersPageWithMeta(`${this.baseUrl}/your-orders/orders`, diag);
+          firstPage = await this._fetchOrdersPageWithMeta(`${this.baseUrl}/your-orders/orders`, diag, { signal });
         }
 
         if (firstPage.orders.length === 0) {
@@ -652,9 +683,23 @@ export class AmazonClient {
           const batchResults = await Promise.all(
             pageNums.map(async (p) => {
               const pUrl = `${this.baseUrl}/your-orders/orders?timeFilter=year-${year}&startIndex=${p * 10}&language=en_US`;
-              let pageRes = await this._fetchOrdersPageWithMeta(pUrl, diag);
-              if (pageRes.orders.length === 0 && !pageRes.explicitZeroOrders && !diag.redirectedToSignin && !signal?.aborted) {
-                pageRes = await this._fetchOrdersPageWithMeta(pUrl, diag);
+              // Skip 9.5s iframe hydration on trailing pages if earlier pages fetched directly without iframe hydration
+              const allowIframe = Boolean(diag.hydratedViaIframe);
+              let pageRes = await this._fetchOrdersPageWithMeta(pUrl, diag, {
+                allowIframeHydration: allowIframe,
+                signal,
+              });
+              if (
+                pageRes.orders.length === 0 &&
+                !pageRes.explicitZeroOrders &&
+                !diag.redirectedToSignin &&
+                !signal?.aborted &&
+                (allowIframe || p === 1)
+              ) {
+                pageRes = await this._fetchOrdersPageWithMeta(pUrl, diag, {
+                  allowIframeHydration: allowIframe,
+                  signal,
+                });
               }
               return pageRes;
             })
@@ -704,16 +749,16 @@ export class AmazonClient {
     return Array.from(ordersById.values());
   }
 
-  async _fetchOrdersPage(url, diag = null) {
-    const res = await this._fetchOrdersPageWithMeta(url, diag);
+  async _fetchOrdersPage(url, diag = null, opts = {}) {
+    const res = await this._fetchOrdersPageWithMeta(url, diag, opts);
     return res.orders;
   }
 
-  async _fetchOrdersPageWithMeta(url, diag = null) {
+  async _fetchOrdersPageWithMeta(url, diag = null, { allowIframeHydration = true, signal = null } = {}) {
     const empty = { orders: [], explicitZeroOrders: false };
     try {
       if (diag) diag.pagesChecked++;
-      const res = await this._fetchHtmlWithTabFallback(url);
+      const res = await this._fetchHtmlWithTabFallback(url, { allowIframeHydration, signal });
       if (diag && res.via === "tabProxy") diag.viaTabProxy = true;
       if (diag && res.redirectedToSignin) diag.redirectedToSignin = true;
       if (diag && res.usedLiveDom) diag.usedLiveDom = true;
@@ -1101,39 +1146,74 @@ export class AmazonClient {
 
   /**
    * Fetch and parse Amazon's printable order summary (`/gp/css/summary/print.html?orderID=...`)
+   * or Whole Foods / Amazon Fresh FOPO order details (`/fopo/order-details?orderID=...`)
    * to recover exact per-item unit prices, tax, shipping, gift card deductions, and per-shipment
    * credit card charges when summary cards omit item prices.
    */
-  async fetchOrderInvoiceDetails(orderId) {
+  async fetchOrderInvoiceDetails(orderId, { orderUrl = "", signal = null } = {}) {
     if (!orderId) return null;
-    const urls = [
+    throwIfAborted(signal);
+    const cleanOrderUrl =
+      typeof orderUrl === "string" && /^https:\/\/www\.amazon\.com\//i.test(orderUrl.trim())
+        ? orderUrl.trim()
+        : "";
+    const isFopoOrder = /\/fopo\/|\/uff\/|wholefoods|wfm/i.test(cleanOrderUrl);
+    const defaultUrls = [
       `${this.baseUrl}/gp/css/summary/print.html?orderID=${encodeURIComponent(orderId)}`,
       `${this.baseUrl}/gp/your-account/order-details?orderID=${encodeURIComponent(orderId)}`,
     ];
+    const urls = [];
+    if (cleanOrderUrl && isFopoOrder) {
+      urls.push(cleanOrderUrl);
+    }
+    for (const u of defaultUrls) {
+      if (!urls.includes(u)) urls.push(u);
+    }
+    if (cleanOrderUrl && !urls.includes(cleanOrderUrl)) {
+      urls.push(cleanOrderUrl);
+    }
     for (const url of urls) {
+      throwIfAborted(signal);
       try {
-        const res = await this._fetchHtmlWithTabFallback(url);
+        const res = await this._fetchHtmlWithTabFallback(url, { allowIframeHydration: false, signal });
         if (!res.ok || !res.html) continue;
-        const parsed = this._parseInvoiceHtml(res.html, orderId);
+        const parsed = this._parseInvoiceHtml(res.html, orderId, { sourceUrl: url });
         if (parsed && (parsed.items.length > 0 || parsed.totalAmount !== null || parsed.swipes.length > 0)) {
           return parsed;
         }
-      } catch (e) { logDiag("amazonClient:468", e); }
+      } catch (e) {
+        if (signal?.aborted || e?.name === "AbortError") throw e;
+        logDiag("amazonClient:468", e);
+      }
     }
     return null;
   }
 
-  _parseInvoiceHtml(html, orderId = "") {
+  _parseInvoiceHtml(html, orderId = "", { sourceUrl = "" } = {}) {
     if (!html) return null;
     const doc = parseHtmlDocument(html);
     const fullText = doc?.body?.textContent || doc?.textContent || html.replace(/<[^>]+>/g, " ");
+    // Only detect Whole Foods from order URL or dedicated WFM/UFF DOM elements (never Amazon's global footer links)
+    const hasWfmDomMarker = Boolean(
+      doc.querySelector?.(
+        "#wfm-grand-total-amount, #wfm-subtotal-amount, img.ufpo-brand-logo, img.ufpo-itemListWidget-image, span[id$='-item-total-price']"
+      )
+    );
+    const isWholeFoods =
+      /\/fopo\/|\/uff\/|wfm_ATVPDKIKX0DER|wwgs_yo_odp/i.test(String(sourceUrl || "")) || hasWfmDomMarker;
 
-    const subtotal = parseLabeledAmount(fullText, "(?:Item\\(s\\)\\s*Subtotal|Subtotal)");
-    const shipping = parseLabeledAmount(fullText, "(?:Shipping\\s*&\\s*Handling|Shipping)");
-    const tax = parseLabeledAmount(fullText, "(?:Estimated\\s+tax\\s+to\\s+be\\s+collected|Total\\s+Tax|Tax\\s+Collected)");
+    const wfmSubtotal = parseMoney(doc.querySelector?.("#wfm-subtotal-amount")?.textContent);
+    const wfmGrandTotal = parseMoney(doc.querySelector?.("#wfm-grand-total-amount")?.textContent);
+    const wfmSavings = parseMoney(doc.querySelector?.("#wfm-total-savings-amount")?.textContent);
+    const wfmTax = parseMoney(doc.querySelector?.("#wfm-tax-amount")?.textContent);
+    const wfmTip = parseMoney(doc.querySelector?.("#wfm-tip-amount")?.textContent);
+
+    const subtotal = wfmSubtotal ?? parseLabeledAmount(fullText, "(?:Item\\(s\\)\\s*Subtotal|Subtotal)");
+    const shipping = parseLabeledAmount(fullText, "(?:Shipping\\s*&\\s*Handling|Delivery\\s*Fee|Shipping)");
+    const tax = wfmTax ?? parseLabeledAmount(fullText, "(?:Estimated\\s+tax\\s+to\\s+be\\s+collected|Total\\s+Tax|Tax\\s+Collected)");
     const giftCardAmount = parseLabeledAmount(fullText, "(?:Gift\\s+Card\\s+Amount|Gift\\s+Card|Rewards\\s+Points)");
-    const totalAmount = parseLabeledAmount(fullText, "(?:Grand\\s+Total|Order\\s+Total)");
-    const tip = parseLabeledAmount(fullText, "(?:Delivery\\s+Tip|Driver\\s+Tip)");
+    const totalAmount = wfmGrandTotal ?? parseLabeledAmount(fullText, "(?:Grand\\s+Total|Order\\s+Total)");
+    const tip = wfmTip ?? parseLabeledAmount(fullText, "(?:Delivery\\s+Tip|Driver\\s+Tip|Tip)");
 
     const items = [];
     const seenItems = new Set();
@@ -1189,6 +1269,126 @@ export class AmazonClient {
       }
     }
 
+    // 2b. Whole Foods Market / Amazon Fresh FOPO receipts (`/fopo/order-details`)
+    if (items.length === 0) {
+      const seenBlocks = new Set();
+      const fopoImages = doc.querySelectorAll("img.ufpo-itemListWidget-image, img[class*='ufpo-itemListWidget']");
+      for (const img of fopoImages) {
+        let block = img.parentElement || img.parent;
+        for (let depth = 0; depth < 6 && block; depth++) {
+          const cls = String(block.getAttribute?.("class") || "");
+          const hasLinkOrPrice =
+            Boolean(block.querySelector?.("a[href*='/dp/'], a[href*='/gp/product/'], a.a-link-normal")) &&
+            /\$[0-9]/.test(block.textContent || "");
+          if (hasLinkOrPrice && (/\ba-row\b/.test(cls) || /\ba-spacing-base\b/.test(cls) || /\ba-fixed-left-grid\b/.test(cls))) {
+            break;
+          }
+          block = block.parentElement || block.parent;
+        }
+        if (!block || seenBlocks.has(block)) continue;
+        seenBlocks.add(block);
+
+        let title = "";
+        for (const a of block.querySelectorAll("a[href*='/dp/'], a[href*='/gp/product/'], a.a-link-normal") || []) {
+          const cand = (a.textContent || "").replace(/\s+/g, " ").trim();
+          if (
+            cand.length > 1 &&
+            !/^(buy it again|write a product review|return|view|help|get help|order details|\$)/i.test(cand)
+          ) {
+            title = cand;
+            break;
+          }
+        }
+        if (!title) {
+          const alt = String(img.getAttribute?.("alt") || "").replace(/\s+/g, " ").trim();
+          if (alt.length > 1 && !/^product\s+image$/i.test(alt)) title = alt;
+        }
+        if (!title) continue;
+
+        const blockText = (block.textContent || "").replace(/\s+/g, " ").trim();
+        const qtyMatch = blockText.match(/\bQty:\s*(\d+)\b/i);
+        const parsedQty = qtyMatch ? parseInt(qtyMatch[1], 10) : 1;
+        const quantity = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 1;
+
+        let unitPrice = null;
+        const eachMatch = blockText.match(/@\s*\$([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})\s*(?:each|ea)\b/i);
+        if (eachMatch) {
+          unitPrice = parseFloat(eachMatch[1].replace(/,/g, ""));
+        } else {
+          // Top-line price span or first standalone money value inside the item block
+          const priceSpans = block.querySelectorAll("span.a-size-small, .a-price .a-offscreen, .a-color-price");
+          let lineTotal = null;
+          for (const sp of priceSpans) {
+            const txt = (sp.textContent || "").trim();
+            if (/^\$[0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2}$/.test(txt)) {
+              lineTotal = parseFloat(txt.slice(1).replace(/,/g, ""));
+              break;
+            }
+          }
+          if (lineTotal === null) {
+            lineTotal = parseMoney(blockText);
+          }
+          if (lineTotal !== null) {
+            unitPrice = quantity > 1 ? Math.round((lineTotal / quantity) * 100) / 100 : lineTotal;
+          }
+        }
+
+        items.push(new AmazonItem({ title, unitPrice, price: unitPrice, quantity }));
+      }
+    }
+
+    // 2c. Whole Foods Market / Amazon Fresh UFF delivery receipts (`/uff/your-account/order-details`)
+    if (items.length === 0) {
+      const priceSpans = doc.querySelectorAll("span[id$='-item-total-price']");
+      for (const sp of priceSpans) {
+        const spanId = String(sp.getAttribute?.("id") || "");
+        const asin = spanId.replace(/-item-total-price$/, "").trim();
+        if (!asin) continue;
+        const lineTotal = parseMoney(sp.textContent);
+
+        let title = "";
+        const prodLink =
+          doc.querySelector?.(`a[href*="/gp/product/${asin}"]`) ||
+          doc.querySelector?.(`a[href*="/dp/${asin}"]`);
+        if (prodLink) {
+          title = (prodLink.textContent || "").replace(/\s+/g, " ").trim();
+        }
+        if (!title) {
+          let row = sp.parentElement || sp.parent;
+          for (let d = 0; d < 5 && row; d++) {
+            const a = row.querySelector?.("a[href*='/gp/product/'], a[href*='/dp/'], a.a-link-normal");
+            const cand = (a?.textContent || "").replace(/\s+/g, " ").trim();
+            if (cand.length > 1) {
+              title = cand;
+              break;
+            }
+            row = row.parentElement || row.parent;
+          }
+        }
+        if (!title) continue;
+
+        let quantity = 1;
+        const qtySpan = doc.querySelector?.(`#${asin}-item-priced-by-quantity`);
+        const qtyText = (qtySpan?.textContent || "").replace(/\s+/g, " ").trim();
+        if (qtyText && !/\b(?:lb|lbs|oz|kg|g)\b/i.test(qtyText)) {
+          const mQty = qtyText.match(/\b(\d+)\b/);
+          if (mQty) {
+            const n = parseInt(mQty[1], 10);
+            if (Number.isFinite(n) && n > 0 && n <= 99) quantity = n;
+          }
+        }
+        const unitPrice =
+          lineTotal !== null && quantity > 1
+            ? Math.round((lineTotal / quantity) * 100) / 100
+            : lineTotal;
+        const key = `${title.toLowerCase()}|${quantity}|${unitPrice ?? ""}`;
+        if (!seenItems.has(key)) {
+          seenItems.add(key);
+          items.push(new AmazonItem({ title, unitPrice, price: unitPrice, quantity }));
+        }
+      }
+    }
+
     // 3. Parse per-shipment credit card charges ("Visa ending in 4242: November 28, 2026: $24.18")
     const swipes = [];
     const swipeRegex = /(Visa|Mastercard|Amex|American Express|Discover|Prime Store Card|Card)[^\n$:]{0,40}?(?:ending in|digits:?)\s*(\d{4})\s*:\s*([A-Za-z]+\s+\d{1,2},\s+\d{4})\s*:\s*\$([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})/gi;
@@ -1218,9 +1418,11 @@ export class AmazonClient {
 
     return {
       orderId,
+      merchantName: isWholeFoods ? "Whole Foods Market" : null,
       subtotal,
       shipping,
       tax,
+      savings: wfmSavings,
       giftCardAmount,
       totalAmount,
       tip,

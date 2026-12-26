@@ -123,6 +123,7 @@ async function checkRetailersSnapshot(browserAPI, { runLiveAuthCheck = true } = 
     stored =
       (await browserAPI?.storage?.local?.get?.([
         "retailer_account_emails",
+        "retailer_account_labels",
         "retailer_last_scan_counts",
         "retailer_auth_state",
       ])) || {};
@@ -130,6 +131,7 @@ async function checkRetailersSnapshot(browserAPI, { runLiveAuthCheck = true } = 
     logDiag("retailSyncBridge.retailerStorage", e);
   }
   const emails = stored?.retailer_account_emails || {};
+  const labels = stored?.retailer_account_labels || {};
   const counts = stored?.retailer_last_scan_counts || {};
   const cachedAuthed = new Set(Array.isArray(stored?.retailer_auth_state?.authed) ? stored.retailer_auth_state.authed : []);
 
@@ -162,6 +164,7 @@ async function checkRetailersSnapshot(browserAPI, { runLiveAuthCheck = true } = 
         displayName: connector.displayName,
         authenticated,
         email: authenticated ? authRes?.email || emails[connector.id] || null : null,
+        userIdentifier: authenticated ? authRes?.userIdentifier || emails[connector.id] || labels[connector.id] || null : null,
         lastScanCount: typeof counts[connector.id]?.count === "number" ? counts[connector.id].count : 0,
         reason: authRes?.reason || null,
         signinUrl: RETAILER_SIGNIN_URLS[connector.id] || "",
@@ -192,16 +195,23 @@ async function listAllConnectorsSnapshot(browserAPI = globalThis.browser || glob
   const enabledSet = new Set(enabledIds);
   let counts = {};
   let emails = {};
+  let labels = {};
   try {
-    const stored = await browserAPI?.storage?.local?.get?.(["retailer_account_emails", "retailer_last_scan_counts"]);
+    const stored = await browserAPI?.storage?.local?.get?.([
+      "retailer_account_emails",
+      "retailer_account_labels",
+      "retailer_last_scan_counts",
+    ]);
     counts = stored?.retailer_last_scan_counts || {};
     emails = stored?.retailer_account_emails || {};
+    labels = stored?.retailer_account_labels || {};
   } catch (_) {}
   return registry.getAll().map((c) => ({
     id: c.id,
     displayName: c.displayName,
     enabled: enabledSet.has(c.id),
     email: emails[c.id] || null,
+    userIdentifier: emails[c.id] || labels[c.id] || null,
     lastScanCount: typeof counts[c.id]?.count === "number" ? counts[c.id].count : 0,
     signinUrl: RETAILER_SIGNIN_URLS[c.id] || "",
     logoutUrl: RETAILER_LOGOUT_URLS[c.id] || "",

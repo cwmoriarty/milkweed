@@ -8,8 +8,25 @@ import { BaseConnector } from "./baseConnector.js";
 import { AmazonClient } from "../clients/amazonClient.js";
 import { NormalizedReceipt, NormalizedItem } from "../engine/models.js";
 import { logDiag, throwIfAborted } from "../utils/diag.js";
-import { cacheConnectorEmail, getCachedConnectorEmail } from "../utils/accountEmail.js";
+import {
+  cacheConnectorEmail,
+  getCachedConnectorEmail,
+  cacheConnectorLabel,
+  getCachedConnectorLabel,
+} from "../utils/accountEmail.js";
+import { mapItemToCategory } from "../engine/categoryMapper.js";
 import { AMAZON_INVOICE_TTL_MS, getScanCacheEntriesBatch, setScanCacheEntriesBatch } from "../utils/scanCache.js";
+
+const AMAZON_INVOICE_CACHE_PREFIX = "amz_inv_v3:";
+
+function isWholeFoodsOrderUrl(url) {
+  return /\/fopo\/|\/uff\/|wholefoods|wfm/i.test(String(url || ""));
+}
+
+function hasOnlySyntheticOrderStubs(items) {
+  if (!Array.isArray(items) || items.length === 0) return true;
+  return items.every((i) => /^(?:amazon|whole\s+foods(?:\s+market)?)\s+order\s*#?/i.test(String(i?.name || i?.title || "").trim()));
+}
 
 export class AmazonConnector extends BaseConnector {
   constructor() {
@@ -56,6 +73,7 @@ export class AmazonConnector extends BaseConnector {
       if (!isAuthed) {
         this.client.lastAccountEmail = null;
         await cacheConnectorEmail(this.id, null);
+        await cacheConnectorLabel(this.id, null);
         return { authenticated: false };
       }
       let email = this.client.lastAccountEmail || (await getCachedConnectorEmail(this.id));
@@ -69,12 +87,20 @@ export class AmazonConnector extends BaseConnector {
         this.client.lastAccountEmail = email;
         await cacheConnectorEmail(this.id, email);
       }
+      let accountLabel = email || (await getCachedConnectorLabel(this.id));
+      if (!accountLabel && typeof this.client.fetchAccountGreetingDirect === "function") {
+        const greeting = await this.client.fetchAccountGreetingDirect();
+        if (greeting) {
+          accountLabel = greeting;
+          await cacheConnectorLabel(this.id, greeting);
+        }
+      }
       return {
         authenticated: true,
         authStrength: this.client.lastAuthStrength || "cookie",
         ...(this.client.lastAuthStrength === "cookie" ? { warning: "Cookie present (live check skipped without open tab)" } : {}),
         email: email || undefined,
-        userIdentifier: email || "Amazon Session",
+        userIdentifier: accountLabel || "Amazon Session",
       };
     } finally {
       if (allowEmailTabLookup) {
@@ -193,14 +219,16 @@ export class AmazonConnector extends BaseConnector {
           (o.totalAmount === null ||
             !o.items ||
             o.items.length === 0 ||
+            hasOnlySyntheticOrderStubs(o.items) ||
+            isWholeFoodsOrderUrl(o.orderUrl) ||
             (o.items.length > 1 && o.items.some(i => i.unitPrice === null)))
       )
       .sort((a, b) => {
         const aNoTot = a.totalAmount === null ? 0 : 1;
         const bNoTot = b.totalAmount === null ? 0 : 1;
         if (aNoTot !== bNoTot) return aNoTot - bNoTot;
-        const aNoItems = !a.items || a.items.length === 0 ? 0 : 1;
-        const bNoItems = !b.items || b.items.length === 0 ? 0 : 1;
+        const aNoItems = hasOnlySyntheticOrderStubs(a.items) ? 0 : 1;
+        const bNoItems = hasOnlySyntheticOrderStubs(b.items) ? 0 : 1;
         return aNoItems - bNoItems;
       });
     const needsInvoice = allNeedsInvoice.slice(0, invoiceCap);
@@ -216,15 +244,19 @@ export class AmazonConnector extends BaseConnector {
       let cachedInvHits = 0;
       const toFetch = [];
       const cacheMap = !forceRefresh
-        ? await getScanCacheEntriesBatch(needsInvoice.map((o) => `amz_inv:${o.orderId}`), { maxAgeMs: AMAZON_INVOICE_TTL_MS, cache })
+        ? await getScanCacheEntriesBatch(needsInvoice.map((o) => `${AMAZON_INVOICE_CACHE_PREFIX}${o.orderId}`), { maxAgeMs: AMAZON_INVOICE_TTL_MS, cache })
         : new Map();
       for (const ord of needsInvoice) {
-        const hit = cacheMap.get(`amz_inv:${ord.orderId}`);
-        if (hit?.data) {
+        const hit = cacheMap.get(`${AMAZON_INVOICE_CACHE_PREFIX}${ord.orderId}`);
+        const cachedData = hit?.data;
+        const usableCache =
+          cachedData &&
+          (!isWholeFoodsOrderUrl(ord.orderUrl) || (Array.isArray(cachedData.items) && cachedData.items.length > 0));
+        if (usableCache) {
           cachedInvHits += 1;
-          invoiceByOrderId.set(ord.orderId, hit.data);
-          if (!chargesByOrderId.has(ord.orderId) && Array.isArray(hit.data.swipes) && hit.data.swipes.length > 0) {
-            chargesByOrderId.set(ord.orderId, hit.data.swipes);
+          invoiceByOrderId.set(ord.orderId, cachedData);
+          if (!chargesByOrderId.has(ord.orderId) && Array.isArray(cachedData.swipes) && cachedData.swipes.length > 0) {
+            chargesByOrderId.set(ord.orderId, cachedData.swipes);
           }
           continue;
         }
@@ -243,17 +275,23 @@ export class AmazonConnector extends BaseConnector {
         await Promise.all(
           batch.map(async (ord) => {
             try {
-              const inv = await this.client.fetchOrderInvoiceDetails(ord.orderId);
+              const inv = await this.client.fetchOrderInvoiceDetails(ord.orderId, {
+                orderUrl: ord.orderUrl,
+                signal,
+              });
               if (inv) {
                 invoiceByOrderId.set(ord.orderId, inv);
                 if (!chargesByOrderId.has(ord.orderId) && Array.isArray(inv.swipes) && inv.swipes.length > 0) {
                   chargesByOrderId.set(ord.orderId, inv.swipes);
                 }
                 if (inv.totalAmount != null || inv.items?.length > 0 || inv.swipes?.length > 0) {
-                  toPersist.push({ key: `amz_inv:${ord.orderId}`, data: inv });
+                  toPersist.push({ key: `${AMAZON_INVOICE_CACHE_PREFIX}${ord.orderId}`, data: inv });
                 }
               }
-            } catch (e) { logDiag("amazonConnector:144", e); }
+            } catch (e) {
+              if (signal?.aborted || e?.name === "AbortError") throw e;
+              logDiag("amazonConnector:144", e);
+            }
           })
         );
       }
@@ -269,13 +307,38 @@ export class AmazonConnector extends BaseConnector {
         const inv = invoiceByOrderId.get(o.orderId) || null;
         const isRefundOnlyStub = o.status === "REFUND" && o.totalAmount === null;
         const effectiveTotal = isRefundOnlyStub ? null : (o.totalAmount ?? inv?.totalAmount ?? null);
-        const effectiveItems =
+        const isWholeFoods = Boolean(inv?.merchantName === "Whole Foods Market" || isWholeFoodsOrderUrl(o.orderUrl));
+        const resolvedMerchantName = inv?.merchantName || (isWholeFoods ? "Whole Foods Market" : "Amazon");
+        const rawEffectiveItems =
           inv?.items?.length > 0 &&
-          (!o.items || o.items.length === 0 || o.items.some(i => i.unitPrice === null))
+          (hasOnlySyntheticOrderStubs(o.items) || isWholeFoods || o.items.some(i => i.unitPrice === null))
             ? inv.items
             : o.items && o.items.length > 0
               ? o.items
-              : [new NormalizedItem({ name: `Amazon Order #${o.orderId}`, unitPrice: effectiveTotal ?? o.refundAmount ?? null })];
+              : [
+                  new NormalizedItem({
+                    name: `${resolvedMerchantName} Order #${o.orderId}`,
+                    unitPrice: effectiveTotal ?? o.refundAmount ?? null,
+                    inferredCategory: isWholeFoods ? "Groceries" : undefined,
+                  }),
+                ];
+        const effectiveItems = isWholeFoods
+          ? rawEffectiveItems.map((it) => {
+              const title = it.name || it.title || "";
+              const mapped = mapItemToCategory(title);
+              if (mapped === "Shopping" && !it.inferredCategory) {
+                return new NormalizedItem({
+                  name: title,
+                  quantity: it.quantity || 1,
+                  unitPrice: it.unitPrice ?? it.price ?? null,
+                  sku: it.sku,
+                  itemUrl: it.itemUrl,
+                  inferredCategory: "Groceries",
+                });
+              }
+              return it;
+            })
+          : rawEffectiveItems;
 
         const swipes = chargesByOrderId.get(o.orderId) || [];
         const swipeTotal =
@@ -329,7 +392,7 @@ export class AmazonConnector extends BaseConnector {
 
         return new NormalizedReceipt({
           sourcePlatform: "amazon",
-          merchantName: "Amazon",
+          merchantName: resolvedMerchantName,
           orderId: o.orderId,
           orderDate: o.orderDate,
           totalAmount: effectiveTotal,

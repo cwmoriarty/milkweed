@@ -238,15 +238,24 @@ export async function hydrateRetailerChecksFromStorage(checks = [], browserAPI =
     return checks;
   }
   try {
-    const data = await api.storage.local.get(["retailer_account_emails", "retailer_last_scan_counts"]);
+    const data = await api.storage.local.get([
+      "retailer_account_emails",
+      "retailer_account_labels",
+      "retailer_last_scan_counts",
+    ]);
     const emails = data?.retailer_account_emails || {};
+    const labels = data?.retailer_account_labels || {};
     const counts = data?.retailer_last_scan_counts || {};
     return checks.map((item) => {
       const enabled = item.enabled !== false;
+      const email = enabled && item.authenticated ? (item.email || emails[item.id] || null) : null;
+      const fallbackLabel = enabled && item.authenticated ? (labels[item.id] || null) : null;
+      const rawIdent = item.userIdentifier && !/\bsession\b/i.test(String(item.userIdentifier)) ? item.userIdentifier : null;
       return {
         ...item,
         enabled,
-        email: enabled && item.authenticated ? (item.email || emails[item.id] || null) : null,
+        email,
+        userIdentifier: enabled && item.authenticated ? (email || rawIdent || fallbackLabel || item.userIdentifier || null) : null,
         lastScanCount: typeof counts[item.id]?.count === "number" ? counts[item.id].count : item.lastScanCount ?? 0,
       };
     });

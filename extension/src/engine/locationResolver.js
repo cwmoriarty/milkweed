@@ -532,7 +532,23 @@ const CITY_STOP_WORDS = new Set([
   "mobil", "chevron", "bp", "sunoco", "citgo", "cvs", "walgreens", "home", "depot",
   "lowes", "best", "buy", "apple", "trader", "whole", "wholefds", "stop", "shaw",
   "shaws", "wegmans", "kroger", "safeway", "publix", "aldi", "lidl", "sprouts",
+  "roofing", "plumbing", "electric", "electrical", "heating", "cooling", "hvac",
+  "painting", "moving", "trading", "brewing", "roasting", "distilling", "catering",
+  "design", "studio", "media", "tech", "labs", "works", "craft", "pro", "plus",
+  "supply", "construction", "contracting", "landscaping", "cleaning", "insurance",
+  "realty", "mortgage", "consulting", "partners", "associates", "solutions",
 ]);
+
+const BRAND_CITY_FALSE_POSITIVE_RE =
+  /\b(?:buffalo\s+wild\s+wings|boston\s+(?:market|pizza|beer|cracker)|chicago\s+(?:pizza|dog|style)|new\s+york\s+(?:pizza|bagel|deli|times|style)|philly\s+cheese\s*steak|california\s+pizza\s+kitchen|texas\s+roadhouse|outback\s+steakhouse|kansas\s+city\s+bbq|kentucky\s+fried\s+chicken|popeyes?\s+louisiana|jersey\s+mike'?s?|napa\s+auto\s+parts|miami\s+subs|portland\s+leather|seattle'?s\s+best|denver\s+mattress|london\s+drugs)\b/gi;
+
+const AMBIGUOUS_AIRPORT_FOLLOW_RE = Object.freeze({
+  SAN: /\bSAN\s+(?:FRANCISCO|JOSE|MATEO|ANTONIO|DIEGO|RAFAEL|BRUNO|CARLOS|LEANDRO|RAMON|LUIS|JUAN|MARCOS|PEDRO|BERNARDINO)\b/i,
+  OAK: /\bOAK\s+(?:ST|STREET|AVE|AVENUE|RD|ROAD|BLVD|PARK|GROVE|RIDGE|HILL|CREEK|LAND|BROOK|TREE)\b/i,
+  LAS: /\bLAS\s+(?:VEGAS|CRUCES|PALMAS)\b/i,
+  DEN: /\bDEN\s+(?:VER|TAL|IM|NY)\b/i,
+  AUS: /\bAUS\s+(?:TIN|TRALIA|TRIA)\b/i,
+});
 
 const AMBIGUOUS_STATE_CODES = new Set(["IN", "OR", "ME", "OK", "HI", "DE", "LA", "CO", "ID", "OH", "AL", "PA", "MA"]);
 
@@ -741,6 +757,7 @@ function tryMatchCityRegionInText(rawText) {
 
   // 2. Trailing "... CITY ST" or "... CITY, ST" (optionally followed by US / USA)
   const stripped = text
+    .replace(BRAND_CITY_FALSE_POSITIVE_RE, " ")
     .replace(/\b(?:USA|US|UNITED STATES|CAN|CANADA)\s*$/i, "")
     .replace(/\b\d{5}(?:-\d{4})?\s*$/, "")
     .trim();
@@ -759,10 +776,18 @@ function tryMatchCityRegionInText(rawText) {
         const cand = words.slice(words.length - take).join(" ");
         const gaz = lookupGazetteerCity(cand, region);
         if (gaz) {
+          const resolvedCountry =
+            isIntl && Number.isFinite(gaz.lng) && gaz.lng > -20
+              ? region
+              : isUS
+                ? "US"
+                : isCA
+                  ? "CA"
+                  : region;
           return {
             city: titleCase(gaz.city),
             region,
-            country: isUS ? "US" : isCA ? "CA" : region,
+            country: resolvedCountry,
             gaz,
           };
         }
@@ -949,6 +974,10 @@ export function extractTransactionLocationClue(tx) {
     const tokens = combinedAll.toUpperCase().match(/\b[A-Z]{3}\b/g) || [];
     for (const tok of tokens) {
       if (AIRPORTS[tok]) {
+        const falseFollowRe = AMBIGUOUS_AIRPORT_FOLLOW_RE[tok];
+        if (falseFollowRe && falseFollowRe.test(combinedAll)) {
+          continue;
+        }
         return {
           isOnline: false,
           isTransfer,
@@ -993,7 +1022,7 @@ export function extractTransactionLocationClue(tx) {
   }
 
   // 5. Bare international / major city mention in plaidName (e.g. "TATE MODERN LONDON", "CAFE DE FLORE PARIS")
-  const lowerPlaid = plaid.toLowerCase();
+  const lowerPlaid = plaid.replace(BRAND_CITY_FALSE_POSITIVE_RE, " ").toLowerCase();
   if (lowerPlaid.length >= 5) {
     for (const { city, entry: hit, re } of UNIQUE_MAJOR_CITY_MATCHERS) {
       if (CITY_STOP_WORDS.has(city)) continue;
@@ -1092,23 +1121,37 @@ export function inferHomeCentroid(resolvedItems) {
 /**
  * Infer a travel-day bias coordinate for a transaction date if the user had high-confidence
  * physical transactions within ±2 days (e.g. an unlocated coffee shop while visiting San Francisco).
+ * Assumes `datedPoints` is sorted ascending by `ms` for O(log n) lookup.
  */
 function inferTemporalBias(txDate, datedPoints, homeCenter) {
   if (!txDate || datedPoints.length === 0) return homeCenter;
   const targetMs = Date.parse(`${txDate}T12:00:00Z`);
   if (!Number.isFinite(targetMs)) return homeCenter;
 
+  const WINDOW_MS = 2 * 86_400_000;
+  const loMs = targetMs - WINDOW_MS;
+  const hiMs = targetMs + WINDOW_MS;
+
+  // Binary search for first point with ms >= targetMs - 2d
+  let lo = 0;
+  let hi = datedPoints.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (datedPoints[mid].ms < loMs) lo = mid + 1;
+    else hi = mid;
+  }
+
   let bestLat = 0;
   let bestLng = 0;
   let weightSum = 0;
-  for (const p of datedPoints) {
+  for (let i = lo; i < datedPoints.length; i++) {
+    const p = datedPoints[i];
+    if (p.ms > hiMs) break;
     const diffDays = Math.abs(p.ms - targetMs) / 86_400_000;
-    if (diffDays <= 2) {
-      const w = 1 / (1 + diffDays);
-      bestLat += p.lat * w;
-      bestLng += p.lng * w;
-      weightSum += w;
-    }
+    const w = 1 / (1 + diffDays);
+    bestLat += p.lat * w;
+    bestLng += p.lng * w;
+    weightSum += w;
   }
   if (weightSum > 0) {
     return {
@@ -1235,7 +1278,8 @@ export function resolveTransactionLocations(
       lat: r.lat,
       lng: r.lng,
     }))
-    .filter((p) => Number.isFinite(p.ms));
+    .filter((p) => Number.isFinite(p.ms))
+    .sort((a, b) => a.ms - b.ms);
 
   // Deduplicate pending OSM queries, prioritizing non-located / state-fallback items with highest spend
   const pendingMap = new Map();

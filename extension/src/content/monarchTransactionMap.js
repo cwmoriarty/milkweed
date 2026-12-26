@@ -17,10 +17,11 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-transaction-map-style";
-  const STYLE_VERSION = "1";
+  const STYLE_VERSION = "2";
   const SIDEBAR_MAP_NAV_ID = "milkweed-sidebar-map-nav";
   const MAP_TAB_LINK_ATTR = "data-milkweed-map-tab-link";
   const HIDDEN_NATIVE_MAP_ATTR = "data-milkweed-hidden-map-native";
+  const MAP_HOST_ATTR = "data-milkweed-map-host";
   const MAP_PAGE_ID = "milkweed-transaction-map-page";
   const TILE_SIZE = 256;
   const MIN_ZOOM = 1.6;
@@ -174,6 +175,7 @@
   let heatOffscreenCanvas = null;
   let canvasResizeObserver = null;
   let renderRafId = null;
+  let geocodeProgressTimer = null;
   let dragState = null;
   let dataVersion = 0;
   let derivedCache = { key: "", data: null };
@@ -517,6 +519,10 @@
       html[data-milkweed-map-route="1"] [${HIDDEN_NATIVE_MAP_ATTR}="1"] {
         display: none !important;
       }
+      html[data-milkweed-map-route="1"] [${MAP_HOST_ATTR}="1"] {
+        min-inline-size: 0 !important;
+        overflow-y: auto !important;
+      }
 
       #${SIDEBAR_MAP_NAV_ID} {
         display: flex;
@@ -621,45 +627,65 @@
         color: #ffffff;
       }
 
-      /* Full In-Monarch Map Workspace */
+      /* Full In-Monarch Map Workspace — Vintage Archival Cartography & Ledger */
       #${MAP_PAGE_ID} {
+        color-scheme: dark;
         --mw-map-accent: #74c69d;
         --mw-map-accent-hover: #8fd4b2;
         --mw-map-accent-soft: rgba(116, 198, 157, 0.14);
         --mw-map-accent-ink: #0c1f17;
-        --mw-map-bg: #161615;
-        --mw-map-card: #20201e;
-        --mw-map-border: rgba(255, 255, 255, 0.1);
-        --mw-map-divider: rgba(255, 255, 255, 0.07);
-        --mw-map-text: #f3f3f1;
-        --mw-map-muted: #a1a19d;
-        --mw-map-input-bg: #171716;
-        --mw-map-hover: rgba(255, 255, 255, 0.06);
+        --mw-map-bg: #161513;
+        --mw-map-card: #1c1a18;
+        --mw-map-border: rgba(239, 233, 222, 0.11);
+        --mw-map-divider: rgba(239, 233, 222, 0.08);
+        --mw-map-text: #efe9de;
+        --mw-map-muted: #a69e92;
+        --mw-map-input-bg: #131210;
+        --mw-map-hover: rgba(239, 233, 222, 0.06);
+        --mw-serif: Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+        --mw-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
         width: 100%;
         min-block-size: calc(100dvh - 24px);
-        padding: 18px 20px 24px 20px;
+        padding: 18px 22px 26px 22px;
         box-sizing: border-box;
         display: flex;
         flex-direction: column;
         gap: 12px;
+        background: var(--mw-map-bg);
         color: var(--mw-map-text);
         font-size: 13.5px;
         line-height: 1.4;
         container-type: inline-size;
       }
       #${MAP_PAGE_ID}[data-theme="light"] {
+        color-scheme: light;
         --mw-map-accent: #2d6a4f;
         --mw-map-accent-hover: #23533d;
         --mw-map-accent-soft: rgba(45, 106, 79, 0.11);
         --mw-map-accent-ink: #ffffff;
-        --mw-map-bg: #f6f6f4;
-        --mw-map-card: #ffffff;
-        --mw-map-border: rgba(25, 25, 24, 0.12);
-        --mw-map-divider: rgba(25, 25, 24, 0.08);
-        --mw-map-text: #191918;
-        --mw-map-muted: #5d5d59;
-        --mw-map-input-bg: #f3f3f1;
-        --mw-map-hover: rgba(25, 25, 24, 0.05);
+        --mw-map-bg: #f7f4ee;
+        --mw-map-card: #fdfbf7;
+        --mw-map-border: rgba(31, 27, 22, 0.13);
+        --mw-map-divider: rgba(31, 27, 22, 0.09);
+        --mw-map-text: #1f1b16;
+        --mw-map-muted: #5e554a;
+        --mw-map-input-bg: #efe9df;
+        --mw-map-hover: rgba(31, 27, 22, 0.05);
+      }
+      @media (forced-colors: active) {
+        #${MAP_PAGE_ID} .mw-map-btn,
+        #${MAP_PAGE_ID} .mw-map-select,
+        #${MAP_PAGE_ID} .mw-map-input,
+        #${MAP_PAGE_ID} .mw-map-seg,
+        #${MAP_PAGE_ID} .mw-map-calendar-card {
+          border: 1px solid CanvasText;
+        }
+        #${MAP_PAGE_ID} .mw-map-btn-primary,
+        #${MAP_PAGE_ID} .mw-map-seg button[aria-pressed="true"] {
+          forced-color-adjust: auto;
+          background: Highlight;
+          color: HighlightText;
+        }
       }
       #${MAP_PAGE_ID} [hidden] {
         display: none !important;
@@ -675,22 +701,27 @@
         align-items: safe center;
         justify-content: space-between;
         gap: 10px 14px;
+        padding-bottom: 10px;
+        border-bottom: 3px double var(--mw-map-border);
       }
       #${MAP_PAGE_ID} .mw-map-title-block {
         display: flex;
         align-items: baseline;
-        gap: 10px;
+        gap: 12px;
         flex-wrap: wrap;
         min-inline-size: 0;
       }
       #${MAP_PAGE_ID} .mw-map-h1 {
         margin: 0;
-        font-size: 21px;
-        font-weight: 650;
-        line-height: 1.2;
+        font-family: var(--mw-serif);
+        font-size: 24px;
+        font-weight: 500;
+        letter-spacing: -0.015em;
+        line-height: 1.18;
       }
       #${MAP_PAGE_ID} .mw-map-summary {
-        font-size: 13px;
+        font-family: var(--mw-mono);
+        font-size: 12px;
         color: var(--mw-map-muted);
         font-variant-numeric: tabular-nums;
       }
@@ -1260,6 +1291,7 @@
         }
         const img = new Image();
         img.onload = () => {
+          if (!isOnMapRoute() || !mapCanvasEl) return;
           record.img = img;
           record.status = "ready";
           state.anyTileLoaded = true;
@@ -1295,12 +1327,12 @@
 
   function paintOfflineVectorBasemap(ctx, width, height) {
     const dark = state.dark;
-    ctx.fillStyle = dark ? "#141a19" : "#dfeaec";
+    ctx.fillStyle = dark ? "#141614" : "#ebe5d8";
     ctx.fillRect(0, 0, width, height);
 
-    // Subtle graticule lines
+    // Subtle cartographic graticule lines
     const step = state.zoom >= 7 ? 2 : state.zoom >= 4.5 ? 10 : 20;
-    ctx.strokeStyle = dark ? "rgba(255,255,255,0.05)" : "rgba(25,25,24,0.06)";
+    ctx.strokeStyle = dark ? "rgba(239,233,222,0.06)" : "rgba(31,27,22,0.08)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let lng = -180; lng <= 180; lng += step) {
@@ -1320,9 +1352,9 @@
     }
     ctx.stroke();
 
-    // Simplified landmass fills
-    ctx.fillStyle = dark ? "#202725" : "#f4f6f4";
-    ctx.strokeStyle = dark ? "rgba(116,198,157,0.22)" : "rgba(45,106,79,0.24)";
+    // Warm archival landmass fills
+    ctx.fillStyle = dark ? "#22211d" : "#f7f4ee";
+    ctx.strokeStyle = dark ? "rgba(116,198,157,0.24)" : "rgba(45,106,79,0.28)";
     ctx.lineWidth = 1;
     for (const poly of OFFLINE_LAND_POLYGONS) {
       ctx.beginPath();
@@ -1369,10 +1401,12 @@
     const minY = Math.max(0, Math.floor(topWorld / drawSize));
     const maxY = Math.min(maxTile - 1, Math.floor((topWorld + height) / drawSize));
 
-    const useDarkTileFilter = (provider === "osm" || provider === "esri") && state.dark && "filter" in ctx;
-    if (useDarkTileFilter) {
+    const useTileFilter = (provider === "osm" || provider === "esri" || provider === "esri-street") && "filter" in ctx;
+    if (useTileFilter) {
       ctx.save();
-      ctx.filter = "invert(0.92) hue-rotate(180deg) brightness(0.92) contrast(0.94) saturate(0.85)";
+      ctx.filter = state.dark
+        ? "invert(0.92) hue-rotate(180deg) sepia(0.14) brightness(0.90) contrast(0.94) saturate(0.82)"
+        : "sepia(0.14) contrast(0.96) saturate(0.88)";
     }
     try {
       for (let ty = minY; ty <= maxY; ty++) {
@@ -1399,7 +1433,7 @@
         }
       }
     } finally {
-      if (useDarkTileFilter) ctx.restore();
+      if (useTileFilter) ctx.restore();
     }
   }
 
@@ -2974,6 +3008,37 @@
     }
   }
 
+  /**
+   * Locate Monarch's primary right-hand content pane so Map mounts cleanly beside
+   * the left sidebar even on Monarch shells that omit a semantic `<main>` element.
+   */
+  function findMonarchMainContentHost() {
+    const mainEl = document.querySelector?.("main");
+    if (mainEl) return mainEl;
+
+    const navAnchor =
+      document.querySelector?.('a[href="/transactions"], a[href="/accounts"], a[href="/dashboard"]');
+    if (navAnchor && typeof navAnchor.getBoundingClientRect === "function") {
+      let col = navAnchor;
+      while (col && col.parentElement && col.parentElement !== document.body) {
+        const parent = col.parentElement;
+        const colRect = col.getBoundingClientRect?.();
+        const siblings = Array.from(parent.children || []).filter(
+          (ch) => ch && ch !== col && ch.id !== MAP_PAGE_ID && ch.id !== "milkweed-analytics-page"
+        );
+        const wideSibling = siblings.find((sib) => {
+          const sr = sib.getBoundingClientRect?.();
+          return sr && sr.width >= 360 && (!colRect || sr.left >= colRect.left + 80);
+        });
+        if (wideSibling && colRect && colRect.width <= 420) {
+          return wideSibling;
+        }
+        col = parent;
+      }
+    }
+    return document.body;
+  }
+
   function syncTransactionsMapTabLink() {
     if (!isOnTransactionsSection() || isOnMapRoute()) {
       document.querySelectorAll?.(`[${MAP_TAB_LINK_ATTR}="1"]`)?.forEach((el) => el.remove?.());
@@ -2984,7 +3049,7 @@
 
     // Attach next to Milkweed's Retail Sync subnav wrapper if present, else next to the Transactions h1
     const rsWrap = document.querySelector?.('[data-milkweed-retail-tab-link="1"]');
-    const mainEl = document.querySelector?.("main");
+    const mainEl = findMonarchMainContentHost();
     const targetAnchor =
       rsWrap ||
       Array.from(mainEl?.querySelectorAll?.("h1, h2") || []).find((h) =>
@@ -3016,16 +3081,43 @@
       if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(renderRafId);
       renderRafId = null;
     }
+    if (geocodeProgressTimer) {
+      clearTimeout(geocodeProgressTimer);
+      geocodeProgressTimer = null;
+    }
     dragState = null;
     document.documentElement?.removeAttribute?.("data-milkweed-map-route");
     document.querySelectorAll?.(`[${HIDDEN_NATIVE_MAP_ATTR}="1"]`)?.forEach((el) => {
       el.removeAttribute?.(HIDDEN_NATIVE_MAP_ATTR);
+      const prev = el.getAttribute?.("data-milkweed-prev-display");
+      el.removeAttribute?.("data-milkweed-prev-display");
+      if (prev) el.style?.setProperty?.("display", prev);
+      else el.style?.removeProperty?.("display");
+    });
+    document.querySelectorAll?.(`[${MAP_HOST_ATTR}="1"]`)?.forEach((el) => {
+      el.removeAttribute?.(MAP_HOST_ATTR);
     });
     const existing = document.getElementById(MAP_PAGE_ID);
     if (existing) {
       existing.remove?.();
       mapCanvasEl = null;
       searchInputEl = null;
+      if (heatOffscreenCanvas) {
+        heatOffscreenCanvas.width = 0;
+        heatOffscreenCanvas.height = 0;
+        heatOffscreenCanvas = null;
+      }
+      for (const rec of state.tiles.values()) {
+        if (rec?.img) {
+          try {
+            rec.img.onload = null;
+            rec.img.onerror = null;
+            rec.img.src = "";
+          } catch (_) {}
+        }
+      }
+      state.tiles.clear();
+      state.anyTileLoaded = false;
       if (canvasResizeObserver) {
         canvasResizeObserver.disconnect();
         canvasResizeObserver = null;
@@ -3064,14 +3156,20 @@
       document.title = "Map | Monarch";
     }
 
-    const host = document.querySelector?.("main") || document.body;
+    const host = findMonarchMainContentHost();
     if (!host) return;
 
     if (host !== document.body && host.id !== "root") {
+      if (host.getAttribute?.(MAP_HOST_ATTR) !== "1") {
+        host.setAttribute?.(MAP_HOST_ATTR, "1");
+      }
       for (const child of host.children || []) {
         if (!child || child.id === MAP_PAGE_ID || child.id === "milkweed-analytics-page") continue;
         if (child.getAttribute?.(HIDDEN_NATIVE_MAP_ATTR) !== "1") {
+          const prevDisp = child.style?.getPropertyValue?.("display") || "";
+          if (prevDisp) child.setAttribute?.("data-milkweed-prev-display", prevDisp);
           child.setAttribute(HIDDEN_NATIVE_MAP_ATTR, "1");
+          child.style?.setProperty?.("display", "none", "important");
         }
       }
     }
@@ -3092,6 +3190,14 @@
     if (!state.loaded && !state.loading) {
       loadTransactionsForMap({ forceRefresh: false });
     }
+  }
+
+  function scheduleGeocodeProgressRender() {
+    if (geocodeProgressTimer) return;
+    geocodeProgressTimer = setTimeout(() => {
+      geocodeProgressTimer = null;
+      if (isOnMapRoute()) renderMapPageContents();
+    }, 250);
   }
 
   function isInsideOwnUi(node) {
@@ -3131,7 +3237,7 @@
         applyResolvedGeocodeEntries({ [msg.cacheKey]: msg.entry });
       }
       if (isOnMapRoute()) {
-        renderMapPageContents();
+        scheduleGeocodeProgressRender();
       }
     }
     return false;

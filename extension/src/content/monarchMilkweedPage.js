@@ -16,19 +16,20 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-analytics-page-style";
-  const STYLE_VERSION = "1";
+  const STYLE_VERSION = "3";
   const SIDEBAR_HUB_NAV_ID = "milkweed-sidebar-hub-nav";
   const PAGE_ID = "milkweed-analytics-page";
   const HIDDEN_NATIVE_ATTR = "data-milkweed-hidden-hub-native";
+  const HUB_HOST_ATTR = "data-milkweed-hub-host";
   const HUB_ROUTE_URL = "/transactions?view=milkweed";
 
   const VENDOR_PALETTE_DARK = [
-    "#74c69d", "#ff692d", "#38bdf8", "#f59e0b", "#a78bfa", "#fb7185",
-    "#2dd4bf", "#a3e635", "#818cf8", "#f472b6", "#22d3ee", "#eab308",
+    "#74c69d", "#e07a5f", "#d4a359", "#7ba6c2", "#b5838d", "#a3b18a",
+    "#c98a5b", "#8fa8c8", "#d69f7e", "#6b9080", "#bc6c64", "#c4b28a",
   ];
   const VENDOR_PALETTE_LIGHT = [
-    "#2d6a4f", "#e8591c", "#0284c7", "#d97706", "#7c3aed", "#e11d48",
-    "#0d9488", "#65a30d", "#4f46e5", "#db2777", "#0891b2", "#ca8a04",
+    "#2d6a4f", "#b84a27", "#9c6b27", "#2c5d7c", "#844052", "#5a7247",
+    "#a0522d", "#48607e", "#9a5b32", "#38665c", "#8f3b3b", "#7c6a3e",
   ];
   const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const ROW_HEIGHT_PX = 42;
@@ -243,11 +244,13 @@
   }
 
   function getFilteredSpendingRows() {
-    return state.transactions.filter((t) => {
-      if (!t || !t.date || t.isTransfer || t.amount >= 0) return false;
-      if (state.categoryFilter && t.category !== state.categoryFilter) return false;
-      return true;
-    });
+    return state.transactions
+      .filter((t) => {
+        if (!t || !t.date || t.isTransfer || t.amount >= 0) return false;
+        if (state.categoryFilter && t.category !== state.categoryFilter) return false;
+        return true;
+      })
+      .sort((a, b) => String(a.date).localeCompare(String(b.date)));
   }
 
   function computeVendorTimeline() {
@@ -266,10 +269,13 @@
     const buckets = generateBuckets(minDate, maxDate, granularity);
     const idxMap = new Map(buckets.map((b, i) => [b.key, i]));
     const agg = new Map();
+    let inWindowCount = 0;
 
     for (const t of rows) {
+      if (t.date < minDate || t.date > maxDate) continue;
       const bi = idxMap.get(bucketStartForDate(t.date, granularity));
       if (bi === undefined) continue;
+      inWindowCount += 1;
       const key = t.merchantKey || String(t.merchant || "unknown").toLowerCase();
       let rec = agg.get(key);
       if (!rec) {
@@ -309,7 +315,7 @@
         return { ...v, color: palette[idx % palette.length], cumulativeCounts, cumulativeSpends };
       });
 
-    return { granularity, buckets, vendors, totalTransactions: rows.length };
+    return { granularity, buckets, vendors, totalTransactions: inWindowCount, startDate: minDate, endDate: maxDate };
   }
 
   function rebuildLeaderboardData({ preserveProgress = false } = {}) {
@@ -480,6 +486,10 @@
       html[data-milkweed-hub-route="1"] [${HIDDEN_NATIVE_ATTR}="1"] {
         display: none !important;
       }
+      html[data-milkweed-hub-route="1"] [${HUB_HOST_ATTR}="1"] {
+        min-inline-size: 0 !important;
+        overflow-y: auto !important;
+      }
 
       #${SIDEBAR_HUB_NAV_ID} {
         display: flex;
@@ -559,43 +569,66 @@
         }
       }
 
-      /* Full In-Monarch Milkweed Analytics Page */
+      /* Full In-Monarch Milkweed Analytics Page — Vintage Editorial Broadsheet */
       #${PAGE_ID} {
+        color-scheme: dark;
         --mw-accent: #74c69d;
         --mw-accent-hover: #8fd4b2;
         --mw-accent-soft: rgba(116, 198, 157, 0.14);
         --mw-accent-ink: #0c1f17;
-        --mw-card: #20201e;
-        --mw-surface: #171716;
-        --mw-border: rgba(255, 255, 255, 0.1);
-        --mw-divider: rgba(255, 255, 255, 0.07);
-        --mw-text: #f3f3f1;
-        --mw-muted: #a1a19d;
-        --mw-hover: rgba(255, 255, 255, 0.06);
+        --mw-bg: #161513;
+        --mw-card: #1c1a18;
+        --mw-surface: #131210;
+        --mw-border: rgba(239, 233, 222, 0.11);
+        --mw-divider: rgba(239, 233, 222, 0.08);
+        --mw-text: #efe9de;
+        --mw-muted: #a69e92;
+        --mw-hover: rgba(239, 233, 222, 0.06);
+        --mw-serif: Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
+        --mw-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
         width: 100%;
         max-inline-size: 1180px;
         margin: 0 auto;
-        padding: 20px 22px 36px 22px;
+        padding: 20px 24px 36px 24px;
         box-sizing: border-box;
         display: flex;
         flex-direction: column;
         gap: 14px;
+        background: var(--mw-bg);
         color: var(--mw-text);
         font-size: 13.5px;
         line-height: 1.4;
       }
       #${PAGE_ID}[data-theme="light"] {
+        color-scheme: light;
         --mw-accent: #2d6a4f;
         --mw-accent-hover: #23533d;
         --mw-accent-soft: rgba(45, 106, 79, 0.11);
         --mw-accent-ink: #ffffff;
-        --mw-card: #ffffff;
-        --mw-surface: #f4f4f2;
-        --mw-border: rgba(25, 25, 24, 0.12);
-        --mw-divider: rgba(25, 25, 24, 0.08);
-        --mw-text: #191918;
-        --mw-muted: #5d5d59;
-        --mw-hover: rgba(25, 25, 24, 0.05);
+        --mw-bg: #f7f4ee;
+        --mw-card: #fdfbf7;
+        --mw-surface: #efe9df;
+        --mw-border: rgba(31, 27, 22, 0.13);
+        --mw-divider: rgba(31, 27, 22, 0.09);
+        --mw-text: #1f1b16;
+        --mw-muted: #5e554a;
+        --mw-hover: rgba(31, 27, 22, 0.05);
+      }
+      @media (forced-colors: active) {
+        #${PAGE_ID} .mw-hub-card,
+        #${PAGE_ID} .mw-hub-btn,
+        #${PAGE_ID} .mw-hub-select,
+        #${PAGE_ID} .mw-hub-seg,
+        #${PAGE_ID} .mw-hub-tablist {
+          border: 1px solid CanvasText;
+        }
+        #${PAGE_ID} .mw-hub-btn-primary,
+        #${PAGE_ID} .mw-hub-tab[aria-selected="true"],
+        #${PAGE_ID} .mw-hub-seg button[aria-pressed="true"] {
+          forced-color-adjust: auto;
+          background: Highlight;
+          color: HighlightText;
+        }
       }
       #${PAGE_ID} [hidden] {
         display: none !important;
@@ -643,18 +676,22 @@
         align-items: safe center;
         justify-content: space-between;
         gap: 12px;
+        padding-bottom: 12px;
+        border-bottom: 3px double var(--mw-border);
       }
       #${PAGE_ID} .mw-hub-title-wrap {
         display: flex;
         align-items: center;
-        gap: 12px;
+        gap: 14px;
         flex-wrap: wrap;
       }
       #${PAGE_ID} .mw-hub-h1 {
         margin: 0;
-        font-size: 22px;
-        font-weight: 650;
-        line-height: 1.2;
+        font-family: var(--mw-serif);
+        font-size: 26px;
+        font-weight: 500;
+        letter-spacing: -0.015em;
+        line-height: 1.16;
       }
       #${PAGE_ID} .mw-hub-tablist {
         display: inline-flex;
@@ -763,8 +800,9 @@
       }
       #${PAGE_ID} .mw-hub-card-title {
         margin: 0;
-        font-size: 16px;
-        font-weight: 650;
+        font-family: var(--mw-serif);
+        font-size: 18px;
+        font-weight: 500;
       }
       #${PAGE_ID} .mw-hub-progress {
         inline-size: 100%;
@@ -864,7 +902,8 @@
         display: flex;
         align-items: center;
         gap: 10px;
-        flex: 1 1 260px;
+        flex: 0 0 auto;
+        inline-size: 100%;
         min-inline-size: 200px;
       }
       #${PAGE_ID} .mw-lb-date-chip {
@@ -1003,7 +1042,8 @@
         will-change: transform;
       }
       #${PAGE_ID} .mw-lb-val {
-        font-size: 13px;
+        font-family: var(--mw-mono);
+        font-size: 12.5px;
         font-weight: 650;
         text-align: right;
         font-variant-numeric: tabular-nums;
@@ -1015,15 +1055,16 @@
         inset-block-end: 8px;
         text-align: right;
         pointer-events: none;
-        opacity: 0.72;
+        opacity: 0.78;
       }
       #${PAGE_ID} .mw-lb-wm-date {
-        font-size: 28px;
-        font-weight: 750;
+        font-family: var(--mw-serif);
+        font-size: 30px;
+        font-weight: 500;
         line-height: 1.05;
         font-variant-numeric: tabular-nums;
         color: var(--mw-text);
-        opacity: 0.22;
+        opacity: 0.24;
       }
       #${PAGE_ID} .mw-lb-wm-sub {
         font-size: 12px;
@@ -1086,6 +1127,265 @@
     state.hiddenVendorKeys.clear();
     rebuildLeaderboardData({ preserveProgress: false });
     renderPageContents();
+  }
+
+  // --- Premium Shareable Broadsheet PNG & CPA CSV Exports ---
+
+  function csvSafeCell(val) {
+    let s = String(val ?? "");
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  function exportVendorsCsv(data) {
+    const header = ["Rank", "Merchant", "Transactions", "Total Spend", "Avg Transaction"];
+    const lines = [header.map(csvSafeCell).join(",")];
+    (data?.vendors || []).forEach((v, idx) => {
+      const avg = v.totalCount > 0 ? v.totalSpend / v.totalCount : 0;
+      lines.push(
+        [idx + 1, v.name, v.totalCount, v.totalSpend.toFixed(2), avg.toFixed(2)].map(csvSafeCell).join(",")
+      );
+    });
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    triggerBlobDownload(blob, `milkweed-vendors-${data.startDate || "range"}-to-${data.endDate || "now"}.csv`);
+  }
+
+  function exportVendorsSharePng(data, visibleVendors) {
+    if (!data || !data.buckets?.length || !visibleVendors?.length) return;
+    const W = 1200;
+    const H = 680;
+    const dpr = 2;
+    const canvas = document.createElement("canvas");
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    const ctx = canvas.getContext?.("2d");
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+
+    const dark = state.dark;
+    const bg = dark ? "#161513" : "#f7f4ee";
+    const paper = dark ? "#1c1a18" : "#fdfbf7";
+    const ink = dark ? "#efe9de" : "#1f1b16";
+    const muted = dark ? "#a69e92" : "#5e554a";
+    const rule = dark ? "rgba(239,233,222,0.16)" : "rgba(31,27,22,0.16)";
+    const grid = dark ? "rgba(239,233,222,0.08)" : "rgba(31,27,22,0.08)";
+    const accent = dark ? "#74c69d" : "#2d6a4f";
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = paper;
+    ctx.fillRect(28, 24, W - 56, H - 48);
+    ctx.strokeStyle = rule;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(28.5, 24.5, W - 57, H - 49);
+
+    // Editorial broadsheet masthead
+    ctx.fillStyle = ink;
+    ctx.font = '500 30px Georgia, "Iowan Old Style", serif';
+    ctx.fillText("Top Vendors Over Time", 60, 74);
+
+    ctx.fillStyle = muted;
+    ctx.font = '500 13px ui-monospace, Menlo, monospace';
+    const rangeTxt = `${data.startDate || ""} — ${data.endDate || ""}  ·  ${data.totalTransactions.toLocaleString("en-US")} transactions  ·  ${state.cumulativeVendors ? "Cumulative" : `Per ${data.granularity}`}`;
+    ctx.fillText(rangeTxt, 60, 98);
+
+    // Classic double ledger rule
+    ctx.strokeStyle = rule;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(60, 114);
+    ctx.lineTo(W - 60, 114);
+    ctx.moveTo(60, 118);
+    ctx.lineTo(W - 60, 118);
+    ctx.stroke();
+
+    // Plot area
+    const padL = 104;
+    const padR = 70;
+    const padT = 148;
+    const padB = 132;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    let maxY = 1;
+    for (const v of visibleVendors) {
+      const arr = state.cumulativeVendors ? v.cumulativeCounts : v.counts;
+      for (const val of arr) if (val > maxY) maxY = val;
+    }
+    const yTicks = computeNiceIntTicks(maxY);
+    const yMax = yTicks[yTicks.length - 1] || 1;
+    const nBuckets = data.buckets.length;
+    const xAt = (i) => (nBuckets <= 1 ? padL + plotW / 2 : padL + (i / (nBuckets - 1)) * plotW);
+    const yAt = (val) => padT + plotH - (val / yMax) * plotH;
+
+    ctx.font = '500 12px ui-monospace, Menlo, monospace';
+    for (const tick of yTicks) {
+      const y = yAt(tick);
+      ctx.strokeStyle = grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(W - padR, y);
+      ctx.stroke();
+      ctx.fillStyle = muted;
+      ctx.textAlign = "right";
+      ctx.fillText(String(tick), padL - 12, y + 4);
+    }
+
+    const xStep = Math.max(1, Math.ceil(nBuckets / 8));
+    for (let i = 0; i < nBuckets; i += xStep) {
+      ctx.fillStyle = muted;
+      ctx.textAlign = i === 0 ? "left" : i + xStep >= nBuckets ? "right" : "center";
+      ctx.fillText(data.buckets[i].label, xAt(i), padT + plotH + 26);
+    }
+    ctx.textAlign = "left";
+
+    for (const v of visibleVendors) {
+      const arr = state.cumulativeVendors ? v.cumulativeCounts : v.counts;
+      ctx.strokeStyle = v.color;
+      ctx.lineWidth = 2.75;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      for (let i = 0; i < arr.length; i++) {
+        const x = xAt(i);
+        const y = yAt(arr[i]);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    // Legend row
+    let lx = 60;
+    let ly = H - 72;
+    ctx.font = '500 12.5px system-ui, -apple-system, sans-serif';
+    for (const v of visibleVendors.slice(0, 10)) {
+      const lbl = `${v.name} (${v.totalCount} · ${formatMoney(v.totalSpend)})`;
+      const tw = ctx.measureText(lbl).width + 26;
+      if (lx + tw > W - 60) {
+        lx = 60;
+        ly += 22;
+      }
+      ctx.fillStyle = v.color;
+      ctx.beginPath();
+      ctx.arc(lx + 5, ly - 4, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = ink;
+      ctx.fillText(lbl, lx + 14, ly);
+      lx += tw + 10;
+    }
+
+    // Colophon
+    ctx.fillStyle = accent;
+    ctx.font = '600 12px Georgia, serif';
+    ctx.textAlign = "right";
+    ctx.fillText("Milkweed Ledger · milkweed.app", W - 60, 74);
+
+    canvas.toBlob((blob) => {
+      if (blob) triggerBlobDownload(blob, `milkweed-vendors-${data.startDate || "chart"}.png`);
+    }, "image/png");
+  }
+
+  function exportLeaderboardSharePng() {
+    const snap = interpolateLeaderboard(state.lbFloatIndex);
+    if (!snap || !snap.rows?.length) return;
+    const W = 1200;
+    const H = 680;
+    const dpr = 2;
+    const canvas = document.createElement("canvas");
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    const ctx = canvas.getContext?.("2d");
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+
+    const dark = state.dark;
+    const bg = dark ? "#161513" : "#f7f4ee";
+    const paper = dark ? "#1c1a18" : "#fdfbf7";
+    const track = dark ? "#262421" : "#efe9df";
+    const ink = dark ? "#efe9de" : "#1f1b16";
+    const muted = dark ? "#a69e92" : "#5e554a";
+    const rule = dark ? "rgba(239,233,222,0.16)" : "rgba(31,27,22,0.16)";
+    const accent = dark ? "#74c69d" : "#2d6a4f";
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = paper;
+    ctx.fillRect(28, 24, W - 56, H - 48);
+    ctx.strokeStyle = rule;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(28.5, 24.5, W - 57, H - 49);
+
+    ctx.fillStyle = ink;
+    ctx.font = '500 30px Georgia, "Iowan Old Style", serif';
+    ctx.fillText("Merchant Leaderboard", 60, 74);
+
+    ctx.fillStyle = muted;
+    ctx.font = '500 13px ui-monospace, Menlo, monospace';
+    ctx.fillText(
+      `As of ${snap.date || snap.label}  ·  Ranked by ${state.lbMetric === "count" ? "# Transactions" : "$ Spend"}  ·  ${formatMoney(snap.totalSpend)} across ${formatCount(snap.totalCount)}`,
+      60,
+      98
+    );
+
+    ctx.fillStyle = accent;
+    ctx.font = '600 12px Georgia, serif';
+    ctx.textAlign = "right";
+    ctx.fillText("Milkweed Ledger · milkweed.app", W - 60, 74);
+    ctx.textAlign = "left";
+
+    ctx.strokeStyle = rule;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(60, 114);
+    ctx.lineTo(W - 60, 114);
+    ctx.moveTo(60, 118);
+    ctx.lineTo(W - 60, 118);
+    ctx.stroke();
+
+    const rows = snap.rows.slice(0, 10);
+    const maxV = Math.max(1, rows[0]?.value || 1);
+    const barX = 320;
+    const barW = W - barX - 180;
+    const rowStep = 48;
+    rows.forEach((r, idx) => {
+      const y = 148 + idx * rowStep;
+      ctx.fillStyle = muted;
+      ctx.font = '600 13px ui-monospace, Menlo, monospace';
+      ctx.textAlign = "right";
+      ctx.fillText(String(idx + 1), 86, y + 22);
+
+      ctx.fillStyle = ink;
+      ctx.font = '600 14px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = "left";
+      ctx.fillText(String(r.name || "").slice(0, 26), 104, y + 22);
+
+      ctx.fillStyle = track;
+      ctx.fillRect(barX, y + 5, barW, 24);
+      ctx.fillStyle = r.color;
+      ctx.fillRect(barX, y + 5, Math.max(8, (r.value / maxV) * barW), 24);
+
+      ctx.fillStyle = ink;
+      ctx.font = '600 13px ui-monospace, Menlo, monospace';
+      ctx.textAlign = "right";
+      ctx.fillText(state.lbMetric === "count" ? formatCount(r.count) : formatMoney(r.spend), W - 60, y + 22);
+    });
+
+    canvas.toBlob((blob) => {
+      if (blob) triggerBlobDownload(blob, `milkweed-leaderboard-${snap.date || "snapshot"}.png`);
+    }, "image/png");
   }
 
   // --- Vendors Over Time SVG Renderer ---
@@ -1178,11 +1478,29 @@
       modeSeg.appendChild(b);
     }
 
-    controls.append(topSel, bucketSel, modeSeg);
+    const visibleVendors = data.vendors.filter((v) => !state.hiddenVendorKeys.has(v.key));
+
+    const pngBtn = document.createElement("button");
+    pngBtn.type = "button";
+    pngBtn.id = "mw-ven-export-png";
+    pngBtn.className = "mw-hub-btn";
+    pngBtn.textContent = "Save PNG";
+    pngBtn.title = "Download a high-resolution vintage editorial chart image";
+    pngBtn.disabled = visibleVendors.length === 0 || data.buckets.length === 0;
+    pngBtn.addEventListener("click", () => exportVendorsSharePng(data, visibleVendors));
+
+    const csvBtn = document.createElement("button");
+    csvBtn.type = "button";
+    csvBtn.id = "mw-ven-export-csv";
+    csvBtn.className = "mw-hub-btn";
+    csvBtn.textContent = "CSV";
+    csvBtn.title = "Download vendor summary as CSV";
+    csvBtn.disabled = data.vendors.length === 0;
+    csvBtn.addEventListener("click", () => exportVendorsCsv(data));
+
+    controls.append(topSel, bucketSel, modeSeg, pngBtn, csvBtn);
     head.append(title, controls);
     card.appendChild(head);
-
-    const visibleVendors = data.vendors.filter((v) => !state.hiddenVendorKeys.has(v.key));
     const chartWrap = document.createElement("div");
     chartWrap.className = "mw-ven-chart-wrap";
 
@@ -1682,7 +2000,16 @@
       state.lbSpeed = Number.parseFloat(speedSel.value) || 1;
     });
 
-    topControls.append(playBtn, replayBtn, speedSel);
+    const lbPngBtn = document.createElement("button");
+    lbPngBtn.type = "button";
+    lbPngBtn.id = "mw-lb-export-png";
+    lbPngBtn.className = "mw-hub-btn";
+    lbPngBtn.textContent = "Save PNG";
+    lbPngBtn.title = "Download current leaderboard frame as a high-resolution PNG";
+    lbPngBtn.disabled = frames.length === 0;
+    lbPngBtn.addEventListener("click", () => exportLeaderboardSharePng());
+
+    topControls.append(playBtn, replayBtn, speedSel, lbPngBtn);
     head.append(title, topControls);
     card.appendChild(head);
 
@@ -1925,6 +2252,7 @@
       { v: "1095", l: "3 years" },
       { v: "1825", l: "5 years" },
       { v: "3650", l: "10 years" },
+      { v: "all", l: "All time" },
     ]) {
       const o = document.createElement("option");
       o.value = opt.v;
@@ -1934,7 +2262,7 @@
     }
     rangeSel.value = String(state.daysBack);
     rangeSel.addEventListener("change", () => {
-      state.daysBack = Number.parseInt(rangeSel.value, 10) || 365;
+      state.daysBack = rangeSel.value === "all" ? "all" : (Number.parseInt(rangeSel.value, 10) || 365);
       loadTransactions({ forceRefresh: false });
     });
 
@@ -2140,11 +2468,45 @@
     else host.removeAttribute("data-mw-collapsed");
   }
 
+  function findMonarchMainContentHost() {
+    const mainEl = document.querySelector?.("main");
+    if (mainEl) return mainEl;
+
+    const navAnchor =
+      document.querySelector?.('a[href="/transactions"], a[href="/accounts"], a[href="/dashboard"]');
+    if (navAnchor && typeof navAnchor.getBoundingClientRect === "function") {
+      let col = navAnchor;
+      while (col && col.parentElement && col.parentElement !== document.body) {
+        const parent = col.parentElement;
+        const colRect = col.getBoundingClientRect?.();
+        const siblings = Array.from(parent.children || []).filter(
+          (ch) => ch && ch !== col && ch.id !== PAGE_ID && ch.id !== "milkweed-transaction-map-page"
+        );
+        const wideSibling = siblings.find((sib) => {
+          const sr = sib.getBoundingClientRect?.();
+          return sr && sr.width >= 360 && (!colRect || sr.left >= colRect.left + 80);
+        });
+        if (wideSibling && colRect && colRect.width <= 420) {
+          return wideSibling;
+        }
+        col = parent;
+      }
+    }
+    return document.body;
+  }
+
   function teardownHubPage() {
     stopLeaderboardLoop();
     document.documentElement?.removeAttribute?.("data-milkweed-hub-route");
     document.querySelectorAll?.(`[${HIDDEN_NATIVE_ATTR}="1"]`)?.forEach((el) => {
       el.removeAttribute?.(HIDDEN_NATIVE_ATTR);
+      const prev = el.getAttribute?.("data-milkweed-prev-display");
+      el.removeAttribute?.("data-milkweed-prev-display");
+      if (prev) el.style?.setProperty?.("display", prev);
+      else el.style?.removeProperty?.("display");
+    });
+    document.querySelectorAll?.(`[${HUB_HOST_ATTR}="1"]`)?.forEach((el) => {
+      el.removeAttribute?.(HUB_HOST_ATTR);
     });
     const existing = document.getElementById(PAGE_ID);
     if (existing) {
@@ -2182,14 +2544,20 @@
       document.title = "Milkweed | Monarch";
     }
 
-    const host = document.querySelector?.("main") || document.body;
+    const host = findMonarchMainContentHost();
     if (!host) return;
 
     if (host !== document.body && host.id !== "root") {
+      if (host.getAttribute?.(HUB_HOST_ATTR) !== "1") {
+        host.setAttribute?.(HUB_HOST_ATTR, "1");
+      }
       for (const child of host.children || []) {
         if (!child || child.id === PAGE_ID || child.id === "milkweed-transaction-map-page") continue;
         if (child.getAttribute?.(HIDDEN_NATIVE_ATTR) !== "1") {
+          const prevDisp = child.style?.getPropertyValue?.("display") || "";
+          if (prevDisp) child.setAttribute?.("data-milkweed-prev-display", prevDisp);
           child.setAttribute(HIDDEN_NATIVE_ATTR, "1");
+          child.style?.setProperty?.("display", "none", "important");
         }
       }
     }

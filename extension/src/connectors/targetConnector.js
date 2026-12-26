@@ -15,6 +15,8 @@ import {
   extractEmailFromJwt,
   cacheConnectorEmail,
   getCachedConnectorEmail,
+  cacheConnectorLabel,
+  getCachedConnectorLabel,
 } from "../utils/accountEmail.js";
 
 const TARGET_API_BASE = "https://api.target.com";
@@ -567,6 +569,41 @@ export class TargetConnector extends BaseConnector {
     return null;
   }
 
+  _extractEmailFromOrderPayload(obj) {
+    if (!obj || typeof obj !== "object") return null;
+    const candidates = [
+      obj.guest_email,
+      obj.customer_email,
+      obj.email,
+      obj.email_address,
+      obj.guest?.email,
+      obj.guest?.email_address,
+      obj.billing_address?.email,
+      obj.shipping_address?.email,
+      obj.payment_summary?.email,
+      obj.fulfillments?.[0]?.recipient?.email,
+      obj.order_information?.[0]?.guest_email,
+    ];
+    for (const c of candidates) {
+      const norm = normalizeAccountEmail(c);
+      if (norm) return norm;
+    }
+    return null;
+  }
+
+  _extractNameFromOrderPayload(obj) {
+    if (!obj || typeof obj !== "object") return null;
+    const first =
+      obj.guest?.first_name ||
+      obj.billing_address?.first_name ||
+      obj.shipping_address?.first_name ||
+      obj.fulfillments?.[0]?.recipient?.first_name ||
+      obj.first_name ||
+      "";
+    const clean = String(first || "").replace(/\s+/g, " ").trim();
+    return clean.length >= 2 && clean.length <= 32 ? clean : null;
+  }
+
   async checkAuthStatus({ allowEmailTabLookup = false } = {}) {
     try {
       const { hasMemberCookie, hasRefreshableSession, email: cookieEmail } =
@@ -588,6 +625,7 @@ export class TargetConnector extends BaseConnector {
           (probe?.via === "tabProxy" || (await this._queryTargetTabs()).length > 0);
         if (probeRevoked) {
           await cacheConnectorEmail(this.id, null);
+          await cacheConnectorLabel(this.id, null);
           return {
             authenticated: false,
             authStrength: "verified",
@@ -597,23 +635,45 @@ export class TargetConnector extends BaseConnector {
         if (!email) {
           email = await this._fetchTargetProfileEmail({ allowAutoTab: Boolean(allowEmailTabLookup) });
         }
+        let accountLabel = email || (await getCachedConnectorLabel(this.id));
         if (!email && probe?.ok) {
           const firstOrder = (probe?.data?.orders || probe?.data?.order_summaries || [])[0];
-          email = normalizeAccountEmail(firstOrder?.guest_email || firstOrder?.email || probe?.data?.guest_email);
+          email =
+            this._extractEmailFromOrderPayload(firstOrder) ||
+            this._extractEmailFromOrderPayload(probe?.data);
+          if (!email && !accountLabel) {
+            const firstName = this._extractNameFromOrderPayload(firstOrder);
+            if (firstName) {
+              accountLabel = firstName;
+              await cacheConnectorLabel(this.id, firstName);
+            }
+          }
         }
         if (!email && allowEmailTabLookup && !probe?.ok) {
           const retryProbe = await this._fetchTargetApiJson(probeUrl, { allowAutoTab: true });
           const firstOrder = (retryProbe?.data?.orders || retryProbe?.data?.order_summaries || [])[0];
-          email = normalizeAccountEmail(firstOrder?.guest_email || firstOrder?.email || retryProbe?.data?.guest_email);
+          email =
+            this._extractEmailFromOrderPayload(firstOrder) ||
+            this._extractEmailFromOrderPayload(retryProbe?.data);
+          if (!email && !accountLabel) {
+            const firstName = this._extractNameFromOrderPayload(firstOrder);
+            if (firstName) {
+              accountLabel = firstName;
+              await cacheConnectorLabel(this.id, firstName);
+            }
+          }
         }
-        if (email) await cacheConnectorEmail(this.id, email);
+        if (email) {
+          await cacheConnectorEmail(this.id, email);
+          accountLabel = email;
+        }
         const verified = Boolean(probe?.ok);
         return {
           authenticated: true,
           authStrength: verified ? "verified" : "cookie",
           ...(!verified ? { warning: "Cookie present (live check unavailable)" } : {}),
           email: email || undefined,
-          userIdentifier: email || "Target Circle Session",
+          userIdentifier: accountLabel || "Target Circle Session",
         };
       }
 
@@ -721,6 +781,13 @@ export class TargetConnector extends BaseConnector {
         let olderThanCutoffOnPage = 0;
         let newInStreamOnPage = 0;
         for (const rawOrder of batch) {
+          const ordEmail = this._extractEmailFromOrderPayload(rawOrder);
+          if (ordEmail) {
+            cacheConnectorEmail(this.id, ordEmail).catch(() => {});
+          } else {
+            const ordName = this._extractNameFromOrderPayload(rawOrder);
+            if (ordName) cacheConnectorLabel(this.id, ordName).catch(() => {});
+          }
           const parsed = this._parseJsonOrder(rawOrder, purchaseType);
           if (!parsed) continue;
           if (!seenInStream.has(parsed.orderId)) {

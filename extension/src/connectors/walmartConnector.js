@@ -712,8 +712,8 @@ export class WalmartConnector extends BaseConnector {
       if (resp.ok && !this._isLoginOrBlockedUrl(resp.url)) {
         const contentType = resp.headers?.get?.("content-type") || "";
         if (contentType.includes("application/json")) {
-          const data = await resp.json();
-          const added = addRawOrders(this._extractOrdersFromData(data));
+          const data = await resp.json().catch(() => null);
+          const added = data ? addRawOrders(this._extractOrdersFromData(data)) : 0;
           const gqlErr = Array.isArray(data?.errors) && data.errors[0]?.message ? ` (${redactDiagMessage(data.errors[0].message)})` : "";
           onProgress?.(
             `Walmart (PurchaseHistory GQL via ${resp.viaTabProxy ? "tab" : "direct"}): HTTP ${resp.status || 200}, orders=${added}${gqlErr}.`
@@ -756,9 +756,9 @@ export class WalmartConnector extends BaseConnector {
           let pageOrders = [];
           const ct = fallbackResp.headers?.get?.("content-type") || "";
           if (ct.includes("application/json")) {
-            const jdata = await fallbackResp.json();
-            pageOrders = this._extractOrdersFromData(jdata);
-            nextCursor = this._extractNextPageCursor(jdata) || nextCursor;
+            const jdata = await fallbackResp.json().catch(() => null);
+            pageOrders = jdata ? this._extractOrdersFromData(jdata) : [];
+            nextCursor = (jdata && this._extractNextPageCursor(jdata)) || nextCursor;
             onProgress?.(`Walmart (/orders page ${page} JSON): extracted ${pageOrders.length} order(s).`);
           } else {
             const html = await fallbackResp.text();
@@ -800,9 +800,9 @@ export class WalmartConnector extends BaseConnector {
           if (nextDataResp?.ok) {
             const ct2 = nextDataResp.headers?.get?.("content-type") || "";
             if (ct2.includes("application/json")) {
-              const jsonData = await nextDataResp.json();
-              const added = addRawOrders(this._extractOrdersFromData(jsonData));
-              nextCursor = this._extractNextPageCursor(jsonData) || nextCursor;
+              const jsonData = await nextDataResp.json().catch(() => null);
+              const added = jsonData ? addRawOrders(this._extractOrdersFromData(jsonData)) : 0;
+              nextCursor = (jsonData && this._extractNextPageCursor(jsonData)) || nextCursor;
               onProgress?.(`Walmart (_next/data JSON): HTTP ${nextDataResp.status || 200}, orders=${added}.`);
             }
           } else {
@@ -845,9 +845,9 @@ export class WalmartConnector extends BaseConnector {
           if (tabResp?.ok && !this._isLoginOrBlockedUrl(tabResp.url)) {
             const ct = tabResp.headers?.get?.("content-type") || "";
             if (ct.includes("application/json")) {
-              const jdata = await tabResp.json();
-              const added = addRawOrders(this._extractOrdersFromData(jdata));
-              nextCursor = this._extractNextPageCursor(jdata) || nextCursor;
+              const jdata = await tabResp.json().catch(() => null);
+              const added = jdata ? addRawOrders(this._extractOrdersFromData(jdata)) : 0;
+              nextCursor = (jdata && this._extractNextPageCursor(jdata)) || nextCursor;
               onProgress?.(`Walmart (auto-tab fetch JSON): HTTP ${tabResp.status || 200}, orders=${added}.`);
             } else {
               const html = await tabResp.text();

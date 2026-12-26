@@ -271,13 +271,17 @@ export async function handleMonarchMapMessage(message, deps = {}) {
   }
 
   if (type === "MONARCH_ANALYTICS_FETCH_TRANSACTIONS") {
-    const daysBack = Math.max(7, Math.min(3650, Math.round(Number(message?.daysBack) || 365)));
+    const isAllTime = message?.daysBack === "all" || message?.daysBack === 0;
+    const daysBack = isAllTime ? 0 : Math.max(7, Math.min(3650, Math.round(Number(message?.daysBack) || 365)));
     const forceRefresh = Boolean(message?.forceRefresh);
-    const maxTransactions = Math.max(500, Math.min(15000, Math.round(Number(message?.maxTransactions) || 8000)));
+    const maxTransactions = Math.max(500, Math.min(20000, Math.round(Number(message?.maxTransactions) || (isAllTime ? 15000 : 8000))));
     const endDateObj = new Date();
-    const startDateObj = new Date();
-    startDateObj.setDate(startDateObj.getDate() - daysBack);
-    const startDate = formatLocalIsoDate(startDateObj);
+    let startDate = "2000-01-01";
+    if (!isAllTime) {
+      const startDateObj = new Date();
+      startDateObj.setDate(startDateObj.getDate() - daysBack);
+      startDate = formatLocalIsoDate(startDateObj);
+    }
     const endDate = formatLocalIsoDate(endDateObj);
 
     let rawRows = null;

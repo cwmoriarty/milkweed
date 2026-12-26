@@ -6,6 +6,7 @@
 import { logDiag } from "./diag.js";
 
 const STORAGE_KEY = "retailer_account_emails";
+const LABEL_STORAGE_KEY = "retailer_account_labels";
 const EMAIL_RE = /\b([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})\b/i;
 const STRICT_EMAIL_RE = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i;
 const JWT_RE = /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Z0-9a-z_-]+$/;
@@ -162,6 +163,65 @@ export async function getCachedConnectorEmail(connectorId) {
     return normalizeAccountEmail(data?.[STORAGE_KEY]?.[connectorId] || null);
   } catch (e) {
     logDiag("accountEmail.readCache", e);
+    return null;
+  }
+}
+
+/**
+ * Sanitize a non-email human-readable account label (e.g. "Christopher") when a
+ * retailer hides the raw email behind passkey re-auth.
+ */
+export function normalizeAccountLabel(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const cleaned = raw.replace(/\s+/g, " ").trim().replace(/^["'`(<]+|["'`>),.;:!?]+$/g, "");
+  if (cleaned.length < 2 || cleaned.length > 64) return null;
+  if (/^(sign\s*in|log\s*in|account|your\s+account|guest|connected|session)$/i.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+/**
+ * Persist or clear a connector's fallback signed-in display label in browser.storage.local.
+ */
+export function cacheConnectorLabel(connectorId, label) {
+  const run = async () => {
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (!connectorId || !browserAPI?.storage?.local?.get || !browserAPI?.storage?.local?.set) {
+      return;
+    }
+    const normalized = normalizeAccountLabel(label);
+    try {
+      const data = await browserAPI.storage.local.get(LABEL_STORAGE_KEY);
+      const map = { ...(data?.[LABEL_STORAGE_KEY] || {}) };
+      if (normalized) {
+        if (map[connectorId] === normalized) return;
+        map[connectorId] = normalized;
+      } else {
+        if (!(connectorId in map)) return;
+        delete map[connectorId];
+      }
+      await browserAPI.storage.local.set({ [LABEL_STORAGE_KEY]: map });
+    } catch (e) {
+      logDiag("accountEmail.cacheLabel", e);
+    }
+  };
+  const next = emailCacheWriteChain.then(run, run);
+  emailCacheWriteChain = next.catch(() => {});
+  return next;
+}
+
+/**
+ * Read a connector's cached fallback display label from browser.storage.local.
+ */
+export async function getCachedConnectorLabel(connectorId) {
+  const browserAPI = globalThis.browser || globalThis.chrome;
+  if (!connectorId || !browserAPI?.storage?.local?.get) return null;
+  try {
+    const data = await browserAPI.storage.local.get(LABEL_STORAGE_KEY);
+    return normalizeAccountLabel(data?.[LABEL_STORAGE_KEY]?.[connectorId] || null);
+  } catch (e) {
+    logDiag("accountEmail.readLabelCache", e);
     return null;
   }
 }

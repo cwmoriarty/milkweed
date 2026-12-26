@@ -401,3 +401,128 @@ test("Firefox for Android: detects mobile /nojavascript and /ax/claim sign-in re
   assert.equal(manifest.options_ui?.open_in_tab, true);
   assert.ok(manifest.browser_specific_settings?.gecko_android?.strict_min_version);
 });
+
+test("Whole Foods /fopo/order-details: parses ufpo-itemListWidget grocery items, savings, grand total, and account greeting fallback", async () => {
+  const { AmazonClient } = await import("../../extension/src/clients/amazonClient.js");
+  const { AmazonConnector } = await import("../../extension/src/connectors/amazonConnector.js");
+
+  const fopoUrl =
+    "https://www.amazon.com/fopo/order-details?orderID=113-5555555-1234567&ref=ppx_yo2ov_dt_b_fed_wwgs_wfm_ATVPDKIKX0DER";
+  const fopoHtml = `
+    <html><body>
+      <h2>Whole Foods Market Beverly Store</h2>
+      <div class="a-row a-spacing-base">
+        <img class="ufpo-itemListWidget-image" alt="Cabot Cheddar" src="https://m.media-amazon.com/a.jpg" />
+        <a class="a-size-small a-link-normal" href="/dp/B0001">Cabot Vermont, Cheddar Seriously Sharp Bar, 8 Ounce</a>
+        <span class="a-size-small">$8.38</span>
+        <span>Qty: 2 @ $4.19 each</span>
+      </div>
+      <div class="a-row a-spacing-base">
+        <img class="ufpo-itemListWidget-image" alt="Honeycrisp Apples" src="https://m.media-amazon.com/b.jpg" />
+        <a class="a-size-small a-link-normal" href="/dp/B0002">Organic Honeycrisp Apples</a>
+        <span class="a-size-small">$6.45</span>
+        <span>1.62 lb @ $3.99/lb</span>
+      </div>
+      <div id="wfm-subtotal-amount">$14.83</div>
+      <div id="wfm-total-savings-amount">-$1.20</div>
+      <div id="wfm-grand-total-amount">$13.63</div>
+    </body></html>
+  `;
+
+  const client = new AmazonClient();
+  const parsed = client._parseInvoiceHtml(fopoHtml, "113-5555555-1234567", { sourceUrl: fopoUrl });
+  assert.equal(parsed.merchantName, "Whole Foods Market");
+  assert.equal(parsed.subtotal, 14.83);
+  assert.equal(parsed.savings, 1.2);
+  assert.equal(parsed.totalAmount, 13.63);
+  assert.equal(parsed.items.length, 2);
+  assert.equal(parsed.items[0].title, "Cabot Vermont, Cheddar Seriously Sharp Bar, 8 Ounce");
+  assert.equal(parsed.items[0].quantity, 2);
+  assert.equal(parsed.items[0].unitPrice, 4.19);
+  assert.equal(parsed.items[1].title, "Organic Honeycrisp Apples");
+  assert.equal(parsed.items[1].quantity, 1);
+  assert.equal(parsed.items[1].unitPrice, 6.45);
+
+  // Verify AmazonConnector passes orderUrl to fetchOrderInvoiceDetails and classifies as Whole Foods Market / Groceries
+  const fetchedUrls = [];
+  const origFetch = globalThis.fetch;
+  const origBrowser = globalThis.browser;
+  try {
+    globalThis.browser = {
+      cookies: {
+        getAll: async () => [{ name: "at-main", value: "Atza|valid_session_token_1234567890" }],
+      },
+      tabs: { query: async () => [], sendMessage: async () => null },
+      storage: { local: { get: async () => ({ amazon_email_cache_v2: true }), set: async () => {} } },
+    };
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      fetchedUrls.push(s);
+      if (s.includes("/gp/css/homepage.html")) {
+        return {
+          ok: true,
+          status: 200,
+          url: s,
+          text: async () => '<html><body><span id="nav-link-accountList-nav-line-1">Hello, Christopher</span></body></html>',
+        };
+      }
+      if (s.includes("/fopo/order-details")) {
+        return { ok: true, status: 200, url: s, text: async () => fopoHtml };
+      }
+      return { ok: true, status: 200, url: s, text: async () => "<html><body></body></html>" };
+    };
+
+    const conn = new AmazonConnector();
+    const auth = await conn.checkAuthStatus();
+    assert.equal(auth.authenticated, true);
+    assert.equal(auth.userIdentifier, "Christopher", "Greeting fallback must surface account name instead of generic session");
+
+    const inv = await conn.client.fetchOrderInvoiceDetails("113-5555555-1234567", { orderUrl: fopoUrl });
+    assert.equal(inv.merchantName, "Whole Foods Market");
+    assert.equal(inv.items.length, 2);
+    assert.ok(fetchedUrls.some((u) => u.includes("/fopo/order-details")), "FOPO orderUrl must be fetched first");
+
+    // Whole Foods Delivery (/uff/your-account/order-details) parser
+    const uffHtml = `
+      <html><body>
+        <img alt="Whole Foods Market" class="ufpo-brand-logo" />
+        <div role="row">
+          <a class="a-link-normal" href="/gp/product/B07R7CVMM4?ref_=uff_od_product"><span>Seafood Jumbo Cooked White Shrimp</span></a>
+          <span id="B07R7CVMM4-item-priced-by-quantity">0.60 lb</span>
+          <span id="B07R7CVMM4-item-total-price">$9.44</span>
+        </div>
+        <div role="row">
+          <a class="a-link-normal" href="/gp/product/B000000002?ref_=uff_od_product"><span>Organic Milk</span></a>
+          <span id="B000000002-item-priced-by-quantity">2</span>
+          <span id="B000000002-item-total-price">$11.98</span>
+        </div>
+        <div>Grand Total: $21.42</div>
+      </body></html>
+    `;
+    const uffParsed = client._parseInvoiceHtml(uffHtml, "114-0162938-6440259", {
+      sourceUrl: "https://www.amazon.com/uff/your-account/order-details?orderID=114-0162938-6440259",
+    });
+    assert.equal(uffParsed.merchantName, "Whole Foods Market");
+    assert.equal(uffParsed.items.length, 2);
+    assert.equal(uffParsed.items[0].title, "Seafood Jumbo Cooked White Shrimp");
+    assert.equal(uffParsed.items[0].unitPrice, 9.44);
+    assert.equal(uffParsed.items[1].quantity, 2);
+    assert.equal(uffParsed.items[1].unitPrice, 5.99);
+
+    // Regular Amazon order with "Whole Foods Market" in global footer must NOT be misclassified as Whole Foods
+    const regularAmzHtml = `
+      <html><body>
+        <table><tr><td>1 of: Smart Bird Feeder with Camera $68.00</td></tr></table>
+        <div>Grand Total: $68.00</div>
+        <footer><a href="/wholefoods">Whole Foods Market</a></footer>
+      </body></html>
+    `;
+    const regParsed = client._parseInvoiceHtml(regularAmzHtml, "111-0000000-0000001", {
+      sourceUrl: "https://www.amazon.com/gp/css/summary/print.html?orderID=111-0000000-0000001",
+    });
+    assert.equal(regParsed.merchantName, null, "Global Amazon footer must not mislabel regular orders as Whole Foods");
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.browser = origBrowser;
+  }
+});
