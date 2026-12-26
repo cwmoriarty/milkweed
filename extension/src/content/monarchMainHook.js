@@ -1124,7 +1124,13 @@
 
   function installKillGoldiSyncHook() {
     window.addEventListener("milkweed:kill-goldi-change", (e) => {
-      const active = Boolean(e?.detail?.killGoldi);
+      let active = false;
+      try {
+        active = Boolean(e?.detail?.killGoldi);
+      } catch (_) {
+        // Gecko/Waterfox Xray wrapper may block reading cross-world CustomEvent detail properties
+        active = document.documentElement?.getAttribute?.("data-milkweed-kill-goldi") === "1";
+      }
       safeSetStorage(STORAGE_KEY_KILL_GOLDI, active ? "1" : "0");
       try {
         if (active) {

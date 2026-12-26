@@ -11,6 +11,7 @@ import { parseHtmlDocument } from "../utils/htmlParser.js";
 import { logDiag, throwIfAborted, fetchWithTimeout } from "../utils/diag.js";
 import {
   normalizeAccountEmail,
+  findEmailInText,
   extractEmailFromJwt,
   cacheConnectorEmail,
   getCachedConnectorEmail,
@@ -433,7 +434,7 @@ export class TargetConnector extends BaseConnector {
             }
             if (parsed && typeof parsed === "object") {
               this.preferTabProxy = true;
-              return { ok: true, status: proxyRes.status || 200, url: proxyRes.url || url, data: parsed };
+              return { ok: true, status: proxyRes.status || 200, url: proxyRes.url || url, data: parsed, via: "tabProxy" };
             }
           }
         } catch (e) {
@@ -910,6 +911,7 @@ export class TargetConnector extends BaseConnector {
   }
 
   async fetchRecentReceipts({ lookbackDays = 60, onProgress = null, signal = null }) {
+    this.lastFetchWarnings = [];
     const receiptsById = new Map();
     const addReceipt = (r) => {
       if (!r || !r.orderId) return false;

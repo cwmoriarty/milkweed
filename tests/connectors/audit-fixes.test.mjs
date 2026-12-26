@@ -183,7 +183,26 @@ test("#10 (finding 9): cancellation aborts the pipeline, registry, and Monarch p
   reg.register({ id: "amazon", displayName: "Amazon", supportedMerchants: ["amazon"], fetchRecentReceipts: async ({ signal }) => { seenSignal = signal; return []; } });
   const live = new AbortController();
   await reg.fetchAllReceipts({ lookbackDays: 30, signal: live.signal });
-  assert.equal(seenSignal, live.signal);
+  assert.ok(seenSignal instanceof AbortSignal, "connector receives an AbortSignal");
+  assert.equal(seenSignal.aborted, false);
+  const live2 = new AbortController();
+  let abortedInConnector = false;
+  reg.connectors.clear();
+  reg.register({
+    id: "amazon",
+    displayName: "Amazon",
+    supportedMerchants: ["amazon"],
+    fetchRecentReceipts: async ({ signal }) => {
+      live2.abort();
+      abortedInConnector = signal.aborted;
+      return [];
+    },
+  });
+  await assert.rejects(
+    reg.fetchAllReceipts({ lookbackDays: 30, signal: live2.signal }),
+    err => err.name === "AbortError"
+  );
+  assert.equal(abortedInConnector, true, "parent abort propagates to child connector signal");
 
   const mc = new MonarchClient("tok");
   const ctl = new AbortController();

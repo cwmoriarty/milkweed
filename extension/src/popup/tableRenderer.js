@@ -478,7 +478,7 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       cb.checked = false;
       cb.disabled = true;
     } else {
-      const riskyVariance = isDirectVariance && (Number(match.delta) >= 0.02 || Number(match.dayDiff) > 7);
+      const riskyVariance = isDirectVariance && (Number(match.delta) >= 0.02 || Math.abs(Number(match.dayDiff)) > 7);
       cb.checked = typeof match.checked === "boolean" ? match.checked : (!isNear && !riskyVariance);
     }
     cb.setAttribute("aria-label", `Select match for ${merchantName} order`);
@@ -710,9 +710,10 @@ export function renderMatchesRows(matchesTbody, matches, ctx) {
       const deltaNum = Number(match.delta || 0);
       const txAmt = match.transactions?.[0]?.absAmount;
       const recAmt = match.matchedAmount ?? grandTotal;
+      const sDelta = match.signedDelta != null && match.signedDelta !== 0 ? Number(match.signedDelta) : (txAmt - recAmt);
       const fallbackExplain =
         txAmt != null && recAmt != null
-          ? `Bank charged $${Number(txAmt).toFixed(2)} vs receipt $${Number(recAmt).toFixed(2)} (${(match.signedDelta ?? (txAmt - recAmt)) >= 0 ? "+" : "-"}$${deltaNum.toFixed(2)}). Matched within tolerance — verify item before applying.`
+          ? `Bank charged $${Number(txAmt).toFixed(2)} vs receipt $${Number(recAmt).toFixed(2)} (${sDelta >= 0 ? "+" : "-"}$${deltaNum.toFixed(2)}). Matched within tolerance — verify item before applying.`
           : `Amount differs by ±$${deltaNum.toFixed(2)} within your tolerance. Verify item before applying.`;
       const varBtn = createReasonTooltipTrigger({
         label: `Variance (±$${deltaNum.toFixed(2)})`,
@@ -774,7 +775,7 @@ export function syncReviewFilterBar(matchesTbody) {
   for (const r of rows) {
     const st = r.dataset?.reviewState || "ready";
     if (st in counts) counts[st] += 1;
-    const cb = r.querySelector?.("input.match-checkbox:not(:disabled)");
+    const cb = !r.hidden ? r.querySelector?.("input.match-checkbox:not(:disabled)") : null;
     if (cb?.checked) {
       selCount += 1;
       selTotal += Number(r.dataset?.chargeTotal || 0);

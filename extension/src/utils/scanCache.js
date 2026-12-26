@@ -47,7 +47,10 @@ function openCacheDb() {
         dbPromise = null;
         resolve(null);
       };
-      req.onblocked = () => resolve(null);
+      req.onblocked = () => {
+        dbPromise = null;
+        resolve(null);
+      };
     } catch (e) {
       logDiag("scanCache.open", e);
       dbPromise = null;
@@ -145,6 +148,91 @@ export async function setScanCacheEntry(key, data, { cache = null } = {}) {
 }
 
 /**
+ * Batch-read cached records in a single IndexedDB transaction.
+ * Returns a Map<string, { data, savedAt, ageMs }>.
+ */
+export async function getScanCacheEntriesBatch(keys, { maxAgeMs = Infinity, cache = null } = {}) {
+  const result = new Map();
+  const list = Array.isArray(keys) ? keys.filter(Boolean) : [];
+  if (list.length === 0) return result;
+  const now = Date.now();
+  try {
+    if (cache) {
+      for (const k of list) {
+        const rec = await cache.get(k);
+        if (!rec || typeof rec !== "object") continue;
+        const savedAt = Number(rec.savedAt || 0);
+        const ageMs = Math.max(0, now - savedAt);
+        if (savedAt && ageMs <= maxAgeMs) result.set(k, { data: rec.data, savedAt, ageMs });
+      }
+      return result;
+    }
+    const db = await openCacheDb();
+    if (!db) return result;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const store = tx.objectStore(STORE_NAME);
+        for (const k of list) {
+          const req = store.get(k);
+          req.onsuccess = () => {
+            const rec = req.result;
+            if (!rec || typeof rec !== "object") return;
+            const savedAt = Number(rec.savedAt || 0);
+            const ageMs = Math.max(0, now - savedAt);
+            if (savedAt && ageMs <= maxAgeMs) result.set(k, { data: rec.data, savedAt, ageMs });
+          };
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  } catch (e) {
+    logDiag("scanCache.getBatch", e);
+  }
+  return result;
+}
+
+/**
+ * Batch-write cached records in a single IndexedDB transaction.
+ */
+export async function setScanCacheEntriesBatch(entries, { cache = null } = {}) {
+  const list = Array.isArray(entries) ? entries.filter((e) => e && e.key) : [];
+  if (list.length === 0) return true;
+  const now = Date.now();
+  try {
+    if (cache) {
+      for (const { key, data } of list) {
+        await cache.set(key, { key, savedAt: now, data });
+      }
+      return true;
+    }
+    const db = await openCacheDb();
+    if (!db) return false;
+    return await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        for (const { key, data } of list) {
+          store.put({ key, savedAt: now, data });
+        }
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch (_) {
+        resolve(false);
+      }
+    });
+  } catch (e) {
+    logDiag("scanCache.setBatch", e);
+    return false;
+  }
+}
+
+/**
  * Delete all cached entries whose key starts with `prefix`.
  */
 export async function deleteScanCacheByPrefix(prefix, { cache = null } = {}) {
@@ -159,9 +247,12 @@ export async function deleteScanCacheByPrefix(prefix, { cache = null } = {}) {
       try {
         const tx = db.transaction(STORE_NAME, "readwrite");
         const store = tx.objectStore(STORE_NAME);
-        const range = typeof globalThis.IDBKeyRange !== "undefined"
-          ? globalThis.IDBKeyRange.bound(prefix, `${prefix}\uffff`)
-          : null;
+        let range = null;
+        if (prefix && typeof globalThis.IDBKeyRange !== "undefined") {
+          const last = prefix.charCodeAt(prefix.length - 1);
+          const upper = last < 0xffff ? prefix.slice(0, -1) + String.fromCharCode(last + 1) : null;
+          range = upper ? globalThis.IDBKeyRange.bound(prefix, upper, false, true) : globalThis.IDBKeyRange.lowerBound(prefix, false);
+        }
         const req = store.openKeyCursor(range);
         req.onsuccess = () => {
           const cursor = req.result;

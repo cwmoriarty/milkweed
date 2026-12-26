@@ -2185,10 +2185,12 @@
     const host = document.querySelector?.("main") || document.body;
     if (!host) return;
 
-    for (const child of host.children || []) {
-      if (!child || child.id === PAGE_ID || child.id === "milkweed-transaction-map-page") continue;
-      if (child.getAttribute?.(HIDDEN_NATIVE_ATTR) !== "1") {
-        child.setAttribute(HIDDEN_NATIVE_ATTR, "1");
+    if (host !== document.body && host.id !== "root") {
+      for (const child of host.children || []) {
+        if (!child || child.id === PAGE_ID || child.id === "milkweed-transaction-map-page") continue;
+        if (child.getAttribute?.(HIDDEN_NATIVE_ATTR) !== "1") {
+          child.setAttribute(HIDDEN_NATIVE_ATTR, "1");
+        }
       }
     }
 

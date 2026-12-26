@@ -21,28 +21,37 @@ const SCAN_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const MILKWEED_APP_PATH = "src/popup/popup.html";
 const MONARCH_MAIN_SCRIPT_ID = "milkweed-monarch-main-hook";
 
+let mainScriptRegPromise = null;
+
 async function ensureMonarchMainWorldScript({ force = false } = {}) {
   const scripting = browserAPI?.scripting;
   if (!scripting?.registerContentScripts) return;
-  try {
-    const existing = await scripting.getRegisteredContentScripts?.({ ids: [MONARCH_MAIN_SCRIPT_ID] });
-    if (Array.isArray(existing) && existing.length > 0) {
-      if (!force) return;
-      await scripting.unregisterContentScripts({ ids: [MONARCH_MAIN_SCRIPT_ID] });
+  const run = async () => {
+    try {
+      const existing = await scripting.getRegisteredContentScripts?.({ ids: [MONARCH_MAIN_SCRIPT_ID] });
+      if (Array.isArray(existing) && existing.length > 0) {
+        if (!force) return;
+        await scripting.unregisterContentScripts({ ids: [MONARCH_MAIN_SCRIPT_ID] });
+      }
+      await scripting.registerContentScripts([
+        {
+          id: MONARCH_MAIN_SCRIPT_ID,
+          matches: ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"],
+          js: ["src/content/monarchMainHook.js"],
+          runAt: "document_start",
+          world: "MAIN",
+        },
+      ]);
+    } catch (e) {
+      if (!/Duplicate script ID/i.test(String(e?.message || e))) {
+        // Browsers without MAIN-world scripting registration fall back to monarchInjector.js
+        logDiag("serviceWorker.registerMainHook", e);
+      }
     }
-    await scripting.registerContentScripts([
-      {
-        id: MONARCH_MAIN_SCRIPT_ID,
-        matches: ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"],
-        js: ["src/content/monarchMainHook.js"],
-        runAt: "document_start",
-        world: "MAIN",
-      },
-    ]);
-  } catch (e) {
-    // Browsers without MAIN-world scripting registration fall back to monarchInjector.js
-    logDiag("serviceWorker.registerMainHook", e);
-  }
+  };
+  const next = (mainScriptRegPromise || Promise.resolve()).then(run, run);
+  mainScriptRegPromise = next;
+  return next;
 }
 
 ensureMonarchMainWorldScript({ force: false });

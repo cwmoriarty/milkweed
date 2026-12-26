@@ -1155,8 +1155,8 @@ function setupEventListeners() {
       if (!match) return;
       if (!Array.isArray(match.itemCategories)) match.itemCategories = [];
       match.itemCategories[iIdx] = target.value;
-      const chosenName = target.options[target.selectedIndex]?.text || "";
-      persistLearnedItemCategoryOverride(match.order.items[iIdx], chosenName);
+      const chosenName = target.value ? (target.options[target.selectedIndex]?.text || "") : "";
+      if (chosenName) persistLearnedItemCategoryOverride(match.order.items[iIdx], chosenName);
     }
   });
 

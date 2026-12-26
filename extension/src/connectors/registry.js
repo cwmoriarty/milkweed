@@ -33,13 +33,17 @@ function serializeReceiptsForCache(list) {
     giftCardAmount: r.giftCardAmount,
     netChargedAmount: r.netChargedAmount,
     refundAmount: r.refundAmount,
-    cardLast4: r.cardLast4,
+    paymentMethod: r.paymentMethod || null,
+    shipments: Array.isArray(r.shipments)
+      ? r.shipments.map((s) =>
+          s && typeof s === "object"
+            ? { ...s, date: s.date instanceof Date && !isNaN(s.date.getTime()) ? s.date.toISOString() : s.date || null }
+            : s
+        )
+      : [],
     status: r.status,
-    isRefund: Boolean(r.isRefund),
-    isRefundOnly: Boolean(r.isRefundOnly),
     orderUrl: r.orderUrl,
     rawRef: r.rawRef,
-    paymentSwipes: r.paymentSwipes,
     items: Array.isArray(r.items) ? r.items : Array.isArray(r.lineItems) ? r.lineItems : [],
   }));
 }
@@ -48,15 +52,26 @@ function hydrateCachedReceipts(list) {
   return (list || []).map((r) => (r instanceof NormalizedReceipt ? r : new NormalizedReceipt(r)));
 }
 
+function receiptDedupeKey(r) {
+  const plat = String(r?.sourcePlatform || "").toLowerCase();
+  const oid = String(r?.orderId || "").trim().toLowerCase().replace(/^#/, "");
+  if (!oid) return "";
+  if (plat === "shop_app") {
+    const merch = String(r?.merchantName || "").trim().toLowerCase();
+    return `${plat}:${merch}:${oid}`;
+  }
+  return `${plat}:${oid}`;
+}
+
 function mergeReceiptsByKey(olderList, newerList) {
   const map = new Map();
   for (const r of olderList || []) {
-    const key = `${r.sourcePlatform || ""}:${String(r.orderId || "").toLowerCase()}`;
-    if (key !== ":") map.set(key, r);
+    const key = receiptDedupeKey(r);
+    if (key) map.set(key, r);
   }
   for (const r of newerList || []) {
-    const key = `${r.sourcePlatform || ""}:${String(r.orderId || "").toLowerCase()}`;
-    if (key !== ":") map.set(key, r);
+    const key = receiptDedupeKey(r);
+    if (key) map.set(key, r);
   }
   return Array.from(map.values());
 }
@@ -211,7 +226,7 @@ export class ConnectorRegistry {
           const fetchPromise = c.fetchRecentReceipts({
             lookbackDays: effectiveLookback,
             onProgress,
-            signal: signal || childAbort.signal,
+            signal: childAbort.signal,
             forceRefresh,
             cache,
           });
@@ -231,7 +246,7 @@ export class ConnectorRegistry {
           if (useDelta) {
             const olderHydrated = hydrateCachedReceipts(cached.data.receipts);
             const mergedAll = mergeReceiptsByKey(olderHydrated, freshList);
-            if (!hasWarnings && !signal?.aborted) {
+            if (Array.isArray(freshList) && freshList.length > 0 && !hasWarnings && !signal?.aborted) {
               await setScanCacheEntry(
                 cacheKey,
                 { lookbackDays: Math.max(Number(cached.data.lookbackDays || 0), lookbackDays), receipts: serializeReceiptsForCache(mergedAll) },
@@ -246,13 +261,24 @@ export class ConnectorRegistry {
           }
 
           const count = Array.isArray(freshList) ? freshList.length : 0;
-          // Only cache healthy non-empty scans so transient blocks never freeze a 0-receipt result.
+          // Only cache healthy non-empty scans so transient blocks never freeze a 0-receipt result,
+          // and never shrink a still-valid larger lookback cache when a shorter scan runs.
           if (count > 0 && !hasWarnings && !signal?.aborted) {
-            await setScanCacheEntry(
-              cacheKey,
-              { lookbackDays, receipts: serializeReceiptsForCache(freshList) },
-              { cache }
-            );
+            const existingLarger = cached?.data && Array.isArray(cached.data.receipts) && Number(cached.data.lookbackDays || 0) > lookbackDays;
+            if (existingLarger) {
+              const merged = mergeReceiptsByKey(hydrateCachedReceipts(cached.data.receipts), freshList);
+              await setScanCacheEntry(
+                cacheKey,
+                { lookbackDays: Number(cached.data.lookbackDays), receipts: serializeReceiptsForCache(merged) },
+                { cache }
+              );
+            } else {
+              await setScanCacheEntry(
+                cacheKey,
+                { lookbackDays, receipts: serializeReceiptsForCache(freshList) },
+                { cache }
+              );
+            }
           }
           onProgress?.(`${c.displayName}: finished (${count} receipt(s) in window, ${elapsedSec}s).`);
           return freshList;

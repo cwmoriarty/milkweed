@@ -416,7 +416,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
         monarchConnected = true;
       }
       if (message?.includeTags) {
-        tags = (await monarchClient.fetchTags()) || [];
+        tags = (await monarchClient.loadHouseholdTags()) || [];
       }
     } catch (e) {
       logDiag("retailSyncBridge.getState.monarch", e);

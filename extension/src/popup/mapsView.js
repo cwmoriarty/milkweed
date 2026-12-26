@@ -150,10 +150,11 @@ function toWorld(lat, lng, zoom) {
 
 function fromWorld(x, y, zoom) {
   const scale = TILE * 2 ** zoom;
-  let lng = (x / scale) * 360 - 180;
-  while (lng < -180) lng += 360;
-  while (lng > 180) lng -= 360;
-  const n = Math.PI - (2 * Math.PI * y) / scale;
+  const safeX = Number.isFinite(x) ? x : 0;
+  const safeY = Number.isFinite(y) ? y : 0;
+  const rawLng = (safeX / scale) * 360 - 180;
+  const lng = ((((rawLng + 180) % 360) + 360) % 360) - 180;
+  const n = Math.PI - (2 * Math.PI * safeY) / scale;
   return { lat: clampLat((180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)))), lng };
 }
 

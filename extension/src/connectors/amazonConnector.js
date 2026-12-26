@@ -9,7 +9,7 @@ import { AmazonClient } from "../clients/amazonClient.js";
 import { NormalizedReceipt, NormalizedItem } from "../engine/models.js";
 import { logDiag, throwIfAborted } from "../utils/diag.js";
 import { cacheConnectorEmail, getCachedConnectorEmail } from "../utils/accountEmail.js";
-import { AMAZON_INVOICE_TTL_MS, getScanCacheEntry, setScanCacheEntry } from "../utils/scanCache.js";
+import { AMAZON_INVOICE_TTL_MS, getScanCacheEntriesBatch, setScanCacheEntriesBatch } from "../utils/scanCache.js";
 
 export class AmazonConnector extends BaseConnector {
   constructor() {
@@ -142,12 +142,13 @@ export class AmazonConnector extends BaseConnector {
     if (undatedCount > 0) {
       onProgress?.(`Amazon: skipped ${undatedCount} order(s) without a readable order date.`);
     }
+    const allKnownOrderIds = new Set(rawOrders.map(o => o.orderId).filter(Boolean));
     const seenOrderIds = new Set(inWindowOrders.map(o => o.orderId));
 
     // Synthesize stub orders from `/cpe/yourpayments/transactions` swipes for any in-window orderId
-    // that wasn't returned on `/your-orders/orders` (e.g. Whole Foods, Fresh, digital, or SPA-hydrated pages)
+    // that wasn't returned on `/your-orders/orders` at all (e.g. Whole Foods, Fresh, digital, or SPA-hydrated pages)
     for (const [orderId, swipes] of chargesByOrderId.entries()) {
-      if (seenOrderIds.has(orderId)) continue;
+      if (seenOrderIds.has(orderId) || allKnownOrderIds.has(orderId)) continue;
       const datedSwipe = swipes.find(s => s.date instanceof Date && !isNaN(s.date.getTime()));
       const effectiveDate = datedSwipe ? datedSwipe.date : null;
       if (!effectiveDate || effectiveDate < cutoff) continue;
@@ -214,17 +215,18 @@ export class AmazonConnector extends BaseConnector {
     if (needsInvoice.length > 0) {
       let cachedInvHits = 0;
       const toFetch = [];
+      const cacheMap = !forceRefresh
+        ? await getScanCacheEntriesBatch(needsInvoice.map((o) => `amz_inv:${o.orderId}`), { maxAgeMs: AMAZON_INVOICE_TTL_MS, cache })
+        : new Map();
       for (const ord of needsInvoice) {
-        if (!forceRefresh) {
-          const hit = await getScanCacheEntry(`amz_inv:${ord.orderId}`, { maxAgeMs: AMAZON_INVOICE_TTL_MS, cache });
-          if (hit?.data) {
-            cachedInvHits += 1;
-            invoiceByOrderId.set(ord.orderId, hit.data);
-            if (!chargesByOrderId.has(ord.orderId) && Array.isArray(hit.data.swipes) && hit.data.swipes.length > 0) {
-              chargesByOrderId.set(ord.orderId, hit.data.swipes);
-            }
-            continue;
+        const hit = cacheMap.get(`amz_inv:${ord.orderId}`);
+        if (hit?.data) {
+          cachedInvHits += 1;
+          invoiceByOrderId.set(ord.orderId, hit.data);
+          if (!chargesByOrderId.has(ord.orderId) && Array.isArray(hit.data.swipes) && hit.data.swipes.length > 0) {
+            chargesByOrderId.set(ord.orderId, hit.data.swipes);
           }
+          continue;
         }
         toFetch.push(ord);
       }
@@ -233,6 +235,7 @@ export class AmazonConnector extends BaseConnector {
       } else {
         onProgress?.(`Amazon: loading itemized invoice prices for ${toFetch.length} multi-item order(s) (cap=${invoiceCap})...`);
       }
+      const toPersist = [];
       const concurrency = 6;
       for (let i = 0; i < toFetch.length; i += concurrency) {
         throwIfAborted(signal);
@@ -247,12 +250,15 @@ export class AmazonConnector extends BaseConnector {
                   chargesByOrderId.set(ord.orderId, inv.swipes);
                 }
                 if (inv.totalAmount != null || inv.items?.length > 0 || inv.swipes?.length > 0) {
-                  await setScanCacheEntry(`amz_inv:${ord.orderId}`, inv, { cache });
+                  toPersist.push({ key: `amz_inv:${ord.orderId}`, data: inv });
                 }
               }
             } catch (e) { logDiag("amazonConnector:144", e); }
           })
         );
+      }
+      if (toPersist.length > 0) {
+        await setScanCacheEntriesBatch(toPersist, { cache });
       }
       onProgress?.(
         `Amazon: enriched ${invoiceByOrderId.size}/${needsInvoice.length} invoice(s); ${inWindowOrders.length} in-window order(s) total.`

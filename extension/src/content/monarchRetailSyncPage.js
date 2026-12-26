@@ -376,8 +376,8 @@
         background: rgba(116, 198, 157, 0.14);
       }
       .mw-rs-pagenav a[aria-current="page"] {
-        background: var(--mw-rs-accent, #2d6a4f);
-        color: var(--mw-rs-on-accent, #ffffff);
+        background: var(--mw-rs-accent-bg, #2d6a4f);
+        color: var(--mw-rs-accent-ink, #ffffff);
         font-weight: 600;
       }
       .mw-rs-top-row {
@@ -2666,8 +2666,6 @@
       tableWrap.setAttribute("tabindex", "0");
       tableWrap.setAttribute("role", "region");
       tableWrap.setAttribute("aria-label", "Milkweed receipt matches");
-      tableWrap.setAttribute("tabindex", "0");
-      tableWrap.setAttribute("role", "region");
 
       const table = document.createElement("table");
       table.className = "mw-rs-table";

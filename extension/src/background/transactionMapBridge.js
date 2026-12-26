@@ -172,8 +172,11 @@ function formatNominatimLabel(hit, fallbackQuery) {
 }
 
 async function queryNominatimSingle(query, { biasLat = null, biasLng = null, bounded = false, limit = 1, signal = null, minIntervalMs = DEFAULT_NOMINATIM_INTERVAL_MS, fetchFn = fetch } = {}) {
+  const effectiveInterval = Math.max(0, minIntervalMs);
   const now = Date.now();
-  const waitMs = Math.max(0, lastNominatimRequestAt + minIntervalMs - now);
+  const scheduledAt = Math.max(now, lastNominatimRequestAt + effectiveInterval);
+  lastNominatimRequestAt = scheduledAt;
+  const waitMs = Math.max(0, scheduledAt - now);
   if (waitMs > 0) {
     await new Promise((resolve, reject) => {
       const t = setTimeout(resolve, waitMs);
@@ -194,7 +197,6 @@ async function queryNominatimSingle(query, { biasLat = null, biasLng = null, bou
       }
     });
   }
-  lastNominatimRequestAt = Date.now();
 
   const params = new URLSearchParams({
     format: "jsonv2",
@@ -252,16 +254,17 @@ export async function handleMonarchMapMessage(message, deps = {}) {
   const senderTabId = deps.senderTabId ?? null;
 
   if (type === "MONARCH_MAP_GET_STATE") {
-    const [hasGeocodePermission, hasTilePermission, geocodeCache, overrides] = await Promise.all([
+    const [hasGeocodePermission, hasOsmTilePerm, hasEsriTilePerm, geocodeCache, overrides] = await Promise.all([
       hasOriginsPermission(browserAPI, MAP_GEOCODE_ORIGINS),
       hasOriginsPermission(browserAPI, MAP_TILE_ORIGINS),
+      hasOriginsPermission(browserAPI, MAP_ESRI_TILE_ORIGINS),
       readGeocodeCache(browserAPI),
       readLocationOverrides(browserAPI),
     ]);
     return {
       ok: true,
       hasGeocodePermission,
-      hasTilePermission,
+      hasTilePermission: hasOsmTilePerm || hasEsriTilePerm,
       cachedPlaceCount: Object.keys(geocodeCache).length,
       overrideCount: Object.keys(overrides).length,
     };

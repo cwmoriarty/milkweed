@@ -1030,7 +1030,7 @@ export class MonarchClient {
       return await this._gql(UPDATE_TRANSACTION_MUTATION, { input });
     } catch (err) {
       // Fallback retry if Monarch's UpdateTransactionMutationInput expects categoryId instead of category
-      if (finalCategoryId && err?.status === 400) {
+      if (finalCategoryId && (err?.status === 400 || /category/i.test(String(err?.message || "")))) {
         const { category: _omit, ...rest } = input;
         return await this._gql(UPDATE_TRANSACTION_MUTATION, {
           input: { ...rest, categoryId: finalCategoryId },
