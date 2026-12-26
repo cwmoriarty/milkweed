@@ -43,6 +43,7 @@ import { MONARCH_TX_CACHE_TTL_MS, getScanCacheEntry, setScanCacheEntry, deleteSc
 
 const GRAPHQL_URL = "https://api.monarch.com/graphql";
 const MAX_TRANSACTIONS_TO_SCAN = 2000;
+const AUTH_CACHE_TTL_MS = 30_000;
 
 export class MonarchClient {
   constructor(token = null, { preferredTabId = null } = {}) {
@@ -50,7 +51,14 @@ export class MonarchClient {
     this.preferredTabId = preferredTabId ?? null;
     this.categoryCache = new Map();
     this.tagCache = new Map();
+    this._categoriesList = null;
+    this._tagsList = null;
     this._tagsLoaded = false;
+    this._authProbedAt = 0;
+    this._csrfCache = null;
+    this._csrfCachedAt = 0;
+    this._mutationEpoch = 0;
+    this._pendingCacheInvalidation = false;
     this._workingTxVariant = null;
     this._cachedDynamicTxSpec = null;
     this._pacer = sharedMonarchPacer;
@@ -60,6 +68,12 @@ export class MonarchClient {
 
   async setToken(token) {
     this.token = token;
+    this._authProbedAt = 0;
+    this._csrfCache = null;
+    this._csrfCachedAt = 0;
+    this._categoriesList = null;
+    this._tagsList = null;
+    this._tagsLoaded = false;
   }
 
   /**
@@ -67,6 +81,9 @@ export class MonarchClient {
    * (localStorage persist:root), or active browser cookies.
    */
   async getCsrfToken(preferredDomain = "monarch.com") {
+    if (this._csrfCachedAt && Date.now() - this._csrfCachedAt < AUTH_CACHE_TTL_MS) {
+      return this._csrfCache;
+    }
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.cookies?.getAll) return null;
     const domains = preferredDomain === "monarchmoney.com"
@@ -76,9 +93,15 @@ export class MonarchClient {
       try {
         const cookies = await browserAPI.cookies.getAll({ domain });
         const csrf = (cookies || []).find(c => c.name.toLowerCase() === "csrftoken" && c.value);
-        if (csrf?.value) return csrf.value;
+        if (csrf?.value) {
+          this._csrfCache = csrf.value;
+          this._csrfCachedAt = Date.now();
+          return csrf.value;
+        }
       } catch (e) { logDiag("monarchClient:57", e); }
     }
+    this._csrfCache = null;
+    this._csrfCachedAt = Date.now();
     return null;
   }
 
@@ -292,10 +315,26 @@ export class MonarchClient {
     const activeSignal = signal || null;
     const operationName = extractOperationName(query);
     const isMutation = isMutationOperation(query);
-    if (!this.token) {
+    if (!this.token && (!this._authProbedAt || Date.now() - this._authProbedAt >= AUTH_CACHE_TTL_MS)) {
       await this.autoDetectToken();
+      this._authProbedAt = Date.now();
     }
     const csrfToken = await this.getCsrfToken("monarch.com");
+
+    const saveGqlDiag = (fields) =>
+      browserAPI?.storage?.local
+        ?.set({
+          monarch_gql_diag: {
+            at: new Date().toISOString(),
+            url: GRAPHQL_URL,
+            operation: operationName || "unknown",
+            hadToken: Boolean(this.token),
+            hasCsrf: Boolean(csrfToken),
+            proxyLog: lastProxyLog,
+            ...fields,
+          },
+        })
+        ?.catch?.(() => {});
 
     // If no explicit API token exists (e.g. Sign in with Apple / HttpOnly SameSite=Lax session_id),
     // proxy directly through the open app.monarch.com tab so Safari sends same-site cookies.
@@ -308,19 +347,7 @@ export class MonarchClient {
         if (tabRes.ok) {
           const parsed = JSON.parse(tabRes.text || "{}");
           if (parsed.errors && parsed.errors.length > 0) {
-            await browserAPI?.storage?.local?.set({
-              monarch_gql_diag: {
-                at: new Date().toISOString(),
-                url: GRAPHQL_URL,
-                operation: operationName || "unknown",
-                hadToken: false,
-                hasCsrf: Boolean(csrfToken),
-                schemeTried: "TabSameSiteProxy",
-                status: tabRes.status,
-                pinpointedLines,
-                proxyLog,
-              },
-            }).catch?.(() => {});
+            await saveGqlDiag({ schemeTried: "TabSameSiteProxy", status: tabRes.status, pinpointedLines });
             const detail = pinpointedLines[0] || parsed.errors[0].message;
             const err = new Error(`GraphQL Error (${operationName || "query"}): ${detail}`);
             err.status = tabRes.status;
@@ -329,19 +356,7 @@ export class MonarchClient {
           }
           return parsed.data;
         }
-        await browserAPI?.storage?.local?.set({
-          monarch_gql_diag: {
-            at: new Date().toISOString(),
-            url: GRAPHQL_URL,
-            operation: operationName || "unknown",
-            hadToken: false,
-            hasCsrf: Boolean(csrfToken),
-            schemeTried: "TabSameSiteProxy",
-            status: tabRes.status,
-            pinpointedLines,
-            proxyLog,
-          },
-        }).catch?.(() => {});
+        await saveGqlDiag({ schemeTried: "TabSameSiteProxy", status: tabRes.status, pinpointedLines });
         throw buildMonarchHttpError(tabRes.status, tabRes.statusText, pinpointedLines, tabRes.retryAfter, tabRes.text || "");
       }
     }
@@ -352,42 +367,22 @@ export class MonarchClient {
         "Content-Type": "application/json",
         "Client-Platform": "web",
       };
-      if (authHeader) {
-        headers["Authorization"] = authHeader;
-      }
-      if (csrfToken) {
-        headers["X-CSRFToken"] = csrfToken;
-      }
-      const payload = { query, variables };
-      if (operationName) payload.operationName = operationName;
+      if (authHeader) headers["Authorization"] = authHeader;
+      if (csrfToken) headers["X-CSRFToken"] = csrfToken;
+      const payload = operationName ? { query, variables, operationName } : { query, variables };
 
       const maxAttempts = isMutation ? 2 : 4;
       let lastResp = null;
       for (let i = 0; i < maxAttempts; i++) {
         throwIfAborted(activeSignal);
         lastResp = await this._pacer.schedule(
-          () =>
-            fetchWithTimeout(
-              GRAPHQL_URL,
-              {
-                method: "POST",
-                credentials: "include",
-                headers,
-                body: JSON.stringify(payload),
-                signal: activeSignal || undefined,
-              },
-              25_000
-            ),
+          () => fetchWithTimeout(GRAPHQL_URL, { method: "POST", credentials: "include", headers, body: JSON.stringify(payload), signal: activeSignal || undefined }, 25_000),
           { signal: activeSignal }
         );
-        if (lastResp.status === 429) {
-          this._pacer.noteRateLimitRetryAfter(lastResp.headers?.get?.("retry-after"));
-        }
+        if (lastResp.status === 429) this._pacer.noteRateLimitRetryAfter(lastResp.headers?.get?.("retry-after"));
         const canRetry = isMutation ? lastResp.status === 429 : isTransientHttpStatus(lastResp.status);
         const limitForStatus = lastResp.status === 429 ? maxAttempts : (isMutation ? 1 : 3);
-        if (!canRetry || i >= limitForStatus - 1) {
-          return lastResp;
-        }
+        if (!canRetry || i >= limitForStatus - 1) return lastResp;
         const retryAfter = lastResp.headers?.get?.("retry-after") || null;
         await this._pacer.sleepWithSignal(this._retryDelayMs(lastResp.status, i, retryAfter), activeSignal);
       }
@@ -396,7 +391,6 @@ export class MonarchClient {
 
     let schemeTried = this.token ? "Token" : "Cookie+CSRF";
     let resp = await doFetch(this.token ? `Token ${this.token}` : null);
-
     if (resp.status === 401 && this.token && this.token.startsWith("eyJ")) {
       schemeTried = "Bearer";
       resp = await doFetch(`Bearer ${this.token}`);
@@ -405,14 +399,14 @@ export class MonarchClient {
     // If a stale/invalid token failed with 401, clear it and try same-site tab proxy
     if ((resp.status === 401 || resp.status === 403) && this.token) {
       this.token = null;
+      this._authProbedAt = 0;
+      this._csrfCachedAt = 0;
       await browserAPI?.storage?.local?.remove?.("monarch_token").catch?.(() => {});
       const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName, activeSignal, csrfToken);
       lastProxyLog = proxyLog;
       if (tabRes?.ok) {
         const parsed = JSON.parse(tabRes.text || "{}");
-        if (parsed.errors && parsed.errors.length > 0) {
-          throw new Error(`GraphQL Error: ${parsed.errors[0].message}`);
-        }
+        if (parsed.errors && parsed.errors.length > 0) throw new Error(`GraphQL Error: ${parsed.errors[0].message}`);
         return parsed.data;
       }
       if (tabRes && tabRes.status > 0 && tabRes.status !== 401 && tabRes.status !== 403) {
@@ -426,31 +420,15 @@ export class MonarchClient {
     if (resp.status === 401 || resp.status === 403) {
       let bodyText = "";
       try { bodyText = await resp.clone().text(); } catch (e) { logDiag("monarchClient.authErrBody", e); }
-      await browserAPI?.storage?.local?.set({
-        monarch_gql_diag: { at: new Date().toISOString(), url: GRAPHQL_URL, operation: operationName || "unknown", hadToken: Boolean(this.token), hasCsrf: Boolean(csrfToken), schemeTried, status: resp.status, proxyLog: lastProxyLog },
-      }).catch?.(() => {});
+      await saveGqlDiag({ schemeTried, status: resp.status });
       throw buildMonarchHttpError(resp.status, resp.statusText, [], null, bodyText);
     }
 
     if (!resp.ok) {
       let bodyText = "";
-      try {
-        bodyText = await resp.clone().text();
-      } catch (e) { logDiag("monarchClient:369", e); }
+      try { bodyText = await resp.clone().text(); } catch (e) { logDiag("monarchClient:369", e); }
       const pinpointedLines = pinpointGraphQLErrors(query, bodyText);
-      await browserAPI?.storage?.local?.set({
-        monarch_gql_diag: {
-          at: new Date().toISOString(),
-          url: GRAPHQL_URL,
-          operation: operationName || "unknown",
-          hadToken: Boolean(this.token),
-          hasCsrf: Boolean(csrfToken),
-          schemeTried,
-          status: resp.status,
-          pinpointedLines,
-          proxyLog: lastProxyLog,
-        },
-      }).catch?.(() => {});
+      await saveGqlDiag({ schemeTried, status: resp.status, pinpointedLines });
       throw buildMonarchHttpError(
         resp.status,
         resp.statusText,
@@ -666,19 +644,26 @@ export class MonarchClient {
   /**
    * Get sorted list of all categories for dropdown selection.
    */
-  async loadCategoriesList() {
+  async loadCategoriesList({ forceRefresh = false } = {}) {
+    if (!forceRefresh && Array.isArray(this._categoriesList) && this._categoriesList.length > 0) {
+      return this._categoriesList;
+    }
     const data = await this._gql(GET_CATEGORIES_QUERY);
     const list = data?.categories || [];
     for (const cat of list) {
       this.categoryCache.set(cat.name.toLowerCase(), cat.id);
     }
-    return list.sort((a, b) => a.name.localeCompare(b.name));
+    this._categoriesList = list.sort((a, b) => a.name.localeCompare(b.name));
+    return this._categoriesList;
   }
 
   /**
    * Get all household tags for custom tag appender and populate tagCache.
    */
-  async loadHouseholdTags({ strict = false } = {}) {
+  async loadHouseholdTags({ strict = false, forceRefresh = false } = {}) {
+    if (!forceRefresh && this._tagsLoaded && Array.isArray(this._tagsList)) {
+      return this._tagsList;
+    }
     try {
       const data = await this._gql(GET_TAGS_QUERY);
       const tags = data?.householdTransactionTags || [];
@@ -687,6 +672,7 @@ export class MonarchClient {
           this.tagCache.set(tag.name.trim().toLowerCase(), tag.id);
         }
       }
+      this._tagsList = tags;
       this._tagsLoaded = true;
       return tags;
     } catch (e) {
@@ -753,8 +739,7 @@ export class MonarchClient {
       input: { transactionId, tagIds: resolvedIds },
     });
     this._throwIfMutationErrors(res?.setTransactionTags, "setTransactionTags");
-    this._txWindowCache.clear();
-    deleteScanCacheByPrefix("monarch:");
+    this._invalidateMonarchWindowCache();
     return resolvedIds;
   }
 
@@ -869,6 +854,7 @@ export class MonarchClient {
     const searchRoots = computeMinimalSearchRoots(merchantPatterns);
     const cacheKey = `${startDate}:${endDate}:${maxTransactions}:${searchRoots.join("|")}`;
     const persistentKey = `monarch:${cacheKey}`;
+    const scanEpoch = this._mutationEpoch;
     let cachedWin = !forceRefresh ? this._txWindowCache.get(cacheKey) : null;
     if (!cachedWin && !forceRefresh) {
       const idbHit = await getScanCacheEntry(persistentKey, { maxAgeMs: MONARCH_TX_CACHE_TTL_MS, cache });
@@ -935,7 +921,7 @@ export class MonarchClient {
       truncated = res.truncated;
     }
 
-    if (!cachedWin && Array.isArray(allResults)) {
+    if (!cachedWin && Array.isArray(allResults) && this._mutationEpoch === scanEpoch) {
       this._txWindowCache.set(cacheKey, { rows: allResults, truncated });
       await setScanCacheEntry(persistentKey, { rows: allResults, truncated }, { cache });
     }
@@ -999,9 +985,21 @@ export class MonarchClient {
     });
   }
 
-  async _mutateUpdateTransaction(input, finalCategoryId = null) {
+  _invalidateMonarchWindowCache() {
+    this._mutationEpoch += 1;
     this._txWindowCache.clear();
-    deleteScanCacheByPrefix("monarch:");
+    if (this._pendingCacheInvalidation) return;
+    this._pendingCacheInvalidation = true;
+    const flush = () => {
+      this._pendingCacheInvalidation = false;
+      deleteScanCacheByPrefix("monarch:");
+    };
+    if (typeof queueMicrotask === "function") queueMicrotask(flush);
+    else Promise.resolve().then(flush);
+  }
+
+  async _mutateUpdateTransaction(input, finalCategoryId = null) {
+    this._invalidateMonarchWindowCache();
     try {
       return await this._gql(UPDATE_TRANSACTION_MUTATION, { input });
     } catch (err) {
@@ -1067,8 +1065,7 @@ export class MonarchClient {
    * @param {Array<{amount: number, categoryId?: string, notes?: string}>} params.splits
    */
   async splitTransaction({ transactionId, splits }) {
-    this._txWindowCache.clear();
-    deleteScanCacheByPrefix("monarch:");
+    this._invalidateMonarchWindowCache();
     const result = await this._gql(UPDATE_TRANSACTION_SPLIT_MUTATION, { input: { transactionId, splitData: splits } });
     this._throwIfMutationErrors(result?.updateTransactionSplit, "updateTransactionSplit");
     return result?.updateTransactionSplit?.transaction;

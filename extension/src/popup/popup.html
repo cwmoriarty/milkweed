@@ -289,7 +289,7 @@
       <div id="filter-bar" class="filter-bar" hidden>
         <div class="filter-bar-row">
           <input type="search" id="search-input" placeholder="Filter matches by merchant, item, amount, or order number" aria-label="Filter matches">
-          <select id="sort-matches" class="sort-matches-select" aria-label="Sort matches">
+          <select id="sort-matches" class="sort-matches-select" aria-label="Sort matches" hidden>
             <option value="default">Sort: Default</option>
             <option value="monarch_date_desc">Monarch date (newest)</option>
             <option value="monarch_date_asc">Monarch date (oldest)</option>
@@ -299,8 +299,18 @@
             <option value="retailer_date_asc">Retailer date (oldest)</option>
             <option value="retailer_amount_desc">Retailer $ (high–low)</option>
             <option value="retailer_amount_asc">Retailer $ (low–high)</option>
+            <option value="diff_amount_desc">Diff $ (high–low)</option>
+            <option value="diff_amount_asc">Diff $ (low–high)</option>
+            <option value="diff_days_desc">Diff days (high–low)</option>
+            <option value="diff_days_asc">Diff days (low–high)</option>
+            <option value="details_merchant_asc">Details store (A–Z)</option>
+            <option value="details_merchant_desc">Details store (Z–A)</option>
             <option value="retailer_qty_desc">Item qty (high–low)</option>
             <option value="retailer_qty_asc">Item qty (low–high)</option>
+            <option value="match_type_asc">Match type (priority)</option>
+            <option value="match_type_desc">Match type (reverse)</option>
+            <option value="category_asc">Category (A–Z)</option>
+            <option value="category_desc">Category (Z–A)</option>
           </select>
         </div>
         <div id="review-bar" class="review-bar">
@@ -321,12 +331,12 @@
               <th scope="col" class="th-check">
                 <input type="checkbox" id="select-all" checked aria-label="Select all matches">
               </th>
-              <th scope="col" class="th-num th-cmp">Monarch Charge</th>
-              <th scope="col" class="th-num th-cmp">Receipt / Order</th>
-              <th scope="col" class="th-num th-diff th-cmp-end">Diff</th>
-              <th scope="col">Details</th>
-              <th scope="col">Match type</th>
-              <th scope="col">Category</th>
+              <th scope="col" class="th-num th-cmp"><span class="th-sort-group"><button type="button" class="th-sort-btn" data-sort-desc="monarch_date_desc" data-sort-asc="monarch_date_asc" title="Sort by Monarch date">Monarch Charge</button><button type="button" class="th-sort-btn th-sort-sub" data-sort-desc="monarch_amount_desc" data-sort-asc="monarch_amount_asc" title="Sort by Monarch amount" aria-label="Sort by Monarch amount">$</button></span></th>
+              <th scope="col" class="th-num th-cmp"><span class="th-sort-group"><button type="button" class="th-sort-btn" data-sort-desc="retailer_date_desc" data-sort-asc="retailer_date_asc" title="Sort by receipt date">Receipt / Order</button><button type="button" class="th-sort-btn th-sort-sub" data-sort-desc="retailer_amount_desc" data-sort-asc="retailer_amount_asc" title="Sort by receipt total" aria-label="Sort by receipt total">$</button></span></th>
+              <th scope="col" class="th-num th-diff th-cmp-end"><span class="th-sort-group"><button type="button" class="th-sort-btn" data-sort-desc="diff_amount_desc" data-sort-asc="diff_amount_asc" title="Sort by cent difference">Diff</button><button type="button" class="th-sort-btn th-sort-sub" data-sort-desc="diff_days_desc" data-sort-asc="diff_days_asc" title="Sort by days difference" aria-label="Sort by days difference">d</button></span></th>
+              <th scope="col"><span class="th-sort-group"><button type="button" class="th-sort-btn" data-sort-asc="details_merchant_asc" data-sort-desc="details_merchant_desc" data-sort-first="asc" title="Sort by store name">Details</button><button type="button" class="th-sort-btn th-sort-sub" data-sort-desc="retailer_qty_desc" data-sort-asc="retailer_qty_asc" title="Sort by item quantity" aria-label="Sort by item quantity">Qty</button></span></th>
+              <th scope="col"><button type="button" class="th-sort-btn" data-sort-asc="match_type_asc" data-sort-desc="match_type_desc" data-sort-first="asc" title="Sort by match type">Match type</button></th>
+              <th scope="col"><button type="button" class="th-sort-btn" data-sort-asc="category_asc" data-sort-desc="category_desc" data-sort-first="asc" title="Sort by category">Category</button></th>
             </tr>
           </thead>
           <tbody id="matches-tbody">

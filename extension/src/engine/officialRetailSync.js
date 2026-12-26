@@ -49,6 +49,29 @@ export function makeReconciledLedgerKey(sourcePlatform, orderId) {
   return `${plat}::${oid}`;
 }
 
+const ledgerOrderIdIndex = new WeakMap();
+
+function getLedgerOrderIdIndex(ledger) {
+  let byOid = ledgerOrderIdIndex.get(ledger);
+  const keyCount = Object.keys(ledger).length;
+  if (byOid && byOid._size === keyCount) return byOid;
+  byOid = new Map();
+  byOid._size = keyCount;
+  for (const entry of Object.values(ledger)) {
+    if (!entry || typeof entry !== "object") continue;
+    const norm = normalizeOrderIdKey(entry.orderId);
+    if (!norm) continue;
+    let list = byOid.get(norm);
+    if (!list) {
+      list = [];
+      byOid.set(norm, list);
+    }
+    list.push(entry);
+  }
+  ledgerOrderIdIndex.set(ledger, byOid);
+  return byOid;
+}
+
 export function lookupReconciledOrder(ledger, { sourcePlatform = "", vendor = "", orderId = "" } = {}) {
   if (!ledger || typeof ledger !== "object") return null;
   const oid = normalizeOrderIdKey(orderId);
@@ -65,9 +88,9 @@ export function lookupReconciledOrder(ledger, { sourcePlatform = "", vendor = ""
     if (direct && typeof direct === "object") return direct;
   }
 
-  for (const entry of Object.values(ledger)) {
-    if (!entry || typeof entry !== "object") continue;
-    if (normalizeOrderIdKey(entry.orderId) !== oid) continue;
+  const matches = getLedgerOrderIdIndex(ledger).get(oid);
+  if (!matches) return null;
+  for (const entry of matches) {
     const entryPlat = String(entry.sourcePlatform || "").trim().toLowerCase();
     if (
       !resolvedPlat ||

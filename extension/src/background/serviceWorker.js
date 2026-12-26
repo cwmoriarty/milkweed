@@ -460,10 +460,9 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, t
     const elapsed = ((activeScanLastProgressAt - startedAt) / 1000).toFixed(1);
     const line = `[${elapsed}s] ${msg}`;
     activeScanLog.push(line);
-    const logSnapshot = activeScanLog.slice();
     try {
       browserAPI?.runtime
-        ?.sendMessage?.({ type: "SCAN_PROGRESS", message: msg, line, verboseLog: logSnapshot })
+        ?.sendMessage?.({ type: "SCAN_PROGRESS", message: msg, line })
         ?.catch?.(() => {}); // No popup open to receive progress: expected
     } catch (e) {
       logDiag("serviceWorker.progress", e);
@@ -476,7 +475,6 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, t
               type: "MILKWEED_RS_SCAN_PROGRESS",
               message: msg,
               line,
-              verboseLog: logSnapshot,
             })
             ?.catch?.(() => {});
         } catch (e) {

@@ -91,40 +91,36 @@ export async function runReconciliationScan({
   onProgress?.(
     `Pipeline: config — monarchWindow=${lookbackDays}d, receiptWindow=${receiptLookbackDays}d, tolerance=±$${Number(tolerance).toFixed(2)}, days=±${safeWindowDays}d.`
   );
-  const directReceipts = await registry.fetchAllReceipts({ lookbackDays: receiptLookbackDays, onProgress, signal, forceRefresh });
+  const api = globalThis.browser || globalThis.chrome;
+  const [directReceipts, officialReceipts, importedReceipts, basePatterns] = await Promise.all([
+    registry.fetchAllReceipts({ lookbackDays: receiptLookbackDays, onProgress, signal, forceRefresh }),
+    typeof monarchClient?.fetchUnmatchedOfficialRetailOrders === "function"
+      ? monarchClient
+          .fetchUnmatchedOfficialRetailOrders({ daysBack: receiptLookbackDays, onProgress, signal })
+          .catch((e) => {
+            if (e?.name === "AbortError") throw e;
+            logDiag("scanPipeline.officialRetailOrders", e);
+            return [];
+          })
+      : Promise.resolve([]),
+    (async () => {
+      try {
+        const saved = await api?.storage?.local?.get?.("imported_official_receipts");
+        if (Array.isArray(saved?.imported_official_receipts) && saved.imported_official_receipts.length > 0) {
+          return saved.imported_official_receipts
+            .map((r) => (r instanceof NormalizedReceipt ? r : new NormalizedReceipt(r)))
+            .filter(Boolean);
+        }
+      } catch (e) {
+        logDiag("scanPipeline.importedReceipts", e);
+      }
+      return [];
+    })(),
+    typeof registry?.getActiveMerchantPatterns === "function" ? registry.getActiveMerchantPatterns() : Promise.resolve([]),
+  ]);
   throwIfAborted(signal);
-
-  // Also ingest unmatched orders from Monarch's official Retail Sync extension + any pasted imports
-  let officialReceipts = [];
-  if (typeof monarchClient?.fetchUnmatchedOfficialRetailOrders === "function") {
-    try {
-      officialReceipts = await monarchClient.fetchUnmatchedOfficialRetailOrders({
-        daysBack: receiptLookbackDays,
-        onProgress,
-        signal,
-      });
-    } catch (e) {
-      if (e?.name === "AbortError") throw e;
-      logDiag("scanPipeline.officialRetailOrders", e);
-    }
-  }
-  let importedReceipts = [];
-  try {
-    const api = globalThis.browser || globalThis.chrome;
-    const saved = await api?.storage?.local?.get?.("imported_official_receipts");
-    if (Array.isArray(saved?.imported_official_receipts) && saved.imported_official_receipts.length > 0) {
-      importedReceipts = saved.imported_official_receipts
-        .map(r => (r instanceof NormalizedReceipt ? r : new NormalizedReceipt(r)))
-        .filter(Boolean);
-    }
-  } catch (e) {
-    logDiag("scanPipeline.importedReceipts", e);
-  }
 
   const receipts = mergeAndDeduplicateReceipts(directReceipts, [...officialReceipts, ...importedReceipts]);
-  throwIfAborted(signal);
-
-  const basePatterns = await registry.getActiveMerchantPatterns();
   const discoveredMerchants = receipts
     .map(r => (r.merchantName || "").toLowerCase().trim())
     .filter(Boolean);

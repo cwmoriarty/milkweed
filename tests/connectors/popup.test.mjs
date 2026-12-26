@@ -434,9 +434,9 @@ test("Receipt / Order column & Amazon card scraping: preserves scraped orderUrl 
     path.resolve(__dirname, "../../extension/src/popup/popup.js"),
     "utf8"
   );
-  assert.match(popupHtml, /<th scope="col"[^>]*>Monarch Charge<\/th>/);
-  assert.match(popupHtml, /<th scope="col"[^>]*>Receipt \/ Order<\/th>/);
-  assert.match(popupHtml, /<th scope="col"[^>]*>Details<\/th>/);
+  assert.match(popupHtml, /<th scope="col"[^>]*>[\s\S]*?Monarch Charge[\s\S]*?<\/th>/);
+  assert.match(popupHtml, /<th scope="col"[^>]*>[\s\S]*?Receipt \/ Order[\s\S]*?<\/th>/);
+  assert.match(popupHtml, /<th scope="col"[^>]*>[\s\S]*?Details[\s\S]*?<\/th>/);
   assert.doesNotMatch(popupHtml, /Bank charge/);
   assert.doesNotMatch(rendererSrc, /Grand total/);
   assert.doesNotMatch(rendererSrc, /item\(s\)/);
@@ -1232,6 +1232,8 @@ test("sortMatchEntries: sorts by Monarch date/amount, Retailer date/amount, and 
   assert.deepEqual(sortMatchEntries(entries, "retailer_amount_asc").map(e => e.index), [1, 0, 2]);
   assert.deepEqual(sortMatchEntries(entries, "retailer_qty_desc").map(e => e.index), [1, 2, 0]);
   assert.deepEqual(sortMatchEntries(entries, "retailer_qty_asc").map(e => e.index), [0, 2, 1]);
+  assert.deepEqual(sortMatchEntries(entries, "diff_amount_desc").map(e => e.index), [1, 0, 2]);
+  assert.deepEqual(sortMatchEntries(entries, "diff_days_desc").map(e => e.index), [0, 1, 2]);
 
   const html = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../extension/src/popup/popup.html"), "utf8");
   for (const val of [
@@ -1239,8 +1241,14 @@ test("sortMatchEntries: sorts by Monarch date/amount, Retailer date/amount, and 
     "monarch_amount_desc",
     "retailer_date_desc",
     "retailer_amount_desc",
+    "diff_amount_desc",
+    "diff_days_desc",
+    "details_merchant_asc",
     "retailer_qty_desc",
+    "match_type_asc",
+    "category_asc",
   ]) {
     assert.ok(html.includes(`value="${val}"`), `popup.html #sort-matches must include ${val}`);
+    assert.ok(html.includes(`data-sort-desc="${val}"`) || html.includes(`data-sort-asc="${val}"`), `popup.html thead must include header sort button for ${val}`);
   }
 });

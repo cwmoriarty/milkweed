@@ -101,7 +101,15 @@
     reconciledOrders: readInitialReconciledLedger(),
     observedRetailOrders: readInitialObservedRetailOrders(),
     expandedDrawers: new Set(),
+    renderedLimit: 80,
   };
+
+  const INITIAL_ROW_BATCH = 80;
+  const ROW_BATCH_STEP = 80;
+  let catSelectTemplate = null;
+  let catSelectTemplateSig = "";
+  let barRefs = null;
+  let lastMountedThemeDark = null;
 
   // --- Utilities ---
 
@@ -433,11 +441,11 @@
         display: inline-flex;
         align-items: center;
         gap: 5px;
-        min-block-size: 26px;
-        padding: 3px 9px;
-        border-radius: 999px;
-        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        background: var(--mw-rs-surface-2, #f7f7f5);
+        min-block-size: 24px;
+        padding: 2px 5px;
+        border-radius: 6px;
+        border: 0;
+        background: transparent;
         color: var(--mw-rs-text, #191918);
         font-size: 12px;
         font-weight: 500;
@@ -445,7 +453,6 @@
         white-space: nowrap;
       }
       a.mw-rs-store-pill:hover {
-        border-color: var(--mw-rs-soft-border, rgba(45, 106, 79, 0.28));
         background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
       }
       .mw-rs-dot {
@@ -505,6 +512,13 @@
       .mw-rs-cat-select {
         max-inline-size: 185px;
         inline-size: 100%;
+        border-color: transparent;
+        background: transparent;
+      }
+      .mw-rs-cat-select:hover,
+      .mw-rs-cat-select:focus {
+        border-color: var(--mw-rs-btn-border, rgba(25, 25, 24, 0.18));
+        background: var(--mw-rs-surface-2, #f7f7f5);
       }
       .mw-rs-item-cat-select {
         max-inline-size: 165px;
@@ -761,17 +775,53 @@
         font-size: 12.5px;
         box-sizing: border-box;
       }
-      .mw-rs-sort-select {
-        flex: 0 0 auto;
-        min-block-size: 34px;
-        padding: 5px 10px;
-        border-radius: 8px;
-        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        background: var(--mw-rs-surface-2, #f7f7f5);
-        color: var(--mw-rs-text, #191918);
-        font-family: inherit;
-        font-size: 12.5px;
+      .mw-rs-th-sort-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .mw-rs-th-sort-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
         cursor: pointer;
+        white-space: nowrap;
+      }
+      .mw-rs-th-sort-btn:hover,
+      .mw-rs-th-sort-btn:focus-visible {
+        color: var(--mw-rs-text, #191918);
+      }
+      .mw-rs-th-sort-sub {
+        font-size: 10.5px;
+        opacity: 0.55;
+      }
+      .mw-rs-th-sort-sub:hover,
+      .mw-rs-th-sort-btn[data-sort-dir] {
+        opacity: 1;
+      }
+      .mw-rs-th-sort-btn[data-sort-dir] {
+        color: var(--mw-rs-accent-text, #2d6a4f);
+      }
+      .mw-rs-th-sort-btn[data-sort-dir="desc"]::after {
+        content: "↓";
+        font-size: 10.5px;
+      }
+      .mw-rs-th-sort-btn[data-sort-dir="asc"]::after {
+        content: "↑";
+        font-size: 10.5px;
+      }
+      .mw-rs-match-row {
+        content-visibility: auto;
+        contain-intrinsic-size: auto 56px;
+      }
+      .mw-rs-load-more-row td {
+        text-align: center;
+        padding: 8px 10px;
       }
 
       /* Responsive data table (modern-web-guidance: responsive-table) */
@@ -908,16 +958,16 @@
       .mw-rs-merchant-link {
         display: inline-flex;
         align-items: center;
-        padding: 1px 7px;
-        border-radius: 6px;
-        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
+        padding: 0;
+        border-radius: 0;
+        background: transparent;
         color: var(--mw-rs-accent-text, #2d6a4f);
-        font-size: 11.5px;
+        font-size: 12px;
         font-weight: 600;
         text-decoration: none;
       }
       a.mw-rs-merchant-link:hover {
-        background: var(--mw-rs-soft-hover, rgba(45, 106, 79, 0.18));
+        text-decoration: underline;
       }
       .mw-rs-items-ol {
         margin: 5px 0 4px 0;
@@ -977,28 +1027,35 @@
       .mw-rs-tier-tag {
         display: inline-flex;
         align-items: center;
-        padding: 2px 8px;
-        border-radius: 999px;
+        padding: 0;
+        border-radius: 6px;
         font-size: 11.5px;
-        font-weight: 600;
+        font-weight: 500;
         white-space: nowrap;
-        background: var(--mw-rs-surface-2, #f7f7f5);
-        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
+        color: var(--mw-rs-muted, #62615d);
+        background: transparent;
+        border: 1px solid transparent;
       }
       .mw-rs-tier-tag.is-synced {
+        padding: 2px 7px;
         background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
         border-color: var(--mw-rs-soft-border, rgba(45, 106, 79, 0.28));
         color: var(--mw-rs-accent-text, #2d6a4f);
+        font-weight: 600;
       }
       .mw-rs-tier-tag.is-warn {
+        padding: 2px 7px;
         background: var(--mw-rs-warn-bg, rgba(217, 119, 6, 0.11));
         border-color: transparent;
         color: var(--mw-rs-warn-text, #b45309);
+        font-weight: 600;
       }
       .mw-rs-tier-tag.is-failed {
+        padding: 2px 7px;
         background: var(--mw-rs-err-bg, rgba(220, 38, 38, 0.10));
         border-color: transparent;
         color: var(--mw-rs-err-text, #b91c1c);
+        font-weight: 600;
       }
 
       .mw-rs-inline-drawer {
@@ -1397,19 +1454,28 @@
       state.verboseLog = scanState.verboseLog;
     }
 
-    const exact = (scanState.matches || []).map((m) => ({
-      ...m,
-      checked: typeof m.checked === "boolean" ? m.checked : !(m.syncState === "synced" || m.syncState === "split"),
-    }));
-    const near = (scanState.nearMatches || []).map((m) => ({
-      ...m,
-      checked: typeof m.checked === "boolean" ? m.checked : false,
-    }));
+    const hydrateMatch = (m, defaultChecked) => {
+      const next = {
+        ...m,
+        checked: typeof m.checked === "boolean" ? m.checked : defaultChecked,
+      };
+      next._searchText = buildMatchSearchText(next);
+      next._chargeTotal = (next.transactions || []).reduce(
+        (s, t) => s + Math.abs(Number(t?.absAmount ?? t?.amount ?? 0) || 0),
+        0
+      );
+      return next;
+    };
+    const exact = (scanState.matches || []).map((m) =>
+      hydrateMatch(m, !(m.syncState === "synced" || m.syncState === "split"))
+    );
+    const near = (scanState.nearMatches || []).map((m) => hydrateMatch(m, false));
 
     state.matches = [...exact, ...near];
     state.orphanCharges = Array.isArray(scanState.orphanCharges) ? scanState.orphanCharges : [];
     state.unmatchedReceipts = Array.isArray(scanState.unmatchedReceipts) ? scanState.unmatchedReceipts : [];
     state.expandedDrawers.clear();
+    state.renderedLimit = INITIAL_ROW_BATCH;
 
     if (exact.length > 0) {
       const c = scanState.counts || {};
@@ -1668,12 +1734,37 @@
     renderAll();
   }
 
+  function isMatchSynced(m) {
+    return m?.syncState === "synced" || m?.syncState === "split";
+  }
+
+  function isMatchReview(m) {
+    return (
+      !isMatchSynced(m) &&
+      (m?.tier === "Near Match" || (m?.tier === "Direct Match" && Number(m?.delta || 0) >= 0.005))
+    );
+  }
+
+  function isMatchReady(m) {
+    return !isMatchSynced(m) && !isMatchReview(m);
+  }
+
+  function getMatchSearchText(match) {
+    if (match && typeof match._searchText === "string") return match._searchText;
+    const text = buildMatchSearchText(match);
+    if (match && typeof match === "object") match._searchText = text;
+    return text;
+  }
+
   function getVisibleSelectedMatches() {
     const q = state.filterQuery.trim().toLowerCase();
     return state.matches.filter((m) => {
-      if (!m || !m.checked || m.syncState === "synced" || m.syncState === "split") return false;
+      if (!m || !m.checked || isMatchSynced(m)) return false;
+      if (state.reviewFilter === "ready" && !isMatchReady(m)) return false;
+      if (state.reviewFilter === "review" && !isMatchReview(m)) return false;
+      if (state.reviewFilter === "synced") return false;
       if (!q) return true;
-      return buildMatchSearchText(m).includes(q);
+      return getMatchSearchText(m).includes(q);
     });
   }
 
@@ -1749,39 +1840,63 @@
   function buildMatchSearchText(match) {
     const o = match?.order || {};
     const items = (o.items || []).map((i) => i?.name || i?.title || "").join(" ");
-    const txAmts = (match?.transactions || []).map((t) => Math.abs(Number(t?.amount || 0)).toFixed(2)).join(" ");
-    return `${o.merchantName || ""} ${o.orderId || ""} ${o.orderDate || ""} ${resolveOrderGrandTotal(o) ?? ""} ${txAmts} ${items} ${match?.selectedCategoryName || match?.categoryId || ""}`.toLowerCase();
+    const txMeta = (match?.transactions || [])
+      .map((t) => `${Math.abs(Number(t?.amount || 0)).toFixed(2)} ${t?.accountName || ""}`)
+      .join(" ");
+    return `${o.merchantName || ""} ${o.orderId || ""} ${o.orderDate || ""} ${resolveOrderGrandTotal(o) ?? ""} ${txMeta} ${items} ${match?.selectedCategoryName || match?.categoryId || ""}`.toLowerCase();
   }
 
   function buildCategorySelectEl(selectedId, fallbackLabel, className, ariaLabel) {
-    const sel = document.createElement("select");
-    sel.className = className;
-    sel.setAttribute("aria-label", ariaLabel);
+    let sel;
     if (Array.isArray(state.categories) && state.categories.length > 0) {
-      if (!selectedId) {
+      const sig = `${state.categories.length}:${state.categories[0]?.id || ""}:${state.categories[state.categories.length - 1]?.id || ""}`;
+      if (!catSelectTemplate || catSelectTemplateSig !== sig) {
+        const tpl = document.createElement("select");
+        for (const c of state.categories) {
+          const opt = document.createElement("option");
+          opt.value = c.id;
+          opt.textContent = c.name;
+          tpl.appendChild(opt);
+        }
+        catSelectTemplate = tpl;
+        catSelectTemplateSig = sig;
+      }
+      if (typeof catSelectTemplate.cloneNode === "function") {
+        sel = catSelectTemplate.cloneNode(true);
+      } else {
+        sel = document.createElement("select");
+        for (const c of state.categories) {
+          const opt = document.createElement("option");
+          opt.value = c.id;
+          opt.textContent = c.name;
+          if (selectedId && String(c.id) === String(selectedId)) opt.selected = true;
+          sel.appendChild(opt);
+        }
+      }
+      if (selectedId) {
+        sel.value = String(selectedId);
+      } else {
         const keepOpt = document.createElement("option");
         keepOpt.value = "";
         keepOpt.textContent = "— Keep current —";
         keepOpt.selected = true;
-        sel.appendChild(keepOpt);
-      }
-      for (const c of state.categories) {
-        const opt = document.createElement("option");
-        opt.value = c.id;
-        opt.textContent = c.name;
-        if (selectedId && String(c.id) === String(selectedId)) {
-          opt.selected = true;
+        if (typeof sel.insertBefore === "function" && sel.firstChild) {
+          sel.insertBefore(keepOpt, sel.firstChild);
+        } else {
+          sel.appendChild(keepOpt);
         }
-        sel.appendChild(opt);
+        sel.value = "";
       }
-      if (selectedId) sel.value = String(selectedId);
     } else {
+      sel = document.createElement("select");
       const opt = document.createElement("option");
       opt.value = fallbackLabel || "Shopping";
       opt.textContent = fallbackLabel || "Shopping";
       opt.selected = true;
       sel.appendChild(opt);
     }
+    sel.className = className;
+    sel.setAttribute("aria-label", ariaLabel);
     return sel;
   }
 
@@ -2004,8 +2119,11 @@
       }
     }
     applyThemeVars(bar, dark);
+    lastMountedThemeDark = dark;
 
     const children = [];
+    let liveMsgSpan = null;
+    let liveUpdateLogView = null;
 
     // 0. Unified same-viewport Milkweed page navigation strip
     const pageNav = document.createElement("nav");
@@ -2124,6 +2242,7 @@
 
     if (state.collapsed) {
       replaceChildrenCompat(bar, children);
+      barRefs = { bar, subSpan, msgSpan: null, updateLogView: null };
       return;
     }
 
@@ -2302,6 +2421,7 @@
       const msgSpan = document.createElement("span");
       msgSpan.className = "mw-rs-status-msg";
       msgSpan.textContent = state.statusText;
+      liveMsgSpan = msgSpan;
       statusBar.appendChild(msgSpan);
 
       if (state.recoveryAction) {
@@ -2427,6 +2547,7 @@
         copyAllBtn.hidden = !isFiltered;
       };
       updateLogView();
+      liveUpdateLogView = updateLogView;
 
       let lastStatusMsg = "";
       let statusTimer = null;
@@ -2469,11 +2590,13 @@
           state.logFilter = b.dataset.logFilter || "all";
           for (const other of chipBtns) other.setAttribute("aria-pressed", String(other === b));
           updateLogView();
+      liveUpdateLogView = updateLogView;
         });
       }
       logSearch.addEventListener("input", () => {
         state.logQuery = logSearch.value || "";
         updateLogView();
+      liveUpdateLogView = updateLogView;
       });
       logSearch.addEventListener("keydown", (e) => {
         if (e.key === "Escape" && logSearch.value) {
@@ -2481,6 +2604,7 @@
           logSearch.value = "";
           state.logQuery = "";
           updateLogView();
+      liveUpdateLogView = updateLogView;
         }
       });
       copyBtn.addEventListener("click", () => writeClipboard(copyBtn, computeVisibleLog().join("\n"), "Copy text"));
@@ -2514,7 +2638,7 @@
       children.push(logWrap);
     }
 
-    // 5. Filter + Responsive Matches Table
+    // 5. Filter + Responsive Matches Table (incremental updates, batched rows, header sort)
     if (state.matches.length > 0) {
       const filterRow = document.createElement("div");
       filterRow.className = "mw-rs-filter-row";
@@ -2525,63 +2649,16 @@
       filterInput.placeholder = "Filter matches by merchant, item, amount, or order #";
       filterInput.setAttribute("aria-label", "Filter receipt matches");
       filterInput.value = state.filterQuery;
-      filterInput.addEventListener("input", () => {
-        state.filterQuery = filterInput.value;
-        renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
-      });
-
-      const sortSelect = document.createElement("select");
-      sortSelect.className = "mw-rs-sort-select";
-      sortSelect.setAttribute("aria-label", "Sort receipt matches");
-      for (const [val, label] of [
-        ["default", "Sort: Default"],
-        ["monarch_date_desc", "Monarch date (newest)"],
-        ["monarch_date_asc", "Monarch date (oldest)"],
-        ["monarch_amount_desc", "Monarch $ (high–low)"],
-        ["monarch_amount_asc", "Monarch $ (low–high)"],
-        ["retailer_date_desc", "Retailer date (newest)"],
-        ["retailer_date_asc", "Retailer date (oldest)"],
-        ["retailer_amount_desc", "Retailer $ (high–low)"],
-        ["retailer_amount_asc", "Retailer $ (low–high)"],
-        ["retailer_qty_desc", "Item qty (high–low)"],
-        ["retailer_qty_asc", "Item qty (low–high)"],
-      ]) {
-        const opt = document.createElement("option");
-        opt.value = val;
-        opt.textContent = label;
-        opt.selected = state.sortBy === val;
-        sortSelect.appendChild(opt);
-      }
-      sortSelect.addEventListener("change", () => {
-        state.sortBy = sortSelect.value || "default";
-        renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
-      });
-
-      filterRow.append(filterInput, sortSelect);
+      filterRow.appendChild(filterInput);
       children.push(filterRow);
 
-      // Review filter pills + live selection summary for fast auditing of long lists
-      const isMatchSynced = (m) => m.syncState === "synced" || m.syncState === "split";
-      const isMatchReview = (m) =>
-        !isMatchSynced(m) &&
-        (m.tier === "Near Match" || (m.tier === "Direct Match" && Number(m.delta || 0) >= 0.005));
-      const isMatchReady = (m) => !isMatchSynced(m) && !isMatchReview(m);
-
-      const countAll = state.matches.length;
-      const countReady = state.matches.filter(isMatchReady).length;
-      const countReview = state.matches.filter(isMatchReview).length;
-      const countSynced = state.matches.filter(isMatchSynced).length;
-
-      let selectedCount = 0;
-      let selectedTotal = 0;
+      let countReady = 0;
+      let countReview = 0;
+      let countSynced = 0;
       for (const m of state.matches) {
-        if (!isMatchSynced(m) && m.checked) {
-          selectedCount += 1;
-          selectedTotal += (m.transactions || []).reduce(
-            (s, t) => s + Math.abs(Number(t?.absAmount ?? t?.amount ?? 0) || 0),
-            0
-          );
-        }
+        if (isMatchSynced(m)) countSynced += 1;
+        else if (isMatchReview(m)) countReview += 1;
+        else countReady += 1;
       }
 
       const reviewBar = document.createElement("div");
@@ -2590,8 +2667,9 @@
       pillGroup.className = "mw-rs-review-pills";
       pillGroup.setAttribute("role", "group");
       pillGroup.setAttribute("aria-label", "Filter matches by review state");
+      const reviewPillEls = [];
       for (const [k, label, cnt] of [
-        ["all", "All", countAll],
+        ["all", "All", state.matches.length],
         ["ready", "Ready", countReady],
         ["review", "Needs review", countReview],
         ["synced", "Synced", countSynced],
@@ -2603,63 +2681,108 @@
         pb.textContent = `${label} (${cnt})`;
         pb.addEventListener("click", () => {
           state.reviewFilter = k;
-          renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+          state.renderedLimit = INITIAL_ROW_BATCH;
+          for (const other of reviewPillEls) other.setAttribute("aria-pressed", other === pb ? "true" : "false");
+          renderMatchesTbody();
         });
+        reviewPillEls.push(pb);
         pillGroup.appendChild(pb);
       }
       const reviewSummary = document.createElement("span");
       reviewSummary.className = "mw-rs-review-summary";
-      reviewSummary.textContent = `${selectedCount} selected · ${formatMoney(selectedTotal)}`;
       reviewBar.append(pillGroup, reviewSummary);
       children.push(reviewBar);
 
-      const q = state.filterQuery.trim().toLowerCase();
-      const visibleEntries = [];
-      state.matches.forEach((m, idx) => {
-        if (state.reviewFilter === "ready" && !isMatchReady(m)) return;
-        if (state.reviewFilter === "review" && !isMatchReview(m)) return;
-        if (state.reviewFilter === "synced" && !isMatchSynced(m)) return;
-        if (!q || buildMatchSearchText(m).includes(q)) {
-          visibleEntries.push({ match: m, index: idx });
+      const parseTs = (d) => {
+        if (!d) return null;
+        const t = d instanceof Date ? d.getTime() : Date.parse(String(d));
+        return Number.isFinite(t) ? t : null;
+      };
+      const getSortKey = (m, key) => {
+        if (key === "monarch_date_desc" || key === "monarch_date_asc") {
+          const times = (m.transactions || []).map((t) => parseTs(t?.date)).filter((v) => v !== null);
+          return times.length ? (key.endsWith("_asc") ? Math.min(...times) : Math.max(...times)) : null;
         }
-      });
+        if (key === "monarch_amount_desc" || key === "monarch_amount_asc") {
+          const txs = m.transactions || [];
+          return txs.length ? (typeof m._chargeTotal === "number" ? m._chargeTotal : txs.reduce((s, t) => s + Math.abs(Number(t?.absAmount ?? t?.amount ?? 0) || 0), 0)) : null;
+        }
+        if (key === "retailer_date_desc" || key === "retailer_date_asc") return parseTs(m.order?.orderDate);
+        if (key === "retailer_amount_desc" || key === "retailer_amount_asc") {
+          return resolveOrderGrandTotal(m.order || {});
+        }
+        if (key === "diff_amount_desc" || key === "diff_amount_asc") {
+          const txs = m.transactions || [];
+          const ref = m.matchedAmount != null && Number.isFinite(Number(m.matchedAmount)) ? Number(m.matchedAmount) : resolveOrderGrandTotal(m.order || {});
+          if (ref === null || txs.length === 0) return null;
+          const txSum = typeof m._chargeTotal === "number" ? m._chargeTotal : txs.reduce((s, t) => s + Math.abs(Number(t?.amount ?? t?.absAmount ?? 0) || 0), 0);
+          return Math.abs(Math.round((txSum - ref) * 100) / 100);
+        }
+        if (key === "diff_days_desc" || key === "diff_days_asc") {
+          const oMs = parseUtcDayMs(m.order?.orderDate);
+          const txs = m.transactions || [];
+          if (oMs === null || txs.length === 0) return null;
+          let best = null;
+          for (const t of txs) {
+            const tMs = parseUtcDayMs(t?.date);
+            if (tMs === null) continue;
+            const d = Math.abs(Math.round((tMs - oMs) / 86_400_000));
+            if (best === null || d < best) best = d;
+          }
+          return best;
+        }
+        if (key === "details_merchant_asc" || key === "details_merchant_desc") {
+          return String(m.order?.merchantName || "").trim().toLowerCase() || null;
+        }
+        if (key === "retailer_qty_desc" || key === "retailer_qty_asc") {
+          const items = Array.isArray(m.order?.items) ? m.order.items : [];
+          return items.reduce((s, it) => s + Math.max(1, Number(it?.quantity) || 1), 0);
+        }
+        if (key === "match_type_asc" || key === "match_type_desc") {
+          if (m.syncState === "failed") return 0;
+          if (m.tier === "Near Match") return 1;
+          if (m.tier === "Direct Match" && Number(m.delta || 0) >= 0.005) return 2;
+          if (isMatchSynced(m)) return 5;
+          return 3;
+        }
+        if (key === "category_asc" || key === "category_desc") {
+          return String(m.selectedCategoryName || m.categoryId || "").trim().toLowerCase() || null;
+        }
+        return null;
+      };
 
-      if (state.sortBy && state.sortBy !== "default") {
-        const parseTs = (d) => {
-          if (!d) return null;
-          const t = d instanceof Date ? d.getTime() : Date.parse(String(d));
-          return Number.isFinite(t) ? t : null;
-        };
-        const getKey = (m, key) => {
-          if (key === "monarch_date_desc" || key === "monarch_date_asc") {
-            const times = (m.transactions || []).map((t) => parseTs(t?.date)).filter((v) => v !== null);
-            return times.length ? (key.endsWith("_asc") ? Math.min(...times) : Math.max(...times)) : null;
+      let currentVisibleEntries = [];
+      let currentSelectableVisible = [];
+
+      const computeVisibleEntries = () => {
+        const q = state.filterQuery.trim().toLowerCase();
+        const out = [];
+        for (let idx = 0; idx < state.matches.length; idx++) {
+          const m = state.matches[idx];
+          if (state.reviewFilter === "ready" && !isMatchReady(m)) continue;
+          if (state.reviewFilter === "review" && !isMatchReview(m)) continue;
+          if (state.reviewFilter === "synced" && !isMatchSynced(m)) continue;
+          if (!q || getMatchSearchText(m).includes(q)) {
+            out.push({ match: m, index: idx });
           }
-          if (key === "monarch_amount_desc" || key === "monarch_amount_asc") {
-            const txs = m.transactions || [];
-            return txs.length ? txs.reduce((s, t) => s + Math.abs(Number(t?.absAmount ?? t?.amount ?? 0) || 0), 0) : null;
-          }
-          if (key === "retailer_date_desc" || key === "retailer_date_asc") return parseTs(m.order?.orderDate);
-          if (key === "retailer_amount_desc" || key === "retailer_amount_asc") {
-            const o = m.order;
-            return o?.totalAmount ?? o?.netChargedAmount ?? null;
-          }
-          if (key === "retailer_qty_desc" || key === "retailer_qty_asc") {
-            const items = Array.isArray(m.order?.items) ? m.order.items : [];
-            return items.reduce((s, it) => s + Math.max(1, Number(it?.quantity) || 1), 0);
-          }
-          return null;
-        };
-        const asc = state.sortBy.endsWith("_asc");
-        visibleEntries.sort((a, b) => {
-          const va = getKey(a.match, state.sortBy);
-          const vb = getKey(b.match, state.sortBy);
-          if (va === null && vb === null) return a.index - b.index;
-          if (va === null) return 1;
-          if (vb === null) return -1;
-          return va !== vb ? (asc ? va - vb : vb - va) : a.index - b.index;
-        });
-      }
+        }
+        if (state.sortBy && state.sortBy !== "default") {
+          const asc = state.sortBy.endsWith("_asc");
+          const decorated = out.map((entry) => ({ entry, val: getSortKey(entry.match, state.sortBy) }));
+          decorated.sort((a, b) => {
+            if (a.val === null && b.val === null) return a.entry.index - b.entry.index;
+            if (a.val === null) return 1;
+            if (b.val === null) return -1;
+            if (typeof a.val === "string" || typeof b.val === "string") {
+              const cmp = String(a.val).localeCompare(String(b.val));
+              return cmp !== 0 ? (asc ? cmp : -cmp) : a.entry.index - b.entry.index;
+            }
+            return a.val !== b.val ? (asc ? a.val - b.val : b.val - a.val) : a.entry.index - b.entry.index;
+          });
+          return decorated.map((d) => d.entry);
+        }
+        return out;
+      };
 
       const tableWrap = document.createElement("div");
       tableWrap.className = "mw-rs-table-wrapper";
@@ -2680,38 +2803,101 @@
       selectAllCb.type = "checkbox";
       selectAllCb.className = "mw-rs-select-all";
       selectAllCb.setAttribute("aria-label", "Select all visible matches");
-      const selectableVisible = visibleEntries.filter(
-        ({ match }) => match.syncState !== "synced" && match.syncState !== "split"
-      );
-      selectAllCb.checked =
-        selectableVisible.length > 0 && selectableVisible.every(({ match }) => Boolean(match.checked));
-      selectAllCb.disabled = selectableVisible.length === 0;
-      selectAllCb.addEventListener("change", () => {
-        for (const { match } of selectableVisible) {
-          match.checked = selectAllCb.checked;
-        }
-        renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
-      });
       thCheck.appendChild(selectAllCb);
       headTr.appendChild(thCheck);
 
-      for (const colTitle of ["Monarch Charge", "Receipt / Order", "Diff", "Details", "Match type", "Category"]) {
+      const sortBtnMeta = [];
+      const makeSortBtn = ({ label, desc, asc, first = "desc", sub = false, title = "", ariaLabel = "" }) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = sub ? "mw-rs-th-sort-btn mw-rs-th-sort-sub" : "mw-rs-th-sort-btn";
+        b.textContent = label;
+        if (title) b.title = title;
+        if (ariaLabel) b.setAttribute("aria-label", ariaLabel);
+        b.addEventListener("click", () => {
+          const primary = first === "asc" ? asc : desc;
+          const secondary = primary === asc ? desc : asc;
+          state.sortBy = state.sortBy === primary ? secondary : state.sortBy === secondary ? "default" : primary;
+          state.renderedLimit = INITIAL_ROW_BATCH;
+          syncSortHeaders();
+          renderMatchesTbody();
+        });
+        sortBtnMeta.push({ btn: b, asc, desc, sub });
+        return b;
+      };
+
+      const colSpecs = [
+        { cls: "mw-rs-th-cmp", primary: { label: "Monarch Charge", desc: "monarch_date_desc", asc: "monarch_date_asc", title: "Sort by Monarch date" }, sub: { label: "$", desc: "monarch_amount_desc", asc: "monarch_amount_asc", sub: true, title: "Sort by Monarch amount", ariaLabel: "Sort by Monarch amount" } },
+        { cls: "mw-rs-th-cmp", primary: { label: "Receipt / Order", desc: "retailer_date_desc", asc: "retailer_date_asc", title: "Sort by receipt date" }, sub: { label: "$", desc: "retailer_amount_desc", asc: "retailer_amount_asc", sub: true, title: "Sort by receipt total", ariaLabel: "Sort by receipt total" } },
+        { cls: "mw-rs-th-diff mw-rs-th-cmp-end", primary: { label: "Diff", desc: "diff_amount_desc", asc: "diff_amount_asc", title: "Sort by cent difference" }, sub: { label: "d", desc: "diff_days_desc", asc: "diff_days_asc", sub: true, title: "Sort by days difference", ariaLabel: "Sort by days difference" } },
+        { cls: "", primary: { label: "Details", asc: "details_merchant_asc", desc: "details_merchant_desc", first: "asc", title: "Sort by store name" }, sub: { label: "Qty", desc: "retailer_qty_desc", asc: "retailer_qty_asc", sub: true, title: "Sort by item quantity", ariaLabel: "Sort by item quantity" } },
+        { cls: "", primary: { label: "Match type", asc: "match_type_asc", desc: "match_type_desc", first: "asc", title: "Sort by match type" } },
+        { cls: "", primary: { label: "Category", asc: "category_asc", desc: "category_desc", first: "asc", title: "Sort by category" } },
+      ];
+
+      const colThEls = [];
+      for (const spec of colSpecs) {
         const th = document.createElement("th");
         th.setAttribute("scope", "col");
-        if (colTitle === "Monarch Charge" || colTitle === "Receipt / Order") th.className = "mw-rs-th-cmp";
-        else if (colTitle === "Diff") th.className = "mw-rs-th-diff mw-rs-th-cmp-end";
-        th.textContent = colTitle;
+        if (spec.cls) th.className = spec.cls;
+        const primaryBtn = makeSortBtn(spec.primary);
+        sortBtnMeta[sortBtnMeta.length - 1].th = th;
+        if (spec.sub) {
+          const grp = document.createElement("span");
+          grp.className = "mw-rs-th-sort-group";
+          const subBtn = makeSortBtn(spec.sub);
+          sortBtnMeta[sortBtnMeta.length - 1].th = th;
+          grp.append(primaryBtn, subBtn);
+          th.appendChild(grp);
+        } else {
+          th.appendChild(primaryBtn);
+        }
+        colThEls.push(th);
         headTr.appendChild(th);
       }
       thead.appendChild(headTr);
       table.appendChild(thead);
 
+      const syncSortHeaders = () => {
+        for (const th of colThEls) th.removeAttribute("aria-sort");
+        for (const meta of sortBtnMeta) {
+          let dir = "";
+          if (state.sortBy === meta.asc) dir = "asc";
+          else if (state.sortBy === meta.desc) dir = "desc";
+          if (dir) {
+            meta.btn.setAttribute("data-sort-dir", dir);
+            if (!meta.sub && meta.th) meta.th.setAttribute("aria-sort", dir === "asc" ? "ascending" : "descending");
+          } else {
+            meta.btn.removeAttribute("data-sort-dir");
+          }
+        }
+      };
+      syncSortHeaders();
+
       const tbody = document.createElement("tbody");
 
-      for (const { match, index } of visibleEntries) {
+      const syncSelectionCounters = () => {
+        let selCount = 0;
+        let selTotal = 0;
+        for (const { match } of currentSelectableVisible) {
+          if (match.checked) {
+            selCount += 1;
+            selTotal += typeof match._chargeTotal === "number"
+              ? match._chargeTotal
+              : (match.transactions || []).reduce((s, t) => s + Math.abs(Number(t?.absAmount ?? t?.amount ?? 0) || 0), 0);
+          }
+        }
+        reviewSummary.textContent = `${selCount} selected · ${formatMoney(selTotal)}`;
+        selectAllCb.checked = currentSelectableVisible.length > 0 && selCount === currentSelectableVisible.length;
+        selectAllCb.disabled = currentSelectableVisible.length === 0;
+        applyBtn.disabled = state.applying || state.scanning || selCount === 0;
+        applyBtn.textContent = state.applying ? "Applying…" : `Apply matches (${selCount})`;
+      };
+
+      const buildMatchRowTr = ({ match, index }) => {
         const order = match.order || {};
         const merchantName = order.merchantName || "Retail";
-        const isSynced = match.syncState === "synced" || match.syncState === "split";
+        const isSynced = isMatchSynced(match);
         const isFailed = match.syncState === "failed";
         const isNear = match.tier === "Near Match";
 
@@ -2730,7 +2916,7 @@
         cb.setAttribute("aria-label", `Select match for ${merchantName} order`);
         cb.addEventListener("change", () => {
           match.checked = cb.checked;
-          renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+          syncSelectionCounters();
         });
         tdCheck.appendChild(cb);
 
@@ -2769,7 +2955,7 @@
           tdCharge.appendChild(entry);
         });
 
-        // Col 3: Receipt / Order (laser-aligned grand total over MM-DD beside Monarch Charge)
+        // Col 3: Receipt / Order (grand total over MM-DD beside Monarch Charge)
         const tdOrder = document.createElement("td");
         tdOrder.className = "mw-rs-order-cmp-cell tabular";
         const grand = resolveOrderGrandTotal(order);
@@ -2785,11 +2971,13 @@
           tdOrder.appendChild(dDiv);
         }
 
-        // Col 4: Diff (price delta over date delta so exact vs near matches scan vertically)
+        // Col 4: Diff (price delta over date delta)
         const tdDiff = document.createElement("td");
         tdDiff.className = "mw-rs-diff-cell tabular";
         const txList = Array.isArray(match.transactions) ? match.transactions : [];
-        const txTotalSum = txList.reduce((s, t) => s + Math.abs(Number(t?.amount ?? t?.absAmount ?? 0) || 0), 0);
+        const txTotalSum = typeof match._chargeTotal === "number"
+          ? match._chargeTotal
+          : txList.reduce((s, t) => s + Math.abs(Number(t?.amount ?? t?.absAmount ?? 0) || 0), 0);
         const hasMatchedRef = match.matchedAmount !== null && match.matchedAmount !== undefined && Number.isFinite(Number(match.matchedAmount));
         const refTotal = hasMatchedRef ? Number(match.matchedAmount) : grand;
         const priceDiff = refTotal !== null && refTotal !== undefined && txList.length > 0
@@ -2845,7 +3033,7 @@
         tdDiff.appendChild(dDiffDiv);
         if (diffTips.length > 0) tdDiff.title = diffTips.join(" · ");
 
-        // Col 5: Details (store link, tax/tip/gift breakdown, account, numbered items, Splits & note)
+        // Col 5: Details (clean store link, tax/tip/gift breakdown, numbered items, Splits & note)
         const tdDetails = document.createElement("td");
         tdDetails.className = "mw-rs-details-cell";
         const headLine = document.createElement("div");
@@ -2869,14 +3057,6 @@
 
         const totalsChip = buildOrderTotalsInline(order, { includeGrandTotal: false });
         if (totalsChip) headLine.appendChild(totalsChip);
-
-        const acctLabel = (match.transactions || []).map((t) => t?.accountName).find(Boolean);
-        if (acctLabel) {
-          const acctChip = document.createElement("span");
-          acctChip.className = "mw-rs-order-chip";
-          acctChip.textContent = acctLabel;
-          headLine.appendChild(acctChip);
-        }
         tdDetails.appendChild(headLine);
 
         const realItems = (order.items || []).filter((it) => !isSyntheticOrderStubItem(it, order));
@@ -2917,9 +3097,27 @@
         expandBtn.setAttribute("aria-controls", drawerId);
         expandBtn.textContent = drawerOpen ? "▾ Splits & note" : "› Splits & note";
         expandBtn.addEventListener("click", () => {
-          if (state.expandedDrawers.has(index)) state.expandedDrawers.delete(index);
-          else state.expandedDrawers.add(index);
-          renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+          const existingDrawer = document.getElementById(drawerId);
+          if (state.expandedDrawers.has(index)) {
+            state.expandedDrawers.delete(index);
+            existingDrawer?.remove?.();
+            expandBtn.setAttribute("aria-expanded", "false");
+            expandBtn.textContent = "› Splits & note";
+          } else {
+            state.expandedDrawers.add(index);
+            if (!existingDrawer) {
+              const drawerTr = document.createElement("tr");
+              drawerTr.id = drawerId;
+              drawerTr.appendChild(buildInlineSplitDrawerTd(match, index));
+              if (typeof tbody.insertBefore === "function") {
+                tbody.insertBefore(drawerTr, tr.nextSibling || null);
+              } else {
+                tbody.appendChild(drawerTr);
+              }
+            }
+            expandBtn.setAttribute("aria-expanded", "true");
+            expandBtn.textContent = "▾ Splits & note";
+          }
         });
         tdDetails.appendChild(expandBtn);
 
@@ -2930,7 +3128,7 @@
           tdDetails.appendChild(nearReason);
         }
 
-        // Col 4: Match type / Sync state
+        // Col 6: Match type / Sync state
         const tdStatus = document.createElement("td");
         if (isSynced && match.transactions?.[0]?.id) {
           const pill = document.createElement("span");
@@ -2967,7 +3165,7 @@
           tdStatus.appendChild(pill);
         }
 
-        // Col 5: Category
+        // Col 7: Category
         const tdCat = document.createElement("td");
         const catSel = buildCategorySelectEl(
           match.selectedCategoryId,
@@ -2987,22 +3185,98 @@
             splitMode: state.settings.splitMode,
           });
           if (updated?.ok && updated.match) {
-            state.matches[index] = { ...updated.match, checked: match.checked };
+            const merged = { ...updated.match, checked: match.checked };
+            merged._searchText = buildMatchSearchText(merged);
+            merged._chargeTotal = match._chargeTotal;
+            state.matches[index] = merged;
           }
         });
         tdCat.appendChild(catSel);
 
         tr.append(tdCheck, tdCharge, tdOrder, tdDiff, tdDetails, tdStatus, tdCat);
-        tbody.appendChild(tr);
+        return { tr, drawerOpen, drawerId };
+      };
 
-        if (drawerOpen) {
-          const drawerTr = document.createElement("tr");
-          drawerTr.id = drawerId;
-          drawerTr.appendChild(buildInlineSplitDrawerTd(match, index));
-          tbody.appendChild(drawerTr);
+      let renderedCount = 0;
+      let loadMoreTr = null;
+
+      const appendNextRowBatch = (batchSize = ROW_BATCH_STEP) => {
+        if (renderedCount >= currentVisibleEntries.length) return;
+        loadMoreTr?.remove?.();
+        loadMoreTr = null;
+        const end = Math.min(currentVisibleEntries.length, renderedCount + batchSize);
+        const frag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
+        const target = frag || tbody;
+        for (let i = renderedCount; i < end; i++) {
+          const entry = currentVisibleEntries[i];
+          const { tr, drawerOpen, drawerId } = buildMatchRowTr(entry);
+          target.appendChild(tr);
+          if (drawerOpen) {
+            const drawerTr = document.createElement("tr");
+            drawerTr.id = drawerId;
+            drawerTr.appendChild(buildInlineSplitDrawerTd(entry.match, entry.index));
+            target.appendChild(drawerTr);
+          }
         }
-      }
+        renderedCount = end;
+        if (renderedCount < currentVisibleEntries.length) {
+          const remaining = currentVisibleEntries.length - renderedCount;
+          loadMoreTr = document.createElement("tr");
+          loadMoreTr.className = "mw-rs-load-more-row";
+          const tdMore = document.createElement("td");
+          tdMore.colSpan = 7;
+          const moreBtn = document.createElement("button");
+          moreBtn.type = "button";
+          moreBtn.className = "mw-rs-btn mw-rs-btn-xs";
+          moreBtn.textContent = `Show more (${remaining} remaining)`;
+          moreBtn.addEventListener("click", () => {
+            state.renderedLimit = renderedCount + ROW_BATCH_STEP;
+            appendNextRowBatch(ROW_BATCH_STEP);
+          });
+          tdMore.appendChild(moreBtn);
+          loadMoreTr.appendChild(tdMore);
+          target.appendChild(loadMoreTr);
+        }
+        if (frag) tbody.appendChild(frag);
+      };
 
+      const renderMatchesTbody = () => {
+        currentVisibleEntries = computeVisibleEntries();
+        currentSelectableVisible = currentVisibleEntries.filter(({ match }) => !isMatchSynced(match));
+        renderedCount = 0;
+        loadMoreTr = null;
+        replaceChildrenCompat(tbody, []);
+        appendNextRowBatch(Math.max(INITIAL_ROW_BATCH, state.renderedLimit));
+        syncSelectionCounters();
+      };
+
+      selectAllCb.addEventListener("change", () => {
+        const want = Boolean(selectAllCb.checked);
+        for (const { match } of currentSelectableVisible) {
+          match.checked = want;
+        }
+        tbody.querySelectorAll?.("input.mw-rs-match-cb:not(:disabled)")?.forEach((cb) => {
+          cb.checked = want;
+        });
+        syncSelectionCounters();
+      });
+
+      filterInput.addEventListener("input", () => {
+        state.filterQuery = filterInput.value;
+        state.renderedLimit = INITIAL_ROW_BATCH;
+        renderMatchesTbody();
+      });
+
+      tableWrap.addEventListener("scroll", () => {
+        if (renderedCount >= currentVisibleEntries.length) return;
+        const nearBottom = tableWrap.scrollTop + tableWrap.clientHeight >= tableWrap.scrollHeight - 240;
+        if (nearBottom) {
+          state.renderedLimit = renderedCount + ROW_BATCH_STEP;
+          appendNextRowBatch(ROW_BATCH_STEP);
+        }
+      });
+
+      renderMatchesTbody();
       table.appendChild(tbody);
       tableWrap.appendChild(table);
       children.push(tableWrap);
@@ -3149,6 +3423,7 @@
     }
 
     replaceChildrenCompat(bar, children);
+    barRefs = { bar, subSpan, msgSpan: liveMsgSpan, updateLogView: liveUpdateLogView };
   }
 
   function replaceChildrenCompat(parent, nextNodes) {
@@ -3550,11 +3825,13 @@
       bar.remove?.();
       state.hydrated = false;
     }
+    barRefs = null;
+    lastMountedThemeDark = null;
     document.getElementById(RETAIL_SYNC_DRAWER_ID)?.remove?.();
     document.querySelectorAll?.(`[${RETAIL_SYNC_ROW_ATTR}="1"]`)?.forEach((el) => el.remove?.());
   }
 
-  function renderAll() {
+  function renderAll({ forceBar = true } = {}) {
     syncTransactionsSubnavLink();
 
     if (!isOnRetailSyncRoute()) {
@@ -3570,17 +3847,29 @@
     }
 
     const { domReconciledRows, domUnmatchedRows } = syncNativeRowsAndCount();
-    renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+    const dark = isDarkTheme();
+    const existingBar = document.getElementById(RETAIL_SYNC_BAR_ID);
+    if (!forceBar && existingBar && barRefs?.bar === existingBar && lastMountedThemeDark === dark) {
+      if (barRefs.subSpan) {
+        barRefs.subSpan.textContent = computeSubtitle(domReconciledRows, domUnmatchedRows);
+      }
+    } else {
+      renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
+    }
     syncNativeDetailDrawer();
   }
 
   let syncPending = false;
-  function scheduleRender() {
+  let syncNeedsFullBar = false;
+  function scheduleRender(forceBar = true) {
+    if (forceBar) syncNeedsFullBar = true;
     if (syncPending) return;
     syncPending = true;
     requestAnimationFrame(() => {
+      const full = syncNeedsFullBar;
       syncPending = false;
-      renderAll();
+      syncNeedsFullBar = false;
+      renderAll({ forceBar: full });
     });
   }
 
@@ -3640,12 +3929,18 @@
         state.statusText = msg.message;
       }
       if (isOnRetailSyncRoute()) {
-        scheduleRender();
+        const existingBar = document.getElementById(RETAIL_SYNC_BAR_ID);
+        if (existingBar && barRefs?.bar === existingBar && barRefs.msgSpan) {
+          barRefs.msgSpan.textContent = state.statusText;
+          barRefs.updateLogView?.();
+        } else {
+          scheduleRender(true);
+        }
       }
     } else if (msg?.type === "SYNC_RECONCILED_ORDERS" && msg.reconciledOrders) {
       state.reconciledOrders = msg.reconciledOrders;
       if (isOnRetailSyncRoute()) {
-        scheduleRender();
+        scheduleRender(true);
       }
     }
     return false;
@@ -3706,15 +4001,15 @@
     const obs = new MutationObserver((mutations) => {
       if (!isOnTransactionsSectionRoute()) return;
       if (mutations.length > 0 && mutations.every(isOwnOnlyMutation)) return;
-      scheduleRender();
+      scheduleRender(false);
     });
 
     if (document.body) {
-      obs.observe(document.body, { childList: true, characterData: true, subtree: true });
+      obs.observe(document.body, { childList: true, subtree: true });
     } else {
       document.addEventListener("DOMContentLoaded", () => {
         if (document.body) {
-          obs.observe(document.body, { childList: true, characterData: true, subtree: true });
+          obs.observe(document.body, { childList: true, subtree: true });
         }
       });
     }

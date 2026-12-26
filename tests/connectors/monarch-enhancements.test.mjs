@@ -3097,6 +3097,15 @@ test("Retail Sync (/transactions/retail-sync): deep in-page workspace, responsiv
   assert.ok(tableRegion, "Responsive matches table region must render after scan");
   assert.equal(tableRegion.getAttribute("role"), "region");
   assert.equal(tableRegion.getAttribute("tabindex"), "0");
+  assert.equal(bar.querySelector(".mw-rs-sort-select"), null, "Redundant sort dropdown must be removed in favor of column header sort buttons");
+  const headerSortBtns = tableRegion.querySelectorAll(".mw-rs-th-sort-btn");
+  assert.ok(headerSortBtns.length >= 6, "Column headers must include clickable sort buttons");
+  headerSortBtns[0].click();
+  assert.equal(headerSortBtns[0].getAttribute("data-sort-dir"), "desc");
+  headerSortBtns[0].click();
+  assert.equal(headerSortBtns[0].getAttribute("data-sort-dir"), "asc");
+  headerSortBtns[0].click();
+  assert.equal(headerSortBtns[0].getAttribute("data-sort-dir"), null);
 
   // Expand inline Splits & note drawer on the Target match row
   const expandSplitBtn = bar.querySelector(".mw-rs-expand-btn");

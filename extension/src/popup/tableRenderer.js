@@ -393,6 +393,33 @@ function getMatchSortKeyValue(match, sortBy) {
     case "retailer_qty_desc":
     case "retailer_qty_asc":
       return match?.order ? getOrderTotalQuantity(match.order) : null;
+    case "diff_amount_desc":
+    case "diff_amount_asc": {
+      if (!match?.order) return null;
+      const gt = resolveOrderGrandTotal(match.order);
+      const { priceDiff } = computeMatchDiffMetrics(match, match.order, gt);
+      return priceDiff === null ? null : Math.abs(priceDiff);
+    }
+    case "diff_days_desc":
+    case "diff_days_asc": {
+      if (!match?.order) return null;
+      const { dateDiffDays } = computeMatchDiffMetrics(match, match.order, null);
+      return dateDiffDays === null ? null : Math.abs(dateDiffDays);
+    }
+    case "details_merchant_asc":
+    case "details_merchant_desc":
+      return String(match?.order?.merchantName || "").trim().toLowerCase() || null;
+    case "match_type_asc":
+    case "match_type_desc": {
+      if (match?.syncState === "failed") return 0;
+      if (match?.tier === "Near Match") return 1;
+      if (match?.tier === "Direct Match" && Number(match?.delta || 0) >= 0.005) return 2;
+      if (match?.syncState === "synced" || match?.syncState === "split") return 5;
+      return 3;
+    }
+    case "category_asc":
+    case "category_desc":
+      return String(match?.selectedCategoryName || match?.categoryId || "").trim().toLowerCase() || null;
     default:
       return null;
   }
@@ -407,9 +434,50 @@ export function sortMatchEntries(entries, sortBy = "default") {
     if (va === null && vb === null) return a.index - b.index;
     if (va === null) return 1;
     if (vb === null) return -1;
+    if (typeof va === "string" || typeof vb === "string") {
+      const cmp = String(va).localeCompare(String(vb));
+      if (cmp !== 0) return asc ? cmp : -cmp;
+      return a.index - b.index;
+    }
     if (va !== vb) return asc ? va - vb : vb - va;
     return a.index - b.index;
   });
+}
+
+export function bindTableHeaderSortControls(tableEl, sortSelectEl, onChange) {
+  if (!tableEl) return;
+  const buttons = Array.from(tableEl.querySelectorAll?.("thead button[data-sort-desc], thead button[data-sort-asc]") || []);
+  const syncIndicators = (currentSort) => {
+    tableEl.querySelectorAll?.("thead th")?.forEach((th) => th.removeAttribute("aria-sort"));
+    for (const btn of buttons) {
+      const asc = btn.dataset.sortAsc || "";
+      const desc = btn.dataset.sortDesc || "";
+      let dir = "";
+      if (currentSort && currentSort === asc) dir = "asc";
+      else if (currentSort && currentSort === desc) dir = "desc";
+      if (dir) {
+        btn.setAttribute("data-sort-dir", dir);
+        const th = btn.closest?.("th");
+        if (th && !btn.classList?.contains("th-sort-sub")) {
+          th.setAttribute("aria-sort", dir === "asc" ? "ascending" : "descending");
+        }
+      } else {
+        btn.removeAttribute("data-sort-dir");
+      }
+    }
+  };
+  for (const btn of buttons) {
+    btn.addEventListener("click", () => {
+      const cur = sortSelectEl?.value || "default";
+      const first = btn.dataset.sortFirst === "asc" ? btn.dataset.sortAsc : btn.dataset.sortDesc;
+      const second = first === btn.dataset.sortAsc ? btn.dataset.sortDesc : btn.dataset.sortAsc;
+      const next = cur === first ? second : cur === second ? "default" : first;
+      if (sortSelectEl) sortSelectEl.value = next;
+      syncIndicators(next);
+      onChange?.(next);
+    });
+  }
+  syncIndicators(sortSelectEl?.value || "default");
 }
 
 export function renderMatchesRows(matchesTbody, matches, ctx) {

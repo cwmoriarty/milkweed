@@ -10,7 +10,8 @@ export const SHARED_COOLDOWN_LS_KEY = "milkweed_monarch_cooldown_until";
 export const SHARED_COOLDOWN_STORAGE_KEY = "monarch_rate_limit_until";
 
 const IS_NODE_TEST_ENV = Boolean(globalThis.process?.versions?.node);
-const DEFAULT_MIN_INTERVAL_MS = IS_NODE_TEST_ENV ? 0 : 240;
+const DEFAULT_MIN_INTERVAL_MS = IS_NODE_TEST_ENV ? 0 : 75;
+const COOLDOWN_READ_CACHE_MS = 2500;
 
 function sleepWithSignal(ms, signal = null) {
   if (!(ms > 0)) return Promise.resolve();
@@ -59,10 +60,28 @@ export function createMonarchRequestPacer({
   let activeCount = 0;
   let lastStartAt = 0;
   let cooldownUntilMs = 0;
+  let lastStorageCooldownReadAt = 0;
+  let listenerBound = false;
   const queue = [];
   let pumpTimer = null;
 
+  function ensureStorageCooldownListener() {
+    if (listenerBound) return;
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    if (browserAPI?.storage?.onChanged?.addListener) {
+      listenerBound = true;
+      try {
+        browserAPI.storage.onChanged.addListener((changes, area) => {
+          if (area && area !== "local") return;
+          const next = Number(changes?.[SHARED_COOLDOWN_STORAGE_KEY]?.newValue || 0);
+          if (Number.isFinite(next) && next > cooldownUntilMs) cooldownUntilMs = next;
+        });
+      } catch (_) {}
+    }
+  }
+
   async function readSharedCooldown() {
+    ensureStorageCooldownListener();
     let until = cooldownUntilMs;
     if (!IS_NODE_TEST_ENV || typeof globalThis.window !== "undefined") {
       try {
@@ -72,15 +91,19 @@ export function createMonarchRequestPacer({
         logDiag("monarchRequestQueue.readLsCooldown", e);
       }
     }
-    try {
-      const browserAPI = globalThis.browser || globalThis.chrome;
-      if (browserAPI?.storage?.local?.get) {
-        const res = await browserAPI.storage.local.get(SHARED_COOLDOWN_STORAGE_KEY);
-        const storedVal = Number(res?.[SHARED_COOLDOWN_STORAGE_KEY] || 0);
-        if (Number.isFinite(storedVal) && storedVal > until) until = storedVal;
+    const now = Date.now();
+    if (now - lastStorageCooldownReadAt >= COOLDOWN_READ_CACHE_MS || until > now) {
+      lastStorageCooldownReadAt = now;
+      try {
+        const browserAPI = globalThis.browser || globalThis.chrome;
+        if (browserAPI?.storage?.local?.get) {
+          const res = await browserAPI.storage.local.get(SHARED_COOLDOWN_STORAGE_KEY);
+          const storedVal = Number(res?.[SHARED_COOLDOWN_STORAGE_KEY] || 0);
+          if (Number.isFinite(storedVal) && storedVal > until) until = storedVal;
+        }
+      } catch (e) {
+        logDiag("monarchRequestQueue.readStorageCooldown", e);
       }
-    } catch (e) {
-      logDiag("monarchRequestQueue.readStorageCooldown", e);
     }
     if (until > cooldownUntilMs) cooldownUntilMs = until;
     return cooldownUntilMs;

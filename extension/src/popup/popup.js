@@ -39,7 +39,7 @@ import {
   RETAILER_LOGOUT_URLS,
   renderDebugPanelsFromStorage,
 } from "./helpers.js";
-import { populateMatchDrawer, renderMatchesRows, getActiveReviewFilter, syncReviewFilterBar } from "./tableRenderer.js";
+import { populateMatchDrawer, renderMatchesRows, getActiveReviewFilter, syncReviewFilterBar, bindTableHeaderSortControls } from "./tableRenderer.js";
 import { createMapsView } from "./mapsView.js";
 import { initReasonTooltipController, createReasonTooltipTrigger, hideReasonTooltip } from "./reasonTooltip.js";
 import { executeApplyMatches, executeUndoLastSync } from "./syncActions.js";
@@ -1011,9 +1011,10 @@ function setupEventListeners() {
   });
 
   searchInput.addEventListener("input", handleFilter);
-  document.getElementById("sort-matches")?.addEventListener("change", () => {
-    if (currentMatches.length > 0) { renderMatchesTable(currentMatches); handleFilter(); }
-  });
+  const sortEl = document.getElementById("sort-matches");
+  const resortMatches = () => { if (currentMatches.length > 0) { renderMatchesTable(currentMatches); handleFilter(); } };
+  sortEl?.addEventListener("change", resortMatches);
+  bindTableHeaderSortControls(document.getElementById("matches-table"), sortEl, resortMatches);
 
   lookbackSelect.addEventListener("change", async (e) => {
     await browserAPI.storage.local.set({ lookback_days: parseInt(e.target.value, 10) });
@@ -1042,14 +1043,10 @@ function setupEventListeners() {
   clearIgnoredBtn?.addEventListener("click", clearIgnoredCharges);
   bindMapPermissionsToggle({ checkboxEl: document.getElementById("map-external-toggle"), browserAPI, logDiag });
   browserAPI.runtime?.onMessage?.addListener?.((msg) => {
-    if (msg?.type === "SCAN_PROGRESS") {
-      if (!scanBtn?.disabled && !bgPollTimer) return;
-      if (msg.message) {
-        statusMessageEl.textContent = msg.message;
-      }
-      if (Array.isArray(msg.verboseLog)) {
-        scanLogPanel.setLines(msg.verboseLog);
-      }
+    if (msg?.type === "SCAN_PROGRESS" && (scanBtn?.disabled || bgPollTimer)) {
+      if (msg.message) statusMessageEl.textContent = msg.message;
+      if (Array.isArray(msg.verboseLog)) scanLogPanel.setLines(msg.verboseLog);
+      else if (msg.line) scanLogPanel.appendLine(msg.line);
     }
   });
 

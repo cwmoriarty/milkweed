@@ -66,7 +66,7 @@ export async function executeApplyMatches(ctx, { paced = false, skipConfirm = fa
   const learnedCategoryRules = getLearnedCategoryRules();
   const customTag = customTagSelect.value || null;
   const shouldSplit = splitModeSelect.value === "split";
-  const interRowDelayMs = paced ? 650 : selectedCheckboxes.length > 3 ? 300 : 0;
+  const interRowDelayMs = paced ? 450 : 0;
   const backupItems = [];
   const recordedBackupTxIds = new Set();
   const recordBackupOnce = (tx, wasSplit) => {

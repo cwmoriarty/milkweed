@@ -92,6 +92,8 @@ async function broadcastToMonarchTabs(browserAPI, payload) {
   }
 }
 
+const monarchClientPool = new Map();
+
 async function getAuthenticatedMonarchClient(browserAPI, storedToken = null, preferredTabId = null) {
   const token =
     storedToken ||
@@ -99,9 +101,16 @@ async function getAuthenticatedMonarchClient(browserAPI, storedToken = null, pre
       logDiag("retailSyncBridge.readToken", e);
       return null;
     }));
-  const client = new MonarchClient(token || null, { preferredTabId });
-  if (!client.token) {
+  const poolKey = `${token || "cookie"}::${preferredTabId ?? ""}`;
+  let client = monarchClientPool.get(poolKey);
+  if (!client) {
+    if (monarchClientPool.size >= 6) monarchClientPool.clear();
+    client = new MonarchClient(token || null, { preferredTabId });
+    monarchClientPool.set(poolKey, client);
+  }
+  if (!client.token && (!client._authProbedAt || Date.now() - client._authProbedAt > 30_000)) {
     await client.autoDetectToken();
+    client._authProbedAt = Date.now();
   }
   return client;
 }
@@ -841,7 +850,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
         ? message.customTag || null
         : stored.custom_tag || null;
     const paced = Boolean(message.paced);
-    const interRowDelayMs = paced ? 650 : submitted.length > 3 ? 300 : 0;
+    const interRowDelayMs = paced ? 450 : 0;
 
     const backupItems = [];
     const recordedBackupTxIds = new Set();
