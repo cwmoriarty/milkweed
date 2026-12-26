@@ -835,6 +835,7 @@
       }
       .mw-rs-table {
         inline-size: 100%;
+        table-layout: fixed;
         border-collapse: separate;
         border-spacing: 0;
         font-size: 12.5px;
@@ -870,18 +871,22 @@
         border-block-end: 0;
       }
       .mw-rs-col-check {
-        inline-size: 32px;
+        inline-size: 36px;
         text-align: center;
       }
       .mw-rs-th-cmp {
         text-align: end !important;
-        inline-size: 1%;
-        min-inline-size: 102px;
+        inline-size: 136px;
       }
       .mw-rs-th-diff {
         text-align: end !important;
-        inline-size: 1%;
-        min-inline-size: 68px;
+        inline-size: 86px;
+      }
+      .mw-rs-table th:nth-child(6) {
+        inline-size: 118px;
+      }
+      .mw-rs-table th:nth-child(7) {
+        inline-size: 176px;
       }
       .mw-rs-th-cmp-end,
       .mw-rs-diff-cell {
@@ -939,7 +944,8 @@
         line-height: 1.35;
       }
       .mw-rs-details-cell {
-        min-inline-size: 200px;
+        min-inline-size: 0;
+        overflow: hidden;
       }
 
       .mw-rs-order-head {
