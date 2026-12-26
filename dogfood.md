@@ -2,9 +2,9 @@
 
 Thanks for helping test **Milkweed**!
 
-If you use **Monarch Money**, you've probably noticed that orders from Amazon, Target, Walmart, Costco, or online brands show up as vague **Shopping** charges with zero detail about what you actually bought. Milkweed is a browser add-on that reads your store receipts, fills in the item names, and splits mixed orders into the right budget categories automatically.
+If you use **Monarch Money**, Amazon, Target, Walmart, Costco, and online orders often show up as vague **Shopping** charges. Milkweed reads your receipts, fills in the item names, and splits mixed orders into the right budget categories.
 
-Everything runs **100% locally inside your browser**—nothing is sent to any external server, and there is a **1-Click Undo** button if you ever want to reverse a sync immediately.
+Everything runs **100% inside your browser**. Nothing leaves your machine for an external server. You also get a **1-Click Undo** button to reverse any sync right away.
 
 ---
 
@@ -42,15 +42,15 @@ Milkweed doesn't ask for passwords—it uses the browser tabs where you're alrea
 1. **Open Milkweed**: Click the Milkweed icon in your toolbar. Both the **Monarch** and **Retailers** dots in the top header should turn green automatically. *(If Monarch stays red, refresh your open `app.monarch.com` tab once and reopen Milkweed.)*
 2. **Turn on extra stores (optional)**: Click **Retailers** in the top header and check Target, Shop Pay, Walmart, or Costco. Your browser will ask permission for only the stores you check.
 3. **Scan without changing anything**:
-   * Set **Lookback** to `30 days` (or `60 days`, up to `5 years`) and click **Scan receipts**. Scans continue in the background even if you close the popup.
-   * Nothing in Monarch is modified during a scan—this just builds a preview table.
+   * Set **Lookback** to `30 days` (or `60 days`, up to `10 years`) and click **Scan receipts**. Scans continue in the background even if you close the popup.
+   * Scans never edit Monarch. They only build a preview table.
 4. **Inspect a match**:
-   * Click any row (or the `›` arrow) to open the item drawer, inspect per-item categories or split preview amounts, and edit the Monarch transaction note if desired.
+   * Click any row (or the `›` arrow) to open the item drawer. Check per-item categories or split amounts, and edit the note if you want.
    * On unmatched bank charges at the bottom, use **Match…** to link a receipt manually or **Ignore** to hide non-receipt charges.
 5. **Try syncing 1–2 orders & test Undo**:
    * Uncheck the top-left "Select all" box, then check **just 1 or 2 orders** to start.
    * Click **Apply matches**, then click **View ↗** next to the synced row to see the itemized notes and split categories live in Monarch!
-   * Click **Undo last sync** in the bottom-left corner of Milkweed once to verify it cleanly puts your transaction back the way it was—then re-apply as many matches as you'd like.
+   * Click **Undo last sync** in the bottom-left corner of Milkweed once to check that it reverts your transaction. Then re-apply whatever matches you like.
 
 ---
 

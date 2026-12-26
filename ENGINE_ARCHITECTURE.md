@@ -2,11 +2,11 @@
 
 ## Overview & Architecture
 
-This engine is a production-grade, multi-tiered financial reconciliation system designed to reliably match Amazon order receipts with Monarch Money bank transactions.
+This engine matches Amazon order receipts with Monarch Money bank transactions across multiple matching passes.
 
 ---
 
-## 1. The 5 Empirical Failure Modes & How They Are Solved
+## 1. The 5 Empirical Failure Modes & Fixes
 
 ```mermaid
 flowchart TD
@@ -49,7 +49,7 @@ flowchart TD
 * **Problem**: Aggregators (Plaid/Finicity/MX) report charges on the *clearing/settlement* date rather than the authorization date. Credit cards like Discover (`...7416`) and Amex routinely post charges **8 to 14+ days** after order placement. Rigid $\pm 3$-to-$5$-day windows produce a **0% match rate**.
 * **Solution**:
   - Implements dynamic asymmetric windows: $[-2, +\text{effective\_window}]$.
-  - Uses card-specific heuristics (e.g. Discover auto-expands to $+28$ days; Amex auto-expands to $+21$ days; configurable up to 30 days).
+  - Uses card-specific windows. Discover expands to $+28$ days. Amex expands to $+21$ days. You can configure up to 30 days.
 
 ### Failure Mode 2: Penny-Rounding & Tax Divergence ($0.01 Delta)
 * **Problem**: Local sales tax rounding, Subscribe & Save fractional-cent tiers, and promotional credits cause a $0.01 discrepancy between invoice amounts and bank settlement amounts (e.g. Bank: `-$23.78` vs Amazon: `$23.79`). Strict equality (`==`) rejects valid matches.
@@ -61,14 +61,14 @@ flowchart TD
 * **Problem**: Amazon ships multi-item orders from separate fulfillment centers and charges the payment card per departing package. An order of **$906.92** frequently appears as 4 distinct bank debits (`-$698.69`, `-$168.94`, `-$28.68`, `-$10.61`). 1:1 engines skip the entire order.
 * **Solution**:
   - **Direct Package Subtotal Matching**: Extracts package boundaries (`shipment-item` containers, tracking numbers, package subtotals) from `/gp/your-account/order-details?orderID=...` and matches individual packages directly.
-  - **Temporal Cluster Subset-Sum Solver**: For orders where package subtotals are not cleanly reported, an exact branch-and-bound subset-sum solver searches temporal clusters of unmatched charges within the lag window to find:
+  - **Temporal Cluster Subset-Sum Solver**: Sometimes package subtotals are missing. A branch-and-bound subset-sum solver searches clusters of unmatched charges in the lag window:
     $$\left| \sum_{j=1}^m |T_j| - O_{\text{total}} \right| \le \text{tolerance}$$
   - Notes format: Labels each charge `Shipment X of Y for Order #...` with item details.
 
 ### Failure Mode 4: Client-Side "Race Condition" & State Poisoning
 * **Problem**: When a user syncs an order before the card charge clears, the extension marks the order as "seen" or "processed". When the bank charge clears 10 days later, the order is never re-evaluated, leaving the charge permanently orphaned.
 * **Solution**:
-  - **Idempotent SQLite State Machine**: An Amazon order is **never** marked completed until matching payment charges are confirmed in Monarch.
+  - **Idempotent SQLite State Machine**: Milkweed never marks an Amazon order complete until Monarch confirms the matching payment charges.
   - **Rolling Lookback (60–90 Days)**: Every run queries a rolling window of unmatched bank transactions, retroactively resolving late-clearing charges against pending orders.
 
 ### Failure Mode 5: Digital Subscriptions & Media Blind Spots

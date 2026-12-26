@@ -9,18 +9,18 @@ A concise guide designed for junior software engineers, product managers, and bu
 ### The Business Problem
 Anyone who tracks personal or household finances with **Monarch Money** knows the "Mystery Charge" headache:
 - You open your bank transactions and see several charges: `$14.99` labeled `AMZN Mktp US`, `$42.18` labeled `Target T-1234`, `$89.40` labeled `SP * QUINCE`, or `$112.50` labeled `Costco Whse`.
-- You have no idea what was purchased—whether it was office supplies, household groceries, clothing, or a family gift.
+- You have no idea what you bought—whether it was office supplies, groceries, clothing, or a gift.
 - Reconciling charges manually requires opening multiple tabs, hunting through separate order histories, matching dollar amounts, and manually splitting or typing notes into Monarch. Almost everyone gives up after a few weeks.
 
 ### The Solution: 90% Coverage Without Bloat
-**Milkweed** is a lightweight, privacy-first browser extension (and companion Python CLI) that automatically matches bank charges to official retail purchase receipts. Rather than attempting to support hundreds of niche boutique sites with fragile scrapers, the extension focuses on the five heavy hitters that capture ~90% of consumer discretionary spend:
+**Milkweed** is a privacy-first browser extension (and companion Python CLI) that matches bank charges to retail receipts. Rather than supporting hundreds of niche sites with fragile scrapers, it focuses on five major stores that cover ~90% of everyday spend:
 1. **Amazon**: General retail, digital subscriptions, and multi-box split shipments.
 2. **Target & Target Circle**: Online deliveries, Drive-Up orders, and in-store barcode register receipts.
 3. **Shop Pay (Shopify DTC)**: Aggregated receipt data across hundreds of modern DTC brands (Quince, Vuori, Allbirds, Glossier, etc.).
 4. **Walmart**: Grocery delivery, store pickup, and Walmart Pay receipts.
 5. **Costco Wholesale**: Bulk warehouse register purchases and online orders.
 
-The extension renames transactions in Monarch, itemizes every product in the notes, assigns intelligent budget categories, and splits multi-item charges into distinct categorized sub-transactions with exact penny balancing.
+The extension renames Monarch transactions, lists each item in the notes, and picks a budget category. It also splits multi-item charges into balanced sub-transactions.
 
 ---
 
@@ -74,9 +74,9 @@ The system works as a secure bridge between retail platforms and Monarch Money, 
    - The extension detects your active Monarch session token and retailer cookies directly from the browser. No copying and pasting API tokens, passwords, or 2FA codes.
 
 2. **Modular Retail Connectors:**
-   - Each retailer is represented by a standardized connector implementing `BaseConnector`.
+   - A standard connector implementing `BaseConnector` represents each retailer.
    - Connectors output a common `NormalizedReceipt` and `NormalizedItem` format, decoupling store-specific HTML/JSON schemas from the matching engine.
-   - Non-Amazon retailers are protected by Manifest V3 `optional_host_permissions`, requested only when the user turns them on in Settings.
+   - Manifest V3 `optional_host_permissions` guard non-Amazon retailers. The browser only asks for access when you turn them on in Settings.
 
 3. **The Reconciliation Engine:**
    - The engine compares Monarch bank transactions against normalized receipts.
@@ -84,8 +84,8 @@ The system works as a secure bridge between retail platforms and Monarch Money, 
 
 4. **User-Controlled Preview, Splits & Apply:**
    - The user reviews an interactive preview table showing proposed matches, individual line items, and category predictions.
-   - When **Apply** is clicked, the extension submits itemized notes and native GraphQL transaction splits to Monarch.
-   - A pre-mutation snapshot is saved to local browser storage, enabling 1-click **Undo** rollback at any time.
+   - When you click **Apply**, the extension sends itemized notes and GraphQL splits to Monarch.
+   - Milkweed saves a pre-mutation snapshot to local browser storage so 1-click **Undo** can roll back at any time.
 
 ---
 
@@ -94,8 +94,8 @@ The system works as a secure bridge between retail platforms and Monarch Money, 
 Real-world financial data is notoriously inconsistent. A simple algorithm that only matches identical dates and identical dollar amounts fails over 40% of the time. Here is how our engine handles real-world quirks:
 
 ### A. Credit Card Settlement Lag (Discover & Amex)
-* **The Problem:** When you purchase an item on Monday, cards like Discover or American Express often do not post the final transaction to your bank feed until 10–14 days later. Rigid date windows miss these transactions completely.
-* **The Solution:** The engine inspects transaction metadata. For Discover cards, it dynamically widens the clearing window up to 28 days; for Amex cards, up to 21 days.
+* **The Problem:** Say you buy something on Monday. Cards like Discover or Amex often post the final charge 10–14 days later. Rigid date windows miss these charges.
+* **The Solution:** The engine inspects transaction metadata. For Discover cards, it widens the clearing window up to 28 days. For Amex cards, it uses up to 21 days.
 
 ### B. Split Shipments & The "Subset-Sum" Problem
 * **The Problem:** You order three items totaling `$100.00`. The retailer fulfills the items from different warehouses on different dates, creating three separate credit card charges: `$45.00`, `$35.00`, and `$20.00`.
@@ -103,11 +103,11 @@ Real-world financial data is notoriously inconsistent. A simple algorithm that o
 
 ### C. Penny Differences ($0.01 Divergence)
 * **The Problem:** Subscribe & Save discounts or state sales tax rounding often produce a 1-cent variance between bank charges and receipt totals (e.g., `$23.49` vs `$23.50`).
-* **The Solution:** The matcher evaluates deltas with an adjustable tolerance window (default: `±$0.01`), ensuring legitimate orders match seamlessly.
+* **The Solution:** The matcher allows a small difference (default `±$0.01`) so rounded orders still match.
 
 ### D. Native Multi-Item Transaction Splitting
 * **The Problem:** A single `$80.00` target or amazon charge contains a `$25.00` bag of coffee (Groceries) and a `$55.00` electronics cable. Tagging the whole charge as "Shopping" distorts your budget.
-* **The Solution:** The engine calls Monarch's `UpdateTransactionSplits` GraphQL mutation, creating two sub-transactions: `$25.00` under **Groceries** and `$55.00` under **Electronics**, with penny-level balancing to ensure sub-transactions equal the parent total down to the cent.
+* **The Solution:** The engine calls Monarch's `UpdateTransactionSplits` GraphQL mutation. It creates `$25.00` under **Groceries** and `$55.00` under **Electronics**, balanced to the exact cent.
 
 ### E. Returns & Refund Matching
 * **The Problem:** Returns create positive credit inflows that standard sync tools overlook.
@@ -121,7 +121,7 @@ Real-world financial data is notoriously inconsistent. A simple algorithm that o
 |---|---|---|
 | **Zero-Copy Setup** | Open the extension and it immediately connects—no passwords or API keys. | Reads active session cookies via `chrome.cookies.getAll`. |
 | **90% Retailer Coverage** | Syncs receipts from Amazon, Target, Shop Pay (DTC), Walmart, and Costco. | Modular `BaseConnector` registry with parallel async fetching. |
-| **Line-Item Splits** | Multi-item orders get divided into categorized sub-transactions in Monarch. | Calls `UpdateTransactionSplits` with penny-rounding balancing. |
+| **Line-Item Splits** | Multi-item orders split into categorized sub-transactions in Monarch. | Calls `UpdateTransactionSplits` with penny-rounding balancing. |
 | **Optional Permissions** | Browser only requests access to retailer sites you choose to enable. | Declared under `optional_host_permissions` and requested via `chrome.permissions.request`. |
 | **Line-Item Drawer** | Click any order to view individual items, quantities, and prices. | Expandable sub-row in HTML table populated from parsed line items. |
 | **Inline Category Override** | Change the category from "Shopping" to "Groceries" with one click before syncing. | Populated dynamically via Monarch's `GetCategories` GraphQL query. |
