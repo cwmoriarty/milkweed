@@ -92,14 +92,14 @@ async function broadcastToMonarchTabs(browserAPI, payload) {
   }
 }
 
-async function getAuthenticatedMonarchClient(browserAPI, storedToken = null) {
+async function getAuthenticatedMonarchClient(browserAPI, storedToken = null, preferredTabId = null) {
   const token =
     storedToken ||
     (await browserAPI?.storage?.local?.get?.("monarch_token").then((d) => d?.monarch_token || null).catch((e) => {
       logDiag("retailSyncBridge.readToken", e);
       return null;
     }));
-  const client = new MonarchClient(token || null);
+  const client = new MonarchClient(token || null, { preferredTabId });
   if (!client.token) {
     await client.autoDetectToken();
   }
@@ -356,6 +356,7 @@ async function persistLearnedOverride(browserAPI, { match, categoryName = "", it
 export async function handleMonarchRetailSyncMessage(message, deps = {}) {
   const {
     browserAPI = globalThis.browser || globalThis.chrome,
+    senderTabId = null,
     runBackgroundScan,
     cancelBackgroundScan,
     getScanRuntimeStatus,
@@ -410,7 +411,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     let monarchConnected = false;
     let monarchRateLimited = false;
     try {
-      const monarchClient = await getAuthenticatedMonarchClient(browserAPI, stored.monarch_token || null);
+      const monarchClient = await getAuthenticatedMonarchClient(browserAPI, stored.monarch_token || null, senderTabId);
       categories = (await monarchClient.loadCategoriesList()) || [];
       if (categories.length > 0) {
         monarchConnected = true;
@@ -640,7 +641,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
 
       let categories = [];
       try {
-        const monarchClient = await getAuthenticatedMonarchClient(browserAPI, stored.monarch_token || null);
+        const monarchClient = await getAuthenticatedMonarchClient(browserAPI, stored.monarch_token || null, senderTabId);
         categories = (await monarchClient.loadCategoriesList()) || [];
       } catch (e) {
         logDiag("retailSyncBridge.runScan.categories", e);
@@ -705,7 +706,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     let categories = Array.isArray(message.categories) ? message.categories : [];
     if (categories.length === 0) {
       try {
-        const monarchClient = await getAuthenticatedMonarchClient(browserAPI, stored.monarch_token || null);
+        const monarchClient = await getAuthenticatedMonarchClient(browserAPI, stored.monarch_token || null, senderTabId);
         categories = (await monarchClient.loadCategoriesList()) || [];
       } catch (e) {
         logDiag("retailSyncBridge.updateMatchPrefs.categories", e);
@@ -778,7 +779,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     let categories = Array.isArray(message.categories) ? message.categories : [];
     if (categories.length === 0) {
       try {
-        const monarchClient = await getAuthenticatedMonarchClient(browserAPI, stored.monarch_token || null);
+        const monarchClient = await getAuthenticatedMonarchClient(browserAPI, stored.monarch_token || null, senderTabId);
         categories = (await monarchClient.loadCategoriesList()) || [];
       } catch (e) {
         logDiag("retailSyncBridge.linkManual.categories", e);
@@ -831,7 +832,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
         "custom_tag",
       ])) || {};
 
-    const monarchClient = await getAuthenticatedMonarchClient(browserAPI, stored.monarch_token || null);
+    const monarchClient = await getAuthenticatedMonarchClient(browserAPI, stored.monarch_token || null, senderTabId);
     const availableCategories = (await monarchClient.loadCategoriesList()) || [];
     const learnedCategoryRules = stored.learned_category_rules || {};
     const shouldSplit = String(message.splitMode || stored.split_mode || "split") === "split";
@@ -1049,7 +1050,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     }
 
     const stored = (await browserAPI?.storage?.local?.get?.(["monarch_token"])) || {};
-    const monarchClient = await getAuthenticatedMonarchClient(browserAPI, stored.monarch_token || null);
+    const monarchClient = await getAuthenticatedMonarchClient(browserAPI, stored.monarch_token || null, senderTabId);
     const paced = Boolean(message.paced);
     const interRowDelayMs = paced ? 650 : backup.items.length > 3 ? 300 : 0;
 

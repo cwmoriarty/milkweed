@@ -253,6 +253,7 @@ browserAPI?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
     const runBridge = () =>
       handleMonarchRetailSyncMessage(message, {
         browserAPI,
+        senderTabId: sender?.tab?.id ?? null,
         runBackgroundScan,
         cancelBackgroundScan: cancelActiveBackgroundScan,
         getScanRuntimeStatus: () => ({

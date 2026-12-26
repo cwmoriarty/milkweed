@@ -562,3 +562,116 @@ test("MonarchClient & monarchRecovery: auto-injects monarchTokenSync.js, formats
   await statusActionBtn.onclick();
   assert.deepEqual(retriedArgs, { paced: true });
 });
+
+test("MonarchClient & monarchRecovery: prefers sender tab, skips dead tab on mutations, and distinguishes CSRF origin 403 from sign-in", async () => {
+  const { buildMonarchHttpError, sortTabsByPreference } = await import(
+    "../../extension/src/utils/monarchRecovery.js"
+  );
+
+  // 1. CSRF Origin error never misreports as "Monarch sign-in needed."
+  const csrfOriginErr = buildMonarchHttpError(
+    403,
+    "Forbidden",
+    [],
+    null,
+    JSON.stringify({
+      detail: "CSRF Failed: Origin checking failed - moz-extension://abc123 does not match any trusted origins.",
+    })
+  );
+  assert.equal(csrfOriginErr.code, "MONARCH_CSRF_ORIGIN_BLOCKED");
+  assert.equal(csrfOriginErr.status, 403);
+  assert.match(csrfOriginErr.message, /CSRF origin check/i);
+  assert.doesNotMatch(csrfOriginErr.message, /sign-in needed/i);
+
+  const csrfTokenErr = buildMonarchHttpError(403, "Forbidden", [], null, '{"detail":"CSRF token missing."}');
+  assert.equal(csrfTokenErr.code, "MONARCH_CSRF_FAILED");
+  assert.doesNotMatch(csrfTokenErr.message, /sign-in needed/i);
+
+  const authErr = buildMonarchHttpError(
+    401,
+    "Unauthorized",
+    [],
+    null,
+    '{"detail":"Authentication credentials were not provided."}'
+  );
+  assert.equal(authErr.code, "MONARCH_AUTH_FAILED");
+  assert.equal(authErr.message, "Monarch sign-in needed.");
+
+  // 2. Tab ordering prefers senderTabId, then active non-discarded, then non-discarded, then discarded
+  const ordered = sortTabsByPreference(
+    [
+      { id: 1, active: false, discarded: true },
+      { id: 2, active: false, discarded: false },
+      { id: 3, active: true, discarded: false },
+      { id: 4, active: false, discarded: false },
+    ],
+    4
+  );
+  assert.deepEqual(
+    ordered.map((t) => t.id),
+    [4, 3, 2, 1]
+  );
+
+  // 3. Mutation skips a dead/unloaded tab and succeeds via preferredTabId with csrfToken forwarded
+  const prevBrowser = globalThis.browser;
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+  try {
+    const proxyOrder = [];
+    globalThis.browser = {
+      storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+      cookies: { getAll: async () => [{ name: "csrftoken", value: "csrf_fallback_123" }] },
+      tabs: {
+        query: async () => [
+          { id: 10, active: false, discarded: false },
+          { id: 20, active: true, discarded: false },
+        ],
+        sendMessage: async (tabId, msg) => {
+          if (msg.type === "READ_MONARCH_TOKEN") return { token: null };
+          proxyOrder.push({ tabId, csrfToken: msg.csrfToken });
+          if (tabId === 20) throw new Error("Could not establish connection. Receiving end does not exist.");
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            text: JSON.stringify({ data: { updateTransaction: { transaction: { id: "tx1" }, errors: [] } } }),
+          };
+        },
+      },
+    };
+    globalThis.chrome = globalThis.browser;
+    globalThis.fetch = async () => {
+      throw new Error("Should not hit direct background fetch when a live Monarch tab responds");
+    };
+
+    const client = new MonarchClient(null, { preferredTabId: 20 });
+    const data = await client._gql(
+      "mutation UpdateTx($input: UpdateTransactionMutationInput!) { updateTransaction(input: $input) { transaction { id } } }",
+      { input: { id: "tx1", notes: "test" } }
+    );
+    assert.equal(data.updateTransaction.transaction.id, "tx1");
+    assert.deepEqual(proxyOrder, [
+      { tabId: 20, csrfToken: "csrf_fallback_123" },
+      { tabId: 10, csrfToken: "csrf_fallback_123" },
+    ]);
+
+    // 4. Direct background fetch 403 CSRF Origin error preserves real diagnostic message
+    globalThis.browser.tabs.query = async () => [];
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          detail: "CSRF Failed: Origin checking failed - chrome-extension://xyz does not match any trusted origins.",
+        }),
+        { status: 403, statusText: "Forbidden", headers: { "Content-Type": "application/json" } }
+      );
+    const client2 = new MonarchClient(null);
+    await assert.rejects(
+      client2._gql("query GetCats { categories { id } }"),
+      (err) => err.code === "MONARCH_CSRF_ORIGIN_BLOCKED" && !/sign-in needed/i.test(err.message)
+    );
+  } finally {
+    globalThis.browser = prevBrowser;
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  }
+});

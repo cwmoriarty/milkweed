@@ -283,8 +283,9 @@
             "Accept": "application/json",
             "Content-Type": "application/json",
             "Client-Platform": "web",
+            "Monarch-Client": "monarch-core-web-app-graphql",
           };
-          const csrf = readDocumentCookie("csrftoken");
+          const csrf = readDocumentCookie("csrftoken") || (typeof message.csrfToken === "string" ? message.csrfToken.trim() : "");
           if (csrf) headers["X-CSRFToken"] = csrf;
           const deviceUuid = readDocumentCookie("monarchDeviceUUID");
           if (deviceUuid) headers["device-uuid"] = deviceUuid;

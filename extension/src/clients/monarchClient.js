@@ -37,7 +37,7 @@ import {
   throwIfMutationErrors,
   buildDynamicTransactionsSpec,
 } from "./monarchUtils.js";
-import { sendMonarchTabMessage, buildMonarchHttpError } from "../utils/monarchRecovery.js";
+import { sendMonarchTabMessage, buildMonarchHttpError, sortTabsByPreference } from "../utils/monarchRecovery.js";
 import { sharedMonarchPacer, createShortLivedTxWindowCache } from "../utils/monarchRequestQueue.js";
 import { MONARCH_TX_CACHE_TTL_MS, getScanCacheEntry, setScanCacheEntry, deleteScanCacheByPrefix, formatCacheAge } from "../utils/scanCache.js";
 
@@ -45,8 +45,9 @@ const GRAPHQL_URL = "https://api.monarch.com/graphql";
 const MAX_TRANSACTIONS_TO_SCAN = 2000;
 
 export class MonarchClient {
-  constructor(token = null) {
+  constructor(token = null, { preferredTabId = null } = {}) {
     this.token = token;
+    this.preferredTabId = preferredTabId ?? null;
     this.categoryCache = new Map();
     this.tagCache = new Map();
     this._tagsLoaded = false;
@@ -225,7 +226,7 @@ export class MonarchClient {
     });
   }
 
-  async _gqlViaMonarchTab(query, variables = {}, authHeader = null, operationName = null, signal = null) {
+  async _gqlViaMonarchTab(query, variables = {}, authHeader = null, operationName = null, signal = null, csrfToken = null) {
     const browserAPI = globalThis.browser || globalThis.chrome;
     const resolvedOp = operationName || extractOperationName(query);
     const isMutation = isMutationOperation(query);
@@ -234,42 +235,27 @@ export class MonarchClient {
       return { res: null, proxyLog: { ...proxyLog, err: "tabs API unavailable" } };
     }
     try {
-      const tabs = await browserAPI.tabs.query({
+      const rawTabs = await browserAPI.tabs.query({
         url: ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"],
       });
-      proxyLog.tabsFound = (tabs || []).length;
+      const tabs = sortTabsByPreference(rawTabs, this.preferredTabId);
+      proxyLog.tabsFound = tabs.length;
       const maxAttempts = isMutation ? 2 : 4;
-
-      for (const tab of tabs || []) {
+      for (const tab of tabs) {
         if (!tab?.id) continue;
         for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
           throwIfAborted(signal);
           try {
             const res = await this._pacer.schedule(
-              () =>
-                this._sendTabMessageWithTimeout(
-                  browserAPI,
-                  tab.id,
-                  {
-                    type: "MONARCH_GQL_PROXY",
-                    operationName: resolvedOp,
-                    query,
-                    variables,
-                    authHeader,
-                  },
-                  signal
-                ),
+              () => this._sendTabMessageWithTimeout(
+                browserAPI,
+                tab.id,
+                { type: "MONARCH_GQL_PROXY", operationName: resolvedOp, query, variables, authHeader, csrfToken },
+                signal
+              ),
               { signal }
             );
-            proxyLog.attempts.push({
-              tabId: tab.id,
-              try: attemptIdx + 1,
-              gotResponse: Boolean(res),
-              status: res?.status ?? null,
-              statusText: res?.statusText ?? null,
-              origin: res?.origin ?? null,
-              hadCsrf: res?.hadCsrf ?? null,
-            });
+            proxyLog.attempts.push({ tabId: tab.id, try: attemptIdx + 1, gotResponse: Boolean(res), status: res?.status ?? null, statusText: res?.statusText ?? null, origin: res?.origin ?? null, hadCsrf: res?.hadCsrf ?? null });
             if (res && typeof res.status === "number") {
               if (res.status === 429) this._pacer.noteRateLimitRetryAfter(res.retryAfter);
               const canRetry = isMutation ? res.status === 429 : isTransientHttpStatus(res.status);
@@ -278,16 +264,18 @@ export class MonarchClient {
                 await this._pacer.sleepWithSignal(this._retryDelayMs(res.status, attemptIdx, res.retryAfter), signal);
                 continue;
               }
-              if (res.status > 0) {
-                return { res, proxyLog };
-              }
+              if (res.status > 0) return { res, proxyLog };
             }
+            if (isMutation && res && res.status === 0 && !/timed out/i.test(String(res.statusText || ""))) break;
             if (isMutation) return { res: res || null, proxyLog };
             break;
           } catch (err) {
             if (err?.name === "AbortError") throw err;
-            proxyLog.attempts.push({ tabId: tab.id, try: attemptIdx + 1, err: err?.message || String(err) });
-            if (isMutation) return { res: null, proxyLog };
+            const errMsg = err?.message || String(err);
+            proxyLog.attempts.push({ tabId: tab.id, try: attemptIdx + 1, err: errMsg });
+            if (isMutation && !/receiving end does not exist|could not establish connection|no tab with id/i.test(errMsg)) {
+              return { res: null, proxyLog };
+            }
             break;
           }
         }
@@ -313,7 +301,7 @@ export class MonarchClient {
     // proxy directly through the open app.monarch.com tab so Safari sends same-site cookies.
     let lastProxyLog = null;
     if (!this.token) {
-      const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName, activeSignal);
+      const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName, activeSignal, csrfToken);
       lastProxyLog = proxyLog;
       if (tabRes) {
         const pinpointedLines = pinpointGraphQLErrors(query, tabRes.text);
@@ -354,12 +342,7 @@ export class MonarchClient {
             proxyLog,
           },
         }).catch?.(() => {});
-        throw buildMonarchHttpError(
-          tabRes.status,
-          tabRes.statusText,
-          pinpointedLines,
-          tabRes.retryAfter
-        );
+        throw buildMonarchHttpError(tabRes.status, tabRes.statusText, pinpointedLines, tabRes.retryAfter, tabRes.text || "");
       }
     }
 
@@ -423,7 +406,7 @@ export class MonarchClient {
     if ((resp.status === 401 || resp.status === 403) && this.token) {
       this.token = null;
       await browserAPI?.storage?.local?.remove?.("monarch_token").catch?.(() => {});
-      const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName, activeSignal);
+      const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName, activeSignal, csrfToken);
       lastProxyLog = proxyLog;
       if (tabRes?.ok) {
         const parsed = JSON.parse(tabRes.text || "{}");
@@ -434,26 +417,19 @@ export class MonarchClient {
       }
       if (tabRes && tabRes.status > 0 && tabRes.status !== 401 && tabRes.status !== 403) {
         const pinpointedLines = pinpointGraphQLErrors(query, tabRes.text);
-        throw buildMonarchHttpError(tabRes.status, tabRes.statusText, pinpointedLines, tabRes.retryAfter);
+        throw buildMonarchHttpError(tabRes.status, tabRes.statusText, pinpointedLines, tabRes.retryAfter, tabRes.text || "");
       }
       schemeTried = "Cookie+CSRF-Fallback";
       resp = await doFetch(null);
     }
 
     if (resp.status === 401 || resp.status === 403) {
+      let bodyText = "";
+      try { bodyText = await resp.clone().text(); } catch (e) { logDiag("monarchClient.authErrBody", e); }
       await browserAPI?.storage?.local?.set({
-        monarch_gql_diag: {
-          at: new Date().toISOString(),
-          url: GRAPHQL_URL,
-          operation: operationName || "unknown",
-          hadToken: Boolean(this.token),
-          hasCsrf: Boolean(csrfToken),
-          schemeTried,
-          status: resp.status,
-          proxyLog: lastProxyLog,
-        },
+        monarch_gql_diag: { at: new Date().toISOString(), url: GRAPHQL_URL, operation: operationName || "unknown", hadToken: Boolean(this.token), hasCsrf: Boolean(csrfToken), schemeTried, status: resp.status, proxyLog: lastProxyLog },
       }).catch?.(() => {});
-      throw buildMonarchHttpError(resp.status, resp.statusText);
+      throw buildMonarchHttpError(resp.status, resp.statusText, [], null, bodyText);
     }
 
     if (!resp.ok) {

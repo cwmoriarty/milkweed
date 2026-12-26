@@ -41,14 +41,56 @@ export async function sendMonarchTabMessage(browserAPI, tabId, message) {
   }
 }
 
+export function sortTabsByPreference(tabs, preferredTabId = null) {
+  if (!Array.isArray(tabs) || tabs.length <= 1) return Array.isArray(tabs) ? tabs : [];
+  return [...tabs].sort((a, b) => {
+    const score = (t) => {
+      if (!t) return -1;
+      if (preferredTabId != null && t.id === preferredTabId) return 100;
+      if (t.active && !t.discarded) return 50;
+      if (!t.discarded) return 10;
+      return 0;
+    };
+    return score(b) - score(a);
+  });
+}
+
+function extractHttpDetail(responseBody) {
+  if (!responseBody || typeof responseBody !== "string") return "";
+  const trimmed = responseBody.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (typeof parsed?.detail === "string" && parsed.detail.trim()) return parsed.detail.trim();
+    if (typeof parsed?.error === "string" && parsed.error.trim()) return parsed.error.trim();
+  } catch (_) {}
+  return trimmed.slice(0, 240);
+}
+
 /**
- * Construct a concise, structured Monarch HTTP Error (`401`/`403` auth, `429` rate limit, or generic API error).
+ * Construct a concise, structured Monarch HTTP Error (`401`/`403` auth/CSRF, `429` rate limit, or generic API error).
  */
-export function buildMonarchHttpError(status, statusText = "", pinpointedLines = [], retryAfterHeader = null) {
+export function buildMonarchHttpError(status, statusText = "", pinpointedLines = [], retryAfterHeader = null, responseBody = "") {
   if (status === 401 || status === 403) {
+    const detail = extractHttpDetail(responseBody);
+    if (/csrf failed|origin checking failed|does not match any trusted origins/i.test(detail)) {
+      const err = new Error("Monarch blocked the request (CSRF origin check). Refresh the Monarch tab and retry.");
+      err.status = status;
+      err.code = "MONARCH_CSRF_ORIGIN_BLOCKED";
+      err.detail = detail;
+      return err;
+    }
+    if (/\bcsrf\b/i.test(detail)) {
+      const err = new Error("Monarch CSRF check failed. Refresh the Monarch tab and retry.");
+      err.status = status;
+      err.code = "MONARCH_CSRF_FAILED";
+      err.detail = detail;
+      return err;
+    }
     const err = new Error("Monarch sign-in needed.");
     err.status = status;
     err.code = "MONARCH_AUTH_FAILED";
+    if (detail) err.detail = detail;
     return err;
   }
   if (status === 429) {
