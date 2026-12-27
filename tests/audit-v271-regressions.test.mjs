@@ -18,7 +18,6 @@ import { WalmartConnector } from "../extension/src/connectors/walmartConnector.j
 import { ShopAppConnector } from "../extension/src/connectors/shopAppConnector.js";
 import { CostcoConnector } from "../extension/src/connectors/costcoConnector.js";
 import { AmazonClient } from "../extension/src/clients/amazonClient.js";
-import { buildMatchesCsv } from "../extension/src/popup/helpers.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_DIR = path.resolve(__dirname, "../extension");
@@ -509,35 +508,13 @@ test("v2.7.1 connectors: Target, Walmart, Shop Pay, and Costco accuracy fixes", 
   assert.equal(splitRec.shipments[1].last4, "2222");
 });
 
-test("v2.7.1 exports & privacy: CPA CSV formats paymentMethod/category/totals cleanly and mapsView gates direct tiles on hasTiles", () => {
-  const match = new MatchResult({
-    order: new NormalizedReceipt({
-      sourcePlatform: "amazon",
-      merchantName: "Amazon",
-      orderId: "111-7777777-7777777",
-      orderDate: "2026-12-01",
-      totalAmount: 35.0,
-      subtotal: 32.0,
-      tax: 3.0,
-      paymentMethod: { cardBrand: "Visa", last4: "4242" },
-      lineItems: [
-        new NormalizedItem({ name: "Coffee", quantity: 1, unitPrice: 12.0 }),
-        new NormalizedItem({ name: "Filter", quantity: 1, unitPrice: 20.0 }),
-      ],
-    }),
-    transactions: [new Transaction({ id: "tx-1", date: "2026-12-02", amount: -35.0, merchant: "Amazon" })],
-    tier: MatchTier.DIRECT_MATCH,
-    selectedCategoryId: "cat-groc",
-  });
-  const csv = buildMatchesCsv([match], [{ id: "cat-groc", name: "Groceries" }]);
-  assert.ok(!csv.includes("[object Object]"), "Payment method must never serialize as [object Object]");
-  assert.ok(csv.includes('"Visa ••••4242"'));
-  assert.ok(csv.includes('"Groceries"'));
-  const lines = csv.trim().split("\n");
-  assert.equal(lines.length, 3, "Header + 2 item rows");
-  assert.ok(lines[1].includes('"35.00"'), "Row 0 includes order total");
-  assert.ok(!lines[2].includes('"35.00"'), "Row 1 omits duplicate order total");
+test("v2.7.1 exports & privacy: Monarch Retail Sync CPA CSV formats paymentMethod/category/totals cleanly and Monarch Map gates tiles on hasTilePermission", () => {
+  const rsSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchRetailSyncPage.js"), "utf8");
+  assert.match(rsSrc, /function formatPaymentMethodLabel\(/, "Retail Sync CSV must format paymentMethod objects safely");
+  assert.match(rsSrc, /function resolveCategoryLabel\(/, "Retail Sync CSV must map category IDs to display names");
+  assert.match(rsSrc, /isFirst && grand !== null \? grand\.toFixed\(2\) : ""/, "Retail Sync CSV must emit order total on first item row only");
+  assert.match(rsSrc, /function csvSafeCell\(/, "Retail Sync CSV must neutralize spreadsheet formulas");
 
-  const mapsViewSrc = fs.readFileSync(path.join(EXT_DIR, "src/popup/mapsView.js"), "utf8");
-  assert.match(mapsViewSrc, /if\s*\(\s*!state\.hasTiles\b/, "mapsView must block direct tile loads when tile permission is off");
+  const mapSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchTransactionMap.js"), "utf8");
+  assert.match(mapSrc, /if\s*\(\s*!state\.hasTilePermission\b/, "monarchTransactionMap must block tile loads when tile permission is off");
 });

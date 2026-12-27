@@ -38,9 +38,7 @@ import {
   SHARED_COOLDOWN_STORAGE_KEY,
 } from "../../extension/src/utils/monarchRequestQueue.js";
 import { redactDiagMessage } from "../../extension/src/utils/diag.js";
-import { buildMatchesCsv } from "../../extension/src/popup/helpers.js";
-import { renderMatchesRows } from "../../extension/src/popup/tableRenderer.js";
-import { executeApplyMatches, executeUndoLastSync } from "../../extension/src/popup/syncActions.js";
+import { handleMonarchRetailSyncMessage } from "../../extension/src/background/retailSyncBridge.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_DIR = path.resolve(__dirname, "../../extension");
@@ -146,14 +144,9 @@ test("C3: refund-only receipts never match debit charges in matchDirect and matc
   assert.equal(refunds.matches[0].transactions[0].id, "tx-credit-4599");
 });
 
-test("C2 & C4 & C5 & C6: partial refund never splits, undo uses entry ID, and undo clears table state", async () => {
-  const store = makeMemStorage();
+test("C2 & C4 & C5 & C6: partial refund never splits, undo uses entry ID, and retailSyncBridge applies/undoes cleanly", async () => {
+  const store = makeMemStorage({ monarch_token: "tok-refund-test" });
   globalThis.browser = { storage: store };
-  globalThis.document = {
-    getElementById: () => null,
-    createElement: () => ({ setAttribute() {}, replaceChildren() {} }),
-    createTextNode: (t) => ({ textContent: t }),
-  };
 
   // 1. Undo stack ID isolation: concurrent auto-sync push does not get clobbered when popping manual entry by ID
   const manualEntry = await pushUndoEntry({ source: "manual", items: [{ transactionId: "tx-m1" }] });
@@ -166,10 +159,32 @@ test("C2 & C4 & C5 & C6: partial refund never splits, undo uses entry ID, and un
 
   await replaceTopUndoEntry([{ transactionId: "tx-a1-retry" }], autoEntry.id);
   assert.equal((await peekUndoEntry()).items[0].transactionId, "tx-a1-retry");
+  await popUndoEntry(autoEntry.id);
 
-  // 2. executeApplyMatches: partial refund on multi-item order MUST NOT call splitTransaction
-  let splitCalls = 0;
-  let updateCalls = 0;
+  // 2. MONARCH_RS_APPLY_MATCHES: partial refund on multi-item order MUST NOT call splitTransaction
+  const gqlOps = [];
+  globalThis.fetch = async (_url, opts) => {
+    const body = JSON.parse(opts?.body || "{}");
+    const q = String(body.query || "");
+    gqlOps.push(q);
+    if (q.includes("categories")) {
+      return { ok: true, status: 200, json: async () => ({ data: { categories: [{ id: "cat-shop", name: "Shopping" }] } }) };
+    }
+    if (q.includes("householdTransactionTags")) {
+      return { ok: true, status: 200, json: async () => ({ data: { householdTransactionTags: [{ id: "tag-rs", name: "Retail Sync" }, { id: "tag-ref", name: "Refund Match" }] } }) };
+    }
+    if (q.includes("updateTransactionSplit")) {
+      throw new Error("Partial refund must NEVER call updateTransactionSplit");
+    }
+    if (q.includes("updateTransaction")) {
+      return { ok: true, status: 200, json: async () => ({ data: { updateTransaction: { transaction: { id: "tx-ref-25" }, errors: null } } }) };
+    }
+    if (q.includes("setTransactionTags")) {
+      return { ok: true, status: 200, json: async () => ({ data: { setTransactionTags: { transaction: { id: "tx-ref-25" }, errors: null } } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ data: {} }) };
+  };
+
   const refundOrder = new NormalizedReceipt({
     sourcePlatform: "amazon",
     merchantName: "Amazon",
@@ -197,69 +212,22 @@ test("C2 & C4 & C5 & C6: partial refund never splits, undo uses entry ID, and un
     updates: [new TransactionUpdate({ transactionId: creditTx.id, categoryId: "Shopping", notes: "Refund" })],
   });
 
-  const cbMock = { dataset: { index: "0" }, checked: true, disabled: false };
-  let matchesArr = [match];
-  const elements = {
-    tableContainerEl: { hidden: false },
-    filterBarEl: { hidden: false },
-    matchesTbody: {
-      querySelectorAll: () => [cbMock],
-      replaceChildren: () => {},
-    },
-    applyBtn: { disabled: false, textContent: "" },
-    scanBtn: { disabled: false },
-    exportCsvBtn: { disabled: false, hidden: false },
-    undoBtn: { disabled: false, textContent: "" },
-    customTagSelect: { value: "" },
-    splitModeSelect: { value: "split" },
-    statusMessageEl: { textContent: "" },
-  };
-  const monarchClient = {
-    resolveCategoryId: async () => "cat-shop",
-    splitTransaction: async () => {
-      splitCalls += 1;
-    },
-    updateTransaction: async () => {
-      updateCalls += 1;
-    },
-    restoreTransaction: async () => {},
-  };
-  let updateApplyCalled = 0;
-  const ctx = {
-    browserAPI: globalThis.browser,
-    monarchClient,
-    getCurrentMatches: () => matchesArr,
-    getAvailableCategories: () => [{ id: "cat-shop", name: "Shopping" }],
-    getLearnedCategoryRules: () => ({}),
-    elements,
-    callbacks: {
-      clearStatusAction: () => {},
-      setStatusBanner: () => {},
-      showMonarchRecoveryBanner: () => false,
-      checkUndoState: async () => {},
-      refreshPinBadgeCount: () => {},
-      updateApplyButton: () => {
-        updateApplyCalled += 1;
-      },
-      clearCurrentMatches: () => {
-        matchesArr = [];
-      },
-      retryApply: () => {},
-      retryUndo: () => {},
-    },
-  };
+  const applyRes = await handleMonarchRetailSyncMessage(
+    { type: "MONARCH_RS_APPLY_MATCHES", matches: [JSON.parse(JSON.stringify(match))], splitMode: "split" },
+    { browserAPI: globalThis.browser }
+  );
+  assert.equal(applyRes.ok, true);
+  assert.equal(applyRes.appliedCount, 1);
+  assert.equal(applyRes.results[0].syncState, "synced");
+  assert.equal(gqlOps.some((q) => q.includes("updateTransactionSplit")), false, "Partial refund match must NEVER split");
 
-  await executeApplyMatches(ctx, { skipConfirm: true });
-  assert.equal(splitCalls, 0, "Partial refund match must NEVER call splitTransaction");
-  assert.equal(updateCalls, 1);
-  assert.equal(match.syncState, "synced");
-  assert.equal(match.checked, false);
-
-  // 3. executeUndoLastSync clears currentMatches and updates Apply button
-  await executeUndoLastSync(ctx, { skipConfirm: true });
-  assert.equal(matchesArr.length, 0, "Undo must clear currentMatches");
-  assert.equal(elements.tableContainerEl.hidden, true);
-  assert.ok(updateApplyCalled >= 2, "Undo must refresh Apply button state");
+  const undoRes = await handleMonarchRetailSyncMessage(
+    { type: "MONARCH_RS_UNDO_LAST" },
+    { browserAPI: globalThis.browser }
+  );
+  assert.equal(undoRes.ok, true);
+  assert.equal(undoRes.reverted, 1);
+  assert.equal(undoRes.undoSummary, null);
 });
 
 test("C7 & C9: monarchRequestQueue uses monotonic cooldowns and aborts queued requests immediately", async () => {
@@ -485,24 +453,17 @@ test("H18: buildSplitsForOrder preserves Object.keys and skips $0 items cleanly 
   assert.equal(splits[1]._itemIndex, 2);
 });
 
-test("L1 & M2: CSV formula neutralization and diagnostic secret/email redaction", () => {
-  const match = new MatchResult({
-    order: new NormalizedReceipt({
-      merchantName: "=HYPERLINK(\"http://evil\",\"Click\")",
-      orderId: "+12345",
-      orderDate: "2026-12-01",
-      totalAmount: 10.0,
-      lineItems: [new NormalizedItem({ name: "@SUM(A1:A2)", unitPrice: 10.0 })],
-    }),
-    transactions: [new Transaction({ id: "tx-1", date: "2026-12-01", amount: -10.0, merchant: "Shop" })],
-    tier: MatchTier.DIRECT_MATCH,
-    categoryId: "-Formula",
-  });
-  const csv = buildMatchesCsv([match]);
-  assert.ok(csv.includes(`"'=HYPERLINK`), "Formula merchant must be neutralized with leading apostrophe");
-  assert.ok(csv.includes(`"'+12345"`), "Leading + order ID must be neutralized");
-  assert.ok(csv.includes(`"'-Formula"`), "Leading - category must be neutralized");
-  assert.ok(csv.includes(`"-10.00"`), "Signed numeric Bank Amount stays unprefixed");
+test("L1 & M2: CSV formula neutralization in Retail Sync and diagnostic secret/email redaction", () => {
+  const rsSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchRetailSyncPage.js"), "utf8");
+  const fnMatch = rsSrc.match(/function csvSafeCell\(val\)\s*\{[\s\S]*?\n  \}/);
+  assert.ok(fnMatch, "monarchRetailSyncPage.js must define csvSafeCell");
+  const csvSafeCell = vm.runInNewContext(`(${fnMatch[0]})`);
+  assert.equal(csvSafeCell('=HYPERLINK("http://evil","Click")'), `"'=HYPERLINK(""http://evil"",""Click"")"`);
+  assert.equal(csvSafeCell("+12345"), `"+12345"`);
+  assert.equal(csvSafeCell("+SUM(A1)"), `"'+SUM(A1)"`);
+  assert.equal(csvSafeCell("-Formula"), `"'-Formula"`);
+  assert.equal(csvSafeCell("@SUM(A1:A2)"), `"'@SUM(A1:A2)"`);
+  assert.equal(csvSafeCell("-10.00"), `"-10.00"`);
 
   const scrubbed = redactDiagMessage(
     "Bearer superSecretToken12345 failed for alice@example.org on ?api_key=abc12345&x=1"

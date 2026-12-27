@@ -25,7 +25,6 @@ import { MonarchClient } from "../../extension/src/clients/monarchClient.js";
 import { computeMinimalSearchRoots, mergeReceiptNoteWithExisting } from "../../extension/src/clients/monarchUtils.js";
 import { AmazonClient } from "../../extension/src/clients/amazonClient.js";
 import { parseLightweightHtml } from "../../extension/src/utils/htmlParser.js";
-import { computeQuickActionStores } from "../../extension/src/utils/quickActions.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(__dirname, "../fixtures");
@@ -340,15 +339,16 @@ test("TargetConnector: ignores anonymous guest cookies when checking auth status
   }
 });
 
-test("ShopAppConnector & popup options: supports Safari Promise permissions, SHOP_APP_FETCH_PROXY, 1/3/5-year lookbacks, and 25c tolerance", async () => {
-  const popupHtml = fs.readFileSync(
-    path.resolve(__dirname, "../../extension/src/popup/popup.html"),
+test("ShopAppConnector & Monarch Retail Sync options: supports Safari Promise permissions, SHOP_APP_FETCH_PROXY, 1/3/5/10-year lookbacks, and 25c tolerance", async () => {
+  const rsPageSrc = fs.readFileSync(
+    path.resolve(__dirname, "../../extension/src/content/monarchRetailSyncPage.js"),
     "utf8"
   );
-  assert.match(popupHtml, /<option value="365">1 year<\/option>/);
-  assert.match(popupHtml, /<option value="1095">3 years<\/option>/);
-  assert.match(popupHtml, /<option value="1825">5 years<\/option>/);
-  assert.match(popupHtml, /<option value="0.25">±\$0\.25<\/option>/);
+  assert.match(rsPageSrc, /value:\s*"365",\s*label:\s*"1 year"/);
+  assert.match(rsPageSrc, /value:\s*"1095",\s*label:\s*"3 years"/);
+  assert.match(rsPageSrc, /value:\s*"1825",\s*label:\s*"5 years"/);
+  assert.match(rsPageSrc, /value:\s*"3650",\s*label:\s*"10 years"/);
+  assert.match(rsPageSrc, /value:\s*"0\.25",\s*label:\s*"±\$0\.25"/);
 
   const shop = new ShopAppConnector();
   assert.ok(shop.requiredOrigins.includes("https://shop.app/*"));

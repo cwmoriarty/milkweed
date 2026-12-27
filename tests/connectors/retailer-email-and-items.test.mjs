@@ -13,7 +13,7 @@ import { TargetConnector } from "../../extension/src/connectors/targetConnector.
 import { ShopAppConnector } from "../../extension/src/connectors/shopAppConnector.js";
 import { WalmartConnector } from "../../extension/src/connectors/walmartConnector.js";
 import { CostcoConnector } from "../../extension/src/connectors/costcoConnector.js";
-import { renderRetailerStatusRows, buildRedactedDebugReports, RETAILER_SIGNIN_URLS, RETAILER_LOGOUT_URLS } from "../../extension/src/popup/helpers.js";
+import { handleMonarchRetailSyncMessage } from "../../extension/src/background/retailSyncBridge.js";
 
 const ORIGINAL_GLOBALS = {
   chrome: globalThis.chrome,
@@ -182,65 +182,27 @@ test("Amazon, Target, Shop Pay, and Costco extract signed-in emails and redact t
   assert.equal(shopAuth.authenticated, true);
   assert.equal(shopAuth.email, "shop-user@example.net");
 
-  // 5. Debug report redacts raw emails
-  const checks = [
-    { id: "amazon", displayName: "Amazon", authenticated: true, email: amzAuth.email, reason: null },
-    { id: "target", displayName: "Target & Target Circle", authenticated: true, email: tgtAuth.email, reason: null },
+  // 5. MONARCH_RS_GET_DIAGNOSTICS redacts raw emails and tokens
+  storage.data.monarch_token = "super-secret-monarch-token";
+  storage.data.error_log = [
+    { scope: "test", message: `Failed for ${amzAuth.email} and ${tgtAuth.email}` },
   ];
-  const { retailerReport } = buildRedactedDebugReports({}, checks, "TestUA");
-  const serialized = JSON.stringify(retailerReport);
+  const diagRes = await handleMonarchRetailSyncMessage(
+    { type: "MONARCH_RS_GET_DIAGNOSTICS" },
+    { browserAPI: { storage, runtime: { getManifest: () => ({ version: "2.8.0" }) } } }
+  );
+  assert.equal(diagRes.ok, true);
+  const serialized = JSON.stringify(diagRes.report);
   assert.doesNotMatch(serialized, /amazon-user@milkweed-test\.net/);
   assert.doesNotMatch(serialized, /target-user@example\.net/);
-  assert.equal(retailerReport.connectorChecks[0].hasEmail, true);
+  assert.doesNotMatch(serialized, /super-secret-monarch-token/);
+  assert.equal(diagRes.report.hasStoredMonarchToken, true);
 
-  // 6. renderRetailerStatusRows renders the signed-in email cleanly
-  const makeNode = (tag) => ({
-    tagName: String(tag || "").toUpperCase(),
-    className: "",
-    title: "",
-    href: "",
-    target: "",
-    rel: "",
-    childNodes: [],
-    attrs: {},
-    _text: "",
-    get textContent() {
-      return this.childNodes.length ? this.childNodes.map((c) => c.textContent).join("") : this._text;
-    },
-    set textContent(v) {
-      this.childNodes = [];
-      this._text = String(v ?? "");
-    },
-    setAttribute(k, v) { this.attrs[k] = String(v); },
-    appendChild(c) {
-      if (c?.tagName === "#FRAGMENT") {
-        this.childNodes.push(...c.childNodes);
-        c.childNodes = [];
-      } else {
-        this.childNodes.push(c);
-      }
-      return c;
-    },
-    append(...ns) { ns.forEach((n) => this.appendChild(n)); },
-    replaceChildren(...ns) { this.childNodes = []; this.append(...ns); },
-  });
-  globalThis.document = {
-    createElement: (tag) => makeNode(tag),
-    createDocumentFragment: () => makeNode("#fragment"),
-    createTextNode: (t) => ({ tagName: "#TEXT", textContent: String(t ?? "") }),
-  };
-  const container = makeNode("div");
-  renderRetailerStatusRows(
-    container,
-    checks.map((c, idx) => ({ ...c, enabled: true, lastScanCount: idx === 0 ? 12 : 0 })),
-    RETAILER_SIGNIN_URLS,
-    { logoutUrls: RETAILER_LOGOUT_URLS, includeToggle: true }
-  );
-  assert.match(container.textContent, /amazon-user@milkweed-test\.net/);
-  assert.match(container.textContent, /target-user@example\.net/);
-  assert.match(container.textContent, /12 transactions/);
-  assert.match(container.textContent, /0 transactions/);
-  assert.doesNotMatch(container.textContent, /Open ↗/);
+  // 6. Monarch Settings UI renders retailer email logout links and transaction counts cleanly
+  const enhSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchEnhancements.js"), "utf8");
+  assert.match(enhSrc, /mw-cfg-logout-link/);
+  assert.match(enhSrc, /DEFAULT_CONNECTOR_LOGOUT_URLS/);
+  assert.match(enhSrc, /Sign out of \$\{conn\.displayName\}/);
 });
 
 test("Amazon email extraction ignores <script> developer emails, skips order-history pages, and clears stale cache once", async () => {

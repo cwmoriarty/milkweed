@@ -18,7 +18,7 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-monarch-enhancements-style";
-  const STYLE_VERSION = "15";
+  const STYLE_VERSION = "16";
   const KILL_GOLDI_DIRECT_KEY = "milkweed_kill_goldi";
   const RECONCILED_ORDERS_KEY = "milkweed_reconciled_orders";
   const ACCOUNTS_AVG_ATTR = "data-milkweed-accounts-avg";
@@ -238,6 +238,10 @@
     rechecking: false,
     monarchConnected: true,
     monarchRateLimited: false,
+    hasMapPermissions: false,
+    hasStoredMonarchToken: false,
+    manualTokenStatus: "",
+    manualTokenError: false,
     allConnectors: [
       { id: "amazon", displayName: "Amazon", enabled: true, signinUrl: DEFAULT_CONNECTOR_SIGNIN_URLS.amazon, logoutUrl: DEFAULT_CONNECTOR_LOGOUT_URLS.amazon },
       { id: "target", displayName: "Target & Target Circle", enabled: true, signinUrl: DEFAULT_CONNECTOR_SIGNIN_URLS.target, logoutUrl: DEFAULT_CONNECTOR_LOGOUT_URLS.target },
@@ -658,10 +662,13 @@
           (changes?.enabled_connectors !== undefined ||
             changes?.ignored_tx_ids !== undefined ||
             changes?.retailer_account_emails !== undefined ||
-            changes?.retailer_last_scan_counts !== undefined) &&
+            changes?.retailer_last_scan_counts !== undefined ||
+            changes?.milkweed_permissions_updated_at !== undefined) &&
           isOnMilkweedConfigRoute()
         ) {
-          hydrateConfigPageFromBackground({ forceLiveCheck: false });
+          hydrateConfigPageFromBackground({
+            forceLiveCheck: changes?.milkweed_permissions_updated_at !== undefined,
+          });
         }
         const nextPatch = {};
         if (changes?.kill_goldi !== undefined) {
@@ -699,6 +706,14 @@
           saveLocalReconciledOrders(message.reconciledOrders);
           scheduleSync();
           sendResponse?.({ ok: true });
+        } else if (message?.type === "MILKWEED_NAVIGATE" && typeof message.route === "string") {
+          const nextRoute = message.route.trim();
+          if (nextRoute.startsWith("/") && !nextRoute.startsWith("//") && !/[\r\n]/.test(nextRoute)) {
+            navigateSpa(nextRoute);
+            sendResponse?.({ ok: true, route: nextRoute });
+          } else {
+            sendResponse?.({ ok: false, error: "Invalid route" });
+          }
         }
         return false;
       });
@@ -2996,7 +3011,57 @@
         gap: 10px;
         flex-wrap: wrap;
       }
-      #${CONFIG_PAGE_ID} :is(button, select, a):focus-visible {
+      #${CONFIG_PAGE_ID} .mw-cfg-details {
+        border-top: 1px solid var(--mw-cfg-divider, rgba(255, 255, 255, 0.08));
+        padding-top: 10px;
+      }
+      #${CONFIG_PAGE_ID} .mw-cfg-details summary {
+        cursor: pointer;
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--mw-cfg-muted, #a69e92);
+        list-style: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      #${CONFIG_PAGE_ID} .mw-cfg-details summary::-webkit-details-marker {
+        display: none;
+      }
+      #${CONFIG_PAGE_ID} .mw-cfg-details summary::before {
+        content: "▸";
+        font-size: 11px;
+      }
+      #${CONFIG_PAGE_ID} .mw-cfg-details[open] summary::before {
+        content: "▾";
+      }
+      #${CONFIG_PAGE_ID} .mw-cfg-token-row {
+        margin-top: 10px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      #${CONFIG_PAGE_ID} .mw-cfg-input {
+        flex: 1 1 220px;
+        min-block-size: 32px;
+        padding: 4px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--mw-cfg-btn-border, rgba(255, 255, 255, 0.16));
+        background: var(--mw-cfg-input-bg, #191918);
+        color: inherit;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12.5px;
+      }
+      #${CONFIG_PAGE_ID} .mw-cfg-token-status {
+        margin-top: 8px;
+        font-size: 12px;
+        color: var(--mw-cfg-accent-text, #74c69d);
+      }
+      #${CONFIG_PAGE_ID} .mw-cfg-token-status.is-err {
+        color: #f87171;
+      }
+      #${CONFIG_PAGE_ID} :is(button, select, input, summary, a):focus-visible {
         outline: 2px solid var(--mw-cfg-accent, #74c69d);
         outline-offset: 2px;
       }
@@ -3040,6 +3105,7 @@
         window.history.pushState({}, "", href);
       }
       window.dispatchEvent(new PopStateEvent("popstate"));
+      window.dispatchEvent(new CustomEvent("milkweed:location-change"));
     } catch (_) {
       if (replace && typeof window.location?.replace === "function") {
         window.location.replace(href);
@@ -6437,6 +6503,15 @@
       if (res && res.ok) {
         configPageState.monarchConnected = Boolean(res.monarchConnected);
         configPageState.monarchRateLimited = Boolean(res.monarchRateLimited);
+        if (res.hasMapPermissions !== undefined) {
+          configPageState.hasMapPermissions = Boolean(res.hasMapPermissions);
+        }
+        if (res.hasStoredMonarchToken !== undefined) {
+          configPageState.hasStoredMonarchToken = Boolean(res.hasStoredMonarchToken);
+        }
+        if (forceLiveCheck) {
+          configPageState.permissionNeededFor = null;
+        }
         if (res.settings) {
           if (res.settings.lookbackDays) sidebarSettings.lookbackDays = Number(res.settings.lookbackDays);
           if (res.settings.tolerance !== undefined) sidebarSettings.tolerance = Number(res.settings.tolerance);
@@ -6704,16 +6779,7 @@
       navigateSpa("/transactions/retail-sync");
     });
 
-    const fullTabBtn = document.createElement("button");
-    fullTabBtn.type = "button";
-    fullTabBtn.className = "mw-cfg-btn";
-    fullTabBtn.textContent = "Open Full Tab ↗";
-    fullTabBtn.setAttribute("aria-label", "Open Full Tab ↗ in Milkweed");
-    fullTabBtn.addEventListener("click", () => {
-      sendBackgroundBridgeMessage({ type: "OPEN_MILKWEED_TAB", autoScan: false });
-    });
-
-    headActions.append(retailSyncBtn, fullTabBtn);
+    headActions.append(retailSyncBtn);
     header.append(titleGroup, headActions);
     sections.push(header);
 
@@ -6760,6 +6826,7 @@
     checkAllBtn.className = "mw-cfg-btn mw-cfg-btn-xs";
     checkAllBtn.textContent = allChecked ? "Uncheck all" : "Check all";
     checkAllBtn.addEventListener("click", async () => {
+      configPageState.permissionNeededFor = null;
       const res = await sendBackgroundBridgeMessage({
         type: "MONARCH_RS_SET_CONNECTOR_ENABLED",
         connectorId: "all",
@@ -6768,6 +6835,14 @@
       if (res?.ok) {
         if (Array.isArray(res.allConnectors)) configPageState.allConnectors = res.allConnectors;
         if (Array.isArray(res.retailers)) configPageState.retailers = res.retailers;
+        renderMilkweedConfigPageContents();
+      } else if (res?.needsPermissionGrant) {
+        if (Array.isArray(res.allConnectors)) configPageState.allConnectors = res.allConnectors;
+        if (Array.isArray(res.retailers)) configPageState.retailers = res.retailers;
+        configPageState.permissionNeededFor = {
+          id: "all",
+          displayName: res.displayName || "selected retailers",
+        };
         renderMilkweedConfigPageContents();
       }
     });
@@ -6921,16 +6996,15 @@
       const notice = document.createElement("div");
       notice.className = "mw-cfg-notice";
       const msg = document.createElement("span");
-      msg.textContent = `Grant host access for ${configPageState.permissionNeededFor.displayName} in the Milkweed Retailers tab.`;
+      msg.textContent = `Allow browser access for ${configPageState.permissionNeededFor.displayName}.`;
       const grantBtn = document.createElement("button");
       grantBtn.type = "button";
       grantBtn.className = "mw-cfg-btn mw-cfg-btn-primary mw-cfg-btn-xs";
-      grantBtn.textContent = "Grant in Milkweed ↗";
+      grantBtn.textContent = "Allow access ↗";
       grantBtn.addEventListener("click", () => {
         sendBackgroundBridgeMessage({
-          type: "OPEN_MILKWEED_TAB",
-          autoScan: false,
-          initialView: "retailers",
+          type: "OPEN_PERMISSIONS_HELPER",
+          grant: configPageState.permissionNeededFor.id || "all",
         });
       });
       notice.append(msg, grantBtn);
@@ -7156,7 +7230,28 @@
     });
     evsRow.append(evsLbl, evsSw);
 
-    uiCard.append(killRow, evsRow);
+    const mapPermRow = document.createElement("div");
+    mapPermRow.className = "mw-cfg-row";
+    const mapPermLbl = document.createElement("span");
+    mapPermLbl.textContent = "Map tiles & OpenStreetMap";
+    if (configPageState.hasMapPermissions) {
+      const allowedMeta = document.createElement("span");
+      allowedMeta.className = "mw-cfg-meta";
+      allowedMeta.textContent = "Allowed";
+      mapPermRow.append(mapPermLbl, allowedMeta);
+    } else {
+      const allowMapBtn = document.createElement("button");
+      allowMapBtn.type = "button";
+      allowMapBtn.id = "mw-cfg-allow-maps";
+      allowMapBtn.className = "mw-cfg-btn mw-cfg-btn-xs";
+      allowMapBtn.textContent = "Allow access ↗";
+      allowMapBtn.addEventListener("click", () => {
+        sendBackgroundBridgeMessage({ type: "OPEN_PERMISSIONS_HELPER", grant: "maps" });
+      });
+      mapPermRow.append(mapPermLbl, allowMapBtn);
+    }
+
+    uiCard.append(killRow, evsRow, mapPermRow);
     sections.push(uiCard);
 
     // 5. Diagnostics Card
@@ -7195,6 +7290,81 @@
     dActions.append(copyDiagBtn);
     dHead.append(dTitle, dActions);
     diagCard.appendChild(dHead);
+
+    const tokenDetails = document.createElement("details");
+    tokenDetails.className = "mw-cfg-details";
+    if (configPageState.manualTokenStatus) tokenDetails.open = true;
+    const tokenSummary = document.createElement("summary");
+    tokenSummary.textContent = "Manual API token";
+    tokenDetails.appendChild(tokenSummary);
+
+    const tokenRow = document.createElement("div");
+    tokenRow.className = "mw-cfg-token-row";
+    const tokenInput = document.createElement("input");
+    tokenInput.type = "password";
+    tokenInput.id = "mw-cfg-manual-token";
+    tokenInput.className = "mw-cfg-input";
+    tokenInput.setAttribute("autocomplete", "off");
+    tokenInput.setAttribute("aria-label", "Monarch API token");
+    tokenInput.placeholder = configPageState.hasStoredMonarchToken ? "Saved (paste to replace)" : "Paste Monarch token";
+
+    const saveTokenBtn = document.createElement("button");
+    saveTokenBtn.type = "button";
+    saveTokenBtn.id = "mw-cfg-save-token";
+    saveTokenBtn.className = "mw-cfg-btn mw-cfg-btn-primary mw-cfg-btn-xs";
+    saveTokenBtn.textContent = "Save";
+    saveTokenBtn.addEventListener("click", async () => {
+      const val = String(tokenInput.value || "").trim();
+      if (!val) return;
+      saveTokenBtn.disabled = true;
+      const res = await sendBackgroundBridgeMessage({
+        type: "MONARCH_RS_SET_MANUAL_TOKEN",
+        token: val,
+      });
+      saveTokenBtn.disabled = false;
+      if (res?.ok && res.monarchConnected) {
+        configPageState.hasStoredMonarchToken = true;
+        configPageState.monarchConnected = true;
+        configPageState.manualTokenStatus = "Token saved and connected.";
+        configPageState.manualTokenError = false;
+      } else {
+        configPageState.hasStoredMonarchToken = Boolean(res?.hasStoredMonarchToken);
+        configPageState.manualTokenStatus = res?.error || "Could not verify token.";
+        configPageState.manualTokenError = true;
+      }
+      renderMilkweedConfigPageContents();
+    });
+
+    tokenRow.append(tokenInput, saveTokenBtn);
+    if (configPageState.hasStoredMonarchToken) {
+      const clearTokenBtn = document.createElement("button");
+      clearTokenBtn.type = "button";
+      clearTokenBtn.id = "mw-cfg-clear-token";
+      clearTokenBtn.className = "mw-cfg-btn mw-cfg-btn-xs";
+      clearTokenBtn.textContent = "Clear";
+      clearTokenBtn.addEventListener("click", async () => {
+        clearTokenBtn.disabled = true;
+        const res = await sendBackgroundBridgeMessage({
+          type: "MONARCH_RS_SET_MANUAL_TOKEN",
+          token: "",
+        });
+        clearTokenBtn.disabled = false;
+        configPageState.hasStoredMonarchToken = false;
+        configPageState.manualTokenStatus = res?.ok ? "Manual token cleared." : res?.error || "Could not clear token.";
+        configPageState.manualTokenError = !res?.ok;
+        renderMilkweedConfigPageContents();
+      });
+      tokenRow.appendChild(clearTokenBtn);
+    }
+    tokenDetails.appendChild(tokenRow);
+
+    if (configPageState.manualTokenStatus) {
+      const tokenStatusEl = document.createElement("div");
+      tokenStatusEl.className = `mw-cfg-token-status${configPageState.manualTokenError ? " is-err" : ""}`;
+      tokenStatusEl.textContent = configPageState.manualTokenStatus;
+      tokenDetails.appendChild(tokenStatusEl);
+    }
+    diagCard.appendChild(tokenDetails);
     sections.push(diagCard);
 
     const activeEl = document.activeElement;

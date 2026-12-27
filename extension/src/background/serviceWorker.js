@@ -20,6 +20,10 @@ const browserAPI = globalThis.browser || globalThis.chrome;
 const AUTO_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const SCAN_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const MILKWEED_APP_PATH = "src/popup/popup.html";
+const MONARCH_ORIGIN_PATTERNS = ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"];
+const MONARCH_DEFAULT_ORIGIN = "https://app.monarch.com";
+const DEFAULT_MONARCH_MILKWEED_ROUTE = "/transactions/retail-sync";
+const ALLOWED_PERMISSION_GRANTS = new Set(["target", "shop_app", "walmart", "costco", "all", "maps"]);
 const MONARCH_MAIN_SCRIPT_ID = "milkweed-monarch-main-hook";
 
 let mainScriptRegPromise = null;
@@ -69,58 +73,205 @@ async function ensureMonarchMainWorldScript({ force = false } = {}) {
 
 ensureMonarchMainWorldScript({ force: false });
 
-export async function openOrFocusMilkweedTab() {
-  const api = globalThis.browser || globalThis.chrome || browserAPI;
-  const appUrl = api?.runtime?.getURL?.(MILKWEED_APP_PATH);
-  if (!appUrl || !api?.tabs) return null;
+function normalizeMonarchRoute(route) {
+  const raw = String(route || "").trim();
+  if (!raw.startsWith("/") || raw.startsWith("//") || /[\r\n]/.test(raw)) {
+    return DEFAULT_MONARCH_MILKWEED_ROUTE;
+  }
+  return raw;
+}
 
-  const focusTab = async (tab) => {
-    await api.tabs.update(tab.id, { active: true });
-    if (tab.windowId != null && api.windows?.update) {
-      try {
-        await api.windows.update(tab.windowId, { focused: true });
-      } catch (e) {
-        logDiag("serviceWorker.focusWindow", e);
-      }
+function getMonarchOriginFromUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ""));
+    if (
+      parsed.protocol === "https:" &&
+      (parsed.hostname === "app.monarch.com" || parsed.hostname === "app.monarchmoney.com")
+    ) {
+      return parsed.origin;
     }
-    return tab;
+  } catch (e) {
+    logDiag("serviceWorker.monarchOrigin", e);
+  }
+  return MONARCH_DEFAULT_ORIGIN;
+}
+
+function isMonarchMilkweedUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ""));
+    if (
+      parsed.protocol !== "https:" ||
+      (parsed.hostname !== "app.monarch.com" && parsed.hostname !== "app.monarchmoney.com")
+    ) {
+      return false;
+    }
+    const p = parsed.pathname || "";
+    const s = parsed.search || "";
+    if (p === "/transactions/retail-sync" || p.startsWith("/transactions/retail-sync/")) return true;
+    if (
+      p === "/settings/referrals" ||
+      p.startsWith("/settings/referrals/") ||
+      p === "/referrals" ||
+      p.startsWith("/referrals/")
+    ) {
+      return true;
+    }
+    if ((p === "/transactions" || p === "/transactions/") && /(?:^\?|&)view=milkweed(?:-map)?(?:&|$)/i.test(s)) {
+      return true;
+    }
+    if (
+      p === "/milkweed" ||
+      p.startsWith("/milkweed/") ||
+      p === "/transactions/map" ||
+      p.startsWith("/transactions/map/")
+    ) {
+      return true;
+    }
+    return false;
+  } catch (e) {
+    logDiag("serviceWorker.isMonarchMilkweedUrl", e);
+    return false;
+  }
+}
+
+async function focusBrowserTab(api, tab) {
+  if (!api?.tabs || tab?.id == null) return tab;
+  await api.tabs.update(tab.id, { active: true });
+  if (tab.windowId != null && api.windows?.update) {
+    try {
+      await api.windows.update(tab.windowId, { focused: true });
+    } catch (e) {
+      logDiag("serviceWorker.focusWindow", e);
+    }
+  }
+  return tab;
+}
+
+async function navigateMonarchTabToRoute(api, tab, route) {
+  const safeRoute = normalizeMonarchRoute(route);
+  if (api?.tabs?.sendMessage && tab?.id != null) {
+    try {
+      const ack = await api.tabs.sendMessage(tab.id, {
+        type: "MILKWEED_NAVIGATE",
+        route: safeRoute,
+      });
+      if (ack?.ok) return tab;
+    } catch (e) {
+      logDiag("serviceWorker.spaNavigate", e);
+    }
+  }
+  const targetUrl = `${getMonarchOriginFromUrl(tab?.url)}${safeRoute}`;
+  await api.tabs.update(tab.id, { active: true, url: targetUrl });
+  return tab;
+}
+
+export async function openOrFocusMilkweedTab({
+  route = DEFAULT_MONARCH_MILKWEED_ROUTE,
+  preserveMilkweedRoute = true,
+} = {}) {
+  const api = globalThis.browser || globalThis.chrome || browserAPI;
+  if (!api?.tabs) return null;
+  const safeRoute = normalizeMonarchRoute(route);
+
+  const pickBestMonarchTab = (tabs) => {
+    const valid = (Array.isArray(tabs) ? tabs : []).filter((t) => t?.id != null);
+    if (valid.length === 0) return null;
+    return (
+      valid.find((t) => t.active && isMonarchMilkweedUrl(t.url)) ||
+      valid.find((t) => isMonarchMilkweedUrl(t.url)) ||
+      valid.find((t) => t.active) ||
+      valid[0]
+    );
   };
 
-  // 1. Reuse an already-open Milkweed tab when found
+  // 1. Focus an already-open Monarch tab (and SPA-navigate into Milkweed if needed)
   try {
-    const existingTabs = await api.tabs.query({ url: `${appUrl}*` });
-    const existing = Array.isArray(existingTabs) ? existingTabs[0] : null;
+    const monarchTabs = await api.tabs.query({ url: MONARCH_ORIGIN_PATTERNS });
+    const existing = pickBestMonarchTab(monarchTabs);
     if (existing?.id != null) {
-      return await focusTab(existing);
+      await focusBrowserTab(api, existing);
+      if (!preserveMilkweedRoute || !isMonarchMilkweedUrl(existing.url)) {
+        await navigateMonarchTabToRoute(api, existing, safeRoute);
+      }
+      return existing;
     }
   } catch (e) {
     logDiag("serviceWorker.openTabQuery", e);
   }
 
-  // 2. Fallback for Safari/browsers where tabs.query({ url }) skips extension URLs
+  // 2. Fallback for browsers where tabs.query({ url }) skips tabs without active focus
   try {
-    const stored = await api.storage?.local?.get?.("milkweed_tab_id");
-    const savedTabId = stored?.milkweed_tab_id;
+    const stored = await api.storage?.local?.get?.("milkweed_monarch_tab_id");
+    const savedTabId = stored?.milkweed_monarch_tab_id;
     if (typeof savedTabId === "number" && api.tabs.get) {
-      const savedTab = await api.tabs.get(savedTabId).catch(() => null);
-      if (savedTab?.id != null && typeof savedTab.url === "string" && savedTab.url.startsWith(appUrl)) {
-        return await focusTab(savedTab);
+      const savedTab = await api.tabs.get(savedTabId).catch((e) => {
+        logDiag("serviceWorker.openTabGet", e);
+        return null;
+      });
+      if (
+        savedTab?.id != null &&
+        typeof savedTab.url === "string" &&
+        /^https:\/\/app\.monarch(?:money)?\.com(?:\/|$)/i.test(savedTab.url)
+      ) {
+        await focusBrowserTab(api, savedTab);
+        if (!preserveMilkweedRoute || !isMonarchMilkweedUrl(savedTab.url)) {
+          await navigateMonarchTabToRoute(api, savedTab, safeRoute);
+        }
+        return savedTab;
       }
     }
   } catch (e) {
     logDiag("serviceWorker.openTabFallback", e);
   }
 
-  // 3. Open a fresh full browser tab and save its ID for reuse
-  const created = await api.tabs.create({ url: appUrl });
+  // 3. No Monarch tab open: open Monarch directly on Milkweed Retail Sync
+  const created = await api.tabs.create({ url: `${MONARCH_DEFAULT_ORIGIN}${safeRoute}` });
   if (created?.id != null && api.storage?.local?.set) {
     try {
-      await api.storage.local.set({ milkweed_tab_id: created.id });
+      await api.storage.local.set({ milkweed_monarch_tab_id: created.id });
     } catch (e) {
       logDiag("serviceWorker.saveTabId", e);
     }
   }
   return created;
+}
+
+export const openOrFocusMonarchTab = openOrFocusMilkweedTab;
+
+export async function openPermissionsHelperTab({ grant = null, returnTabId = null } = {}) {
+  const api = globalThis.browser || globalThis.chrome || browserAPI;
+  const baseUrl = api?.runtime?.getURL?.(MILKWEED_APP_PATH);
+  if (!baseUrl || !api?.tabs) return null;
+
+  const params = [];
+  const cleanGrant = typeof grant === "string" ? grant.trim().toLowerCase() : "";
+  if (cleanGrant && ALLOWED_PERMISSION_GRANTS.has(cleanGrant)) {
+    params.push(`grant=${encodeURIComponent(cleanGrant)}`);
+  }
+  if (typeof returnTabId === "number" && Number.isInteger(returnTabId) && returnTabId >= 0) {
+    params.push(`returnTabId=${returnTabId}`);
+  }
+  const targetUrl = params.length > 0 ? `${baseUrl}?${params.join("&")}` : baseUrl;
+
+  try {
+    const existingTabs = await api.tabs.query({ url: `${baseUrl}*` });
+    const existing = Array.isArray(existingTabs) ? existingTabs[0] : null;
+    if (existing?.id != null) {
+      await api.tabs.update(existing.id, { active: true, url: targetUrl });
+      if (existing.windowId != null && api.windows?.update) {
+        try {
+          await api.windows.update(existing.windowId, { focused: true });
+        } catch (e) {
+          logDiag("serviceWorker.helperFocusWindow", e);
+        }
+      }
+      return existing;
+    }
+  } catch (e) {
+    logDiag("serviceWorker.helperTabQuery", e);
+  }
+
+  return await api.tabs.create({ url: targetUrl });
 }
 
 browserAPI?.action?.onClicked?.addListener(() => {
@@ -219,37 +370,94 @@ async function cancelActiveBackgroundScan() {
 }
 
 browserAPI?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
+  if (message?.type === "OPEN_PERMISSIONS_HELPER") {
+    if (!isTrustedExtensionPageSender(sender) && !isTrustedMonarchContentSender(sender)) {
+      return false;
+    }
+    const runHelper = async () => {
+      await openPermissionsHelperTab({
+        grant: message.grant || null,
+        returnTabId: sender?.tab?.id ?? null,
+      });
+      return { ok: true };
+    };
+    if (typeof globalThis.browser !== "undefined") {
+      return runHelper();
+    }
+    runHelper().then((res) => sendResponse?.(res));
+    return true;
+  }
+
+  if (message?.type === "OPEN_MONARCH_MILKWEED") {
+    if (!isTrustedExtensionPageSender(sender) && !isTrustedMonarchContentSender(sender)) {
+      return false;
+    }
+    const runOpenMonarch = async () => {
+      await openOrFocusMilkweedTab({
+        route: message.route || DEFAULT_MONARCH_MILKWEED_ROUTE,
+        preserveMilkweedRoute: Boolean(message.preserveMilkweedRoute),
+      });
+      return { ok: true };
+    };
+    if (typeof globalThis.browser !== "undefined") {
+      return runOpenMonarch();
+    }
+    runOpenMonarch().then((res) => sendResponse?.(res));
+    return true;
+  }
+
+  if (message?.type === "FOCUS_RETURN_TAB") {
+    if (!isTrustedExtensionPageSender(sender)) {
+      return false;
+    }
+    const runFocus = async () => {
+      const targetTabId = Number(message.tabId);
+      if (Number.isInteger(targetTabId) && targetTabId >= 0 && browserAPI?.tabs?.get) {
+        try {
+          const tab = await browserAPI.tabs.get(targetTabId);
+          if (tab?.id != null) {
+            await focusBrowserTab(browserAPI, tab);
+            return { ok: true };
+          }
+        } catch (e) {
+          logDiag("serviceWorker.focusReturnTab", e);
+        }
+      }
+      await openOrFocusMilkweedTab({ preserveMilkweedRoute: true });
+      return { ok: true };
+    };
+    if (typeof globalThis.browser !== "undefined") {
+      return runFocus();
+    }
+    runFocus().then((res) => sendResponse?.(res));
+    return true;
+  }
+
   if (message?.type === "OPEN_MILKWEED_TAB") {
     if (!isTrustedExtensionPageSender(sender) && !isTrustedMonarchContentSender(sender)) {
       return false;
     }
     const runOpen = async () => {
-      const autoScan = Boolean(message.autoScan);
-      const validViews = new Set(["main", "retailers", "monarch", "settings", "maps"]);
-      const initialView =
-        typeof message.initialView === "string" && validViews.has(message.initialView)
-          ? message.initialView
-          : null;
-      if ((autoScan || initialView) && browserAPI?.storage?.local?.set) {
-        try {
-          const patch = {};
-          if (autoScan) patch.milkweed_pending_autoscan = Date.now();
-          if (initialView) patch.milkweed_pending_view = { view: initialView, ts: Date.now() };
-          await browserAPI.storage.local.set(patch);
-        } catch (e) {
-          logDiag("serviceWorker.pendingAutoScan", e);
-        }
+      if (typeof message.grant === "string" && message.grant.trim()) {
+        await openPermissionsHelperTab({
+          grant: message.grant,
+          returnTabId: sender?.tab?.id ?? null,
+        });
+        return { ok: true };
       }
-      await openOrFocusMilkweedTab();
-      if (autoScan || initialView) {
-        try {
-          browserAPI?.runtime
-            ?.sendMessage?.({ type: "MILKWEED_TRIGGER_AUTOSCAN", initialView })
-            ?.catch?.(() => {});
-        } catch (e) {
-          logDiag("serviceWorker.triggerAutoScan", e);
-        }
-      }
+      const routeByView = {
+        maps: "/transactions?view=milkweed-map",
+        analytics: "/transactions?view=milkweed",
+        retailers: "/settings/referrals",
+        settings: "/settings/referrals",
+        monarch: "/settings/referrals",
+        main: DEFAULT_MONARCH_MILKWEED_ROUTE,
+      };
+      const targetRoute = routeByView[String(message.initialView || "").toLowerCase()] || DEFAULT_MONARCH_MILKWEED_ROUTE;
+      await openOrFocusMilkweedTab({
+        route: targetRoute,
+        preserveMilkweedRoute: !message.initialView,
+      });
       return { ok: true };
     };
     if (typeof globalThis.browser !== "undefined") {

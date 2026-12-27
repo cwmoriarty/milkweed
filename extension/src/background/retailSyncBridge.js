@@ -7,7 +7,7 @@
  */
 
 import { ConnectorRegistry } from "../connectors/registry.js";
-import { MonarchClient } from "../clients/monarchClient.js";
+import { MonarchClient, bumpSharedMonarchMutationEpoch } from "../clients/monarchClient.js";
 import { MatchResult, NormalizedReceipt, Transaction, TransactionUpdate, MatchTier } from "../engine/models.js";
 import { buildSplitsForOrder, findMatchingCategory, formatReceiptNote, inferItemCategory } from "../engine/matcher.js";
 import { mergeReceiptNoteWithExisting, sleepMs } from "../clients/monarchUtils.js";
@@ -15,6 +15,7 @@ import { classifyMonarchError } from "../utils/monarchRecovery.js";
 import { peekUndoEntry, popUndoEntry, pushUndoEntry, replaceTopUndoEntry } from "../utils/undoStack.js";
 import { lookupReconciledOrder, readReconciledOrdersLedger, recordReconciledMatches, removeReconciledTransactions } from "../engine/officialRetailSync.js";
 import { logDiag, redactDiagMessage } from "../utils/diag.js";
+import { ALL_MAP_ORIGINS } from "./transactionMapBridge.js";
 
 const SCAN_CACHE_TTL_MS = 30 * 60 * 1000;
 const RETAILER_CHECK_TIMEOUT_MS = 4500;
@@ -205,7 +206,9 @@ async function listAllConnectorsSnapshot(browserAPI = globalThis.browser || glob
     counts = stored?.retailer_last_scan_counts || {};
     emails = stored?.retailer_account_emails || {};
     labels = stored?.retailer_account_labels || {};
-  } catch (_) {}
+  } catch (e) {
+    logDiag("retailSyncBridge.listAllConnectors", e);
+  }
   return registry.getAll().map((c) => ({
     id: c.id,
     displayName: c.displayName,
@@ -420,11 +423,20 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     const ignoredCount = Array.isArray(stored.ignored_tx_ids) ? stored.ignored_tx_ids.length : 0;
 
     const runtimeStatus = typeof getScanRuntimeStatus === "function" ? getScanRuntimeStatus() : { inProgress: false, verboseLog: [] };
-    const [reconciledOrders, topUndo, retailers, allConnectors] = await Promise.all([
+    const [reconciledOrders, topUndo, retailers, allConnectors, hasMapPermissions] = await Promise.all([
       readReconciledOrdersLedger(browserAPI),
       peekUndoEntry(),
       checkRetailersSnapshot(browserAPI, { runLiveAuthCheck: message?.checkRetailers !== false }),
-      listAllConnectorsSnapshot(),
+      listAllConnectorsSnapshot(browserAPI),
+      (async () => {
+        try {
+          if (typeof browserAPI?.permissions?.contains !== "function") return true;
+          return Boolean(await browserAPI.permissions.contains({ origins: [...ALL_MAP_ORIGINS] }));
+        } catch (e) {
+          logDiag("retailSyncBridge.mapPermCheck", e);
+          return false;
+        }
+      })(),
     ]);
 
     let categories = [];
@@ -480,6 +492,8 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
       verboseLog: Array.isArray(runtimeStatus?.verboseLog) ? runtimeStatus.verboseLog : [],
       monarchConnected,
       monarchRateLimited,
+      hasMapPermissions: Boolean(hasMapPermissions),
+      hasStoredMonarchToken: Boolean(stored.monarch_token),
       settings,
       ignoredCount,
       allConnectors,
@@ -490,6 +504,42 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
       reconciledOrders,
       undoSummary: summarizeUndoEntry(topUndo),
     };
+  }
+
+  if (type === "MONARCH_RS_SET_MANUAL_TOKEN") {
+    const rawToken = typeof message?.token === "string" ? message.token.trim() : "";
+    try {
+      if (rawToken) {
+        await browserAPI?.storage?.local?.set?.({ monarch_token: rawToken });
+      } else {
+        await browserAPI?.storage?.local?.remove?.("monarch_token");
+      }
+      monarchClientPool.clear();
+      bumpSharedMonarchMutationEpoch();
+    } catch (e) {
+      logDiag("retailSyncBridge.setManualToken.store", e);
+      return { ok: false, error: e?.message || "Could not save Monarch token." };
+    }
+
+    try {
+      const monarchClient = await getAuthenticatedMonarchClient(browserAPI, rawToken || null, senderTabId);
+      const cats = (await monarchClient.loadCategoriesList()) || [];
+      return {
+        ok: true,
+        monarchConnected: cats.length > 0,
+        hasStoredMonarchToken: Boolean(rawToken),
+        cleared: !rawToken,
+      };
+    } catch (e) {
+      logDiag("retailSyncBridge.setManualToken.verify", e);
+      return {
+        ok: true,
+        monarchConnected: false,
+        hasStoredMonarchToken: Boolean(rawToken),
+        cleared: !rawToken,
+        error: e?.message || "Token saved, but Monarch rejected authentication.",
+      };
+    }
   }
 
   if (type === "MONARCH_RS_SET_CONNECTOR_ENABLED") {

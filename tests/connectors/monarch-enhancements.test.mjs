@@ -36,11 +36,6 @@ import {
 } from "../../extension/src/utils/monarchEnhancementsLogic.js";
 import { Transaction, NormalizedReceipt, MatchResult } from "../../extension/src/engine/models.js";
 import { findClosestCandidates } from "../../extension/src/engine/matcher.js";
-import {
-  explainSyncFailureReason,
-  createReasonTooltipTrigger,
-} from "../../extension/src/popup/reasonTooltip.js";
-import { broadcastMonarchPrefMessage } from "../../extension/src/popup/helpers.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_DIR = path.resolve(__dirname, "../../extension");
@@ -555,15 +550,17 @@ test("1, 3, and 5 year rolling comparison windows, chunked yearly queries, Spend
   assert.ok(xTicks3Y.length > 0 && xTicks3Y.length <= 6);
   assert.match(xTicks3Y[0].label, /^[A-Z][a-z]{2} '\d{2}$/);
 
-  // Verify Settings toggles in popup.html and popup.js
-  const popupHtml = fs.readFileSync(path.join(EXT_DIR, "src/popup/popup.html"), "utf8");
-  const popupJs = fs.readFileSync(path.join(EXT_DIR, "src/popup/popup.js"), "utf8");
-  assert.match(popupHtml, /id="kill-goldi-toggle"/);
-  assert.match(popupHtml, /Kill Goldi/);
-  assert.match(popupHtml, /id="evs-chart-toggle"/);
-  assert.match(popupHtml, /Earning versus Spending chart/);
-  assert.match(popupJs, /kill_goldi/);
-  assert.match(popupJs, /enable_evs_chart/);
+  // Verify Settings toggles live in Monarch Settings (monarchEnhancements.js) with no duplicate Open Full Tab link
+  const enhSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchEnhancements.js"), "utf8");
+  assert.match(enhSrc, /id:\s*"mw-cfg-kill-goldi"/);
+  assert.match(enhSrc, /Kill Goldi \(disable AI\)/);
+  assert.match(enhSrc, /id:\s*"mw-cfg-evs-chart"/);
+  assert.match(enhSrc, /Earning vs Spending chart/);
+  assert.match(enhSrc, /mw-cfg-allow-maps/);
+  assert.match(enhSrc, /mw-cfg-manual-token/);
+  assert.doesNotMatch(enhSrc, /Open Full Tab/);
+  assert.match(enhSrc, /kill_goldi/);
+  assert.match(enhSrc, /enable_evs_chart/);
 });
 
 test("computeNiceSymmetricYAxisTicks centers 5 symmetric ticks on $0 for mirror-image Cash Flow", () => {
@@ -726,63 +723,16 @@ test("findClosestCandidates populates diagnostic failureDetails for near-matches
   assert.match(orphanById.get("tx-far-amt").failureDetails, /could not be solved as a 2–4 shipment split/);
 });
 
-test("reasonTooltip explains sync errors and builds accessible trigger buttons without innerHTML", () => {
-  const tipSrc = fs.readFileSync(path.join(EXT_DIR, "src/popup/reasonTooltip.js"), "utf8");
-  assert.doesNotMatch(tipSrc, /\.innerHTML\b/);
-  assert.doesNotMatch(tipSrc, /insertAdjacentHTML\b/);
-
-  assert.match(explainSyncFailureReason(new Error("HTTP 429 Too Many Requests"), "111-222"), /Order #111-222.*rate-limited/s);
-  assert.match(explainSyncFailureReason(new Error("401 Unauthorized")), /rejected authentication/);
-  assert.match(explainSyncFailureReason(new Error("Invalid split amounts")), /itemized transaction split/);
-
-  const prevDoc = globalThis.document;
-  try {
-    globalThis.document = {
-      createElement(tag) {
-        const attrs = new Map();
-        const children = [];
-        return {
-          tagName: tag.toUpperCase(),
-          type: "",
-          className: "",
-          dataset: {},
-          textContent: "",
-          children,
-          setAttribute(k, v) {
-            attrs.set(k, String(v));
-          },
-          getAttribute(k) {
-            return attrs.has(k) ? attrs.get(k) : null;
-          },
-          append(...nodes) {
-            children.push(...nodes);
-          },
-        };
-      },
-    };
-
-    const btn = createReasonTooltipTrigger({
-      label: "Failed",
-      className: "type-tag failed",
-      tooltipTitle: "Sync to Monarch failed",
-      tooltipBody: "HTTP 429 rate limit",
-      ariaLabel: "Failed: why sync failed",
-    });
-
-    assert.equal(btn.tagName, "BUTTON");
-    assert.equal(btn.type, "button");
-    assert.equal(btn.className, "type-tag failed has-reason-tooltip");
-    assert.equal(btn.dataset.tooltipTitle, "Sync to Monarch failed");
-    assert.equal(btn.dataset.tooltipBody, "HTTP 429 rate limit");
-    assert.equal(btn.getAttribute("aria-expanded"), "false");
-    assert.equal(btn.getAttribute("aria-label"), "Failed: why sync failed");
-    assert.equal(btn.children.length, 2);
-    assert.equal(btn.children[0].textContent, "Failed");
-    assert.equal(btn.children[1].textContent, "?");
-    assert.equal(btn.children[1].getAttribute("aria-hidden"), "true");
-  } finally {
-    globalThis.document = prevDoc;
-  }
+test("retailSyncBridge explains sync errors clearly without innerHTML", () => {
+  const bridgeSrc = fs.readFileSync(path.join(EXT_DIR, "src/background/retailSyncBridge.js"), "utf8");
+  assert.doesNotMatch(bridgeSrc, /\.innerHTML\b/);
+  assert.doesNotMatch(bridgeSrc, /insertAdjacentHTML\b/);
+  const fnMatch = bridgeSrc.match(/function formatSyncFailureReason\(err, orderId = ""\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(fnMatch, "retailSyncBridge must define formatSyncFailureReason");
+  const explain = vm.runInNewContext(`(${fnMatch[0]})`);
+  assert.match(explain(new Error("HTTP 429 Too Many Requests"), "111-222"), /Order #111-222.*rate-limited/s);
+  assert.match(explain(new Error("401 Unauthorized")), /rejected authentication/);
+  assert.match(explain(new Error("Invalid split amounts")), /itemized split/);
 });
 
 test("single in-place orange Spending graph subtracts net refund days and supports full-dashboard expand, zoom, and pan", () => {
@@ -2139,33 +2089,10 @@ test("monarchInjector bridges kill_goldi at document_start and accepts full-tab 
 
 test("Kill Goldi sweeps all AI DOM surfaces (story-assistant portals, sparkle buttons, shell rail, cmdk handoff & placeholder, /assistant-arena), syncs on tab focus, and restores cleanly on toggle-off", async () => {
   const enhSrc = fs.readFileSync(path.join(EXT_DIR, "src/content/monarchEnhancements.js"), "utf8");
-  const popupSrc = fs.readFileSync(path.join(EXT_DIR, "src/popup/popup.js"), "utf8");
 
-  // Verify popup.js invokes broadcastMonarchPrefMessage with MILKWEED_SET_KILL_GOLDI and sends to open Monarch tabs
-  assert.match(popupSrc, /broadcastMonarchPrefMessage/);
-  assert.match(popupSrc, /MILKWEED_SET_KILL_GOLDI/);
-  const sentTabMessages = [];
-  let queriedUrls = null;
-  await broadcastMonarchPrefMessage(
-    {
-      tabs: {
-        async query(q) {
-          queriedUrls = q.url;
-          return [{ id: 101 }, { id: 102 }];
-        },
-        async sendMessage(tabId, msg) {
-          sentTabMessages.push({ tabId, msg });
-        },
-      },
-    },
-    { type: "MILKWEED_SET_KILL_GOLDI", killGoldi: true }
-  );
-  assert.deepEqual(queriedUrls, ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"]);
-  assert.equal(sentTabMessages.length, 2);
-  assert.deepEqual(sentTabMessages[0], {
-    tabId: 101,
-    msg: { type: "MILKWEED_SET_KILL_GOLDI", killGoldi: true },
-  });
+  // Verify monarchEnhancements.js persists kill_goldi to storage and handles MILKWEED_SET_KILL_GOLDI messages
+  assert.match(enhSrc, /extPayload\.kill_goldi = prefs\.killGoldi/);
+  assert.match(enhSrc, /MILKWEED_SET_KILL_GOLDI/);
 
   // Verify comprehensive CSS selectors exist in monarchEnhancements.js
   assert.match(enhSrc, /\[data-story-assistant\]/);

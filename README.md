@@ -34,7 +34,7 @@ Convert obscure ( `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` ) Monarch tr
 2. Milkweed never reads passwords or card numbers.
 3. We wrote the extension in plain, unminified JavaScript. You can read the exact files running in your browser.
 4. Ask-first permissions and 1-Click Undo. Every scan shows a preview table before anything changes, and **Undo last sync** reverts any changes.
-5. All five retailers can be toggled individually in **Retailers**, and optional street map tiles / OpenStreetMap lookup stay off until you turn them on in **Settings**.
+5. All five retailers can be toggled individually in **Settings** inside Monarch, and optional street map tiles / OpenStreetMap lookup stay off until you turn them on.
 
 ---
 
@@ -46,7 +46,7 @@ Convert obscure ( `AMZN Mktp US -$58.45` or `Target T-1234 -$42.18` ) Monarch tr
 * **Mozilla Firefox**: Install directly from **[Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/milkweed/)**.
 
 ### 2: Sign In to Monarch
-Make sure you sign in to [Monarch Money](https://app.monarch.com/) and [Amazon](https://www.amazon.com/) in normal browser tabs. *(Manage Target, Shop Pay, Walmart, or Costco anytime in **Retailers** inside Milkweed.)*
+Make sure you sign in to [Monarch Money](https://app.monarch.com/) and [Amazon](https://www.amazon.com/) in normal browser tabs. *(Manage Target, Shop Pay, Walmart, or Costco anytime in **Settings** inside Milkweed.)*
 
 <p>
   <picture>
@@ -57,9 +57,9 @@ Make sure you sign in to [Monarch Money](https://app.monarch.com/) and [Amazon](
 </p>
 
 ### 3: Open Milkweed's Preview and Apply
-1. Click the **Milkweed** icon in your browser toolbar.
+1. Click the **Milkweed** icon in your browser toolbar to open Milkweed inside Monarch Money.
 2. Click **Scan receipts** to see which bank charges matched your recent orders.
 3. Click any row to expand the items inside that order. Pick a different category if you want, and Milkweed remembers it next time.
-4. Click **Apply matches** to update Monarch. Changed your mind? Click **Undo last sync** at the bottom of the window to put everything right back.
+4. Click **Apply matches** to update Monarch. Changed your mind? Click **Undo last sync** to put everything right back.
 
 Testing? Read [`dogfood.md`](dogfood.md) for a step-by-step tester walkthrough.

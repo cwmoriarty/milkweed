@@ -25,7 +25,6 @@ import { MonarchClient } from "../../extension/src/clients/monarchClient.js";
 import { computeMinimalSearchRoots, mergeReceiptNoteWithExisting } from "../../extension/src/clients/monarchUtils.js";
 import { AmazonClient } from "../../extension/src/clients/amazonClient.js";
 import { parseLightweightHtml } from "../../extension/src/utils/htmlParser.js";
-import { computeQuickActionStores } from "../../extension/src/utils/quickActions.js";
 import { runReconciliationScan } from "../../extension/src/engine/scanPipeline.js";
 import { pushUndoEntry, peekUndoEntry, popUndoEntry } from "../../extension/src/utils/undoStack.js";
 import { logDiag } from "../../extension/src/utils/diag.js";
@@ -158,15 +157,15 @@ test("#7/#9 (findings 6, 8): one shared pipeline; signed-in status comes from sc
   const sw = readSrc("background/serviceWorker.js");
   assert.match(sw, /runReconciliationScan\(/);
   assert.doesNotMatch(sw, /checkAuthStatus/);
-  assert.match(readSrc("popup/popup.js"), /runReconciliationScan\(/);
+  assert.match(readSrc("background/retailSyncBridge.js"), /runBackgroundScan\(/);
   assert.doesNotMatch(readSrc("popup/popup.js"), /matchSplitShipments\(/);
 });
 
-test("#8 (finding 7): popup reuses a fresh cached badge count unless forced", () => {
-  const popupJs = readSrc("popup/popup.js");
-  assert.match(popupJs, /BADGE_CACHE_MAX_AGE_MS/);
-  assert.match(popupJs, /async function refreshPinBadgeCount\(\{ force = false \} = \{\}\)/);
-  assert.match(popupJs, /refreshPinBadgeCount\(\{ force: true \}\)/);
+test("#8 (finding 7): service worker restores cached badge state and UI lives consolidated inside Monarch", () => {
+  const sw = readSrc("background/serviceWorker.js");
+  assert.match(sw, /restoreBadgeFromStorage/);
+  assert.match(sw, /last_badge_state/);
+  assert.doesNotMatch(readSrc("popup/popup.js"), /runReconciliationScan/);
 });
 
 test("#10 (finding 9): cancellation aborts the pipeline, registry, and Monarch pagination", async () => {
@@ -240,16 +239,27 @@ test("#13 (finding 12): unmatched list reports how many charges were left out", 
   const res = findClosestCandidates([], txs, new Set(), new Set(), {}, 2);
   assert.equal(res.orphanCharges.length, 2);
   assert.equal(res.truncatedCount, 3);
-  assert.match(readSrc("popup/popup.js"), /of \$\{currentOrphanCharges\.length \+ currentOrphanTruncated\} shown/);
+  assert.match(readSrc("content/monarchRetailSyncPage.js"), /orphanCharges/);
 });
 
-test("#14 (finding 13): monarchClient and popup are split into focused modules", () => {
+test("#14 (finding 13): monarchClient is modular and duplicate standalone popup UI is consolidated into Monarch", () => {
   assert.ok(fs.existsSync(path.join(SRC, "clients/monarchQueries.js")));
   assert.ok(fs.existsSync(path.join(SRC, "clients/monarchUtils.js")));
-  assert.ok(fs.existsSync(path.join(SRC, "popup/helpers.js")));
   assert.ok(fs.existsSync(path.join(SRC, "engine/scanPipeline.js")));
+  assert.ok(fs.existsSync(path.join(SRC, "background/retailSyncBridge.js")));
   assert.ok(readSrc("clients/monarchClient.js").split("\n").length < 1200);
-  assert.ok(readSrc("popup/popup.js").split("\n").length < 1800);
+  assert.ok(readSrc("popup/popup.js").split("\n").length < 450, "popup.js should stay a minimal permission helper");
+  for (const removed of [
+    "popup/helpers.js",
+    "popup/tableRenderer.js",
+    "popup/syncActions.js",
+    "popup/reasonTooltip.js",
+    "popup/scanLogPanel.js",
+    "popup/mapsView.js",
+    "utils/quickActions.js",
+  ]) {
+    assert.equal(fs.existsSync(path.join(SRC, removed)), false, `Duplicate standalone UI file ${removed} must be deleted`);
+  }
 });
 
 test("#15 (finding 14): caught errors are recorded to error_log instead of swallowed", async () => {

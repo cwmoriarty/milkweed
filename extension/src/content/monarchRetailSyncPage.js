@@ -2670,14 +2670,10 @@
     const retailersBtn = document.createElement("button");
     retailersBtn.type = "button";
     retailersBtn.className = "mw-rs-btn mw-rs-btn-xs";
-    retailersBtn.textContent = "Retailers ↗";
-    retailersBtn.setAttribute("aria-label", "Retailers ↗ settings in Milkweed");
+    retailersBtn.textContent = "Retailers";
+    retailersBtn.setAttribute("aria-label", "Retailers settings in Milkweed");
     retailersBtn.addEventListener("click", () => {
-      sendRuntimeMessage({
-        type: "OPEN_MILKWEED_TAB",
-        autoScan: false,
-        initialView: "retailers",
-      });
+      navigateSpa("/settings/referrals");
     });
     strip.appendChild(retailersBtn);
 

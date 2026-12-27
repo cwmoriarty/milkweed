@@ -8,7 +8,6 @@ import { fileURLToPath } from "node:url";
 import { CostcoConnector } from "../../extension/src/connectors/costcoConnector.js";
 import { TargetConnector } from "../../extension/src/connectors/targetConnector.js";
 import { WalmartConnector } from "../../extension/src/connectors/walmartConnector.js";
-import { filterScanLogLines, createScanLogPanel } from "../../extension/src/popup/scanLogPanel.js";
 import { runBackgroundScan } from "../../extension/src/background/serviceWorker.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -359,111 +358,11 @@ test("ServiceWorker retains >60 scan log lines end-to-end without slicing", asyn
   assert.ok(finalState.verboseLog.length > 60, `Expected >60 log lines preserved, got ${finalState.verboseLog.length}`);
   assert.match(finalState.verboseLog[0], /^\[0\.0s\] Background scan started/, "Line 0 must never be sliced away");
 
-  // Verify the code itself has zero slice(-60) truncations anywhere in serviceWorker.js or popup.js
+  // Verify the code itself has zero slice(-60) truncations in serviceWorker.js or monarchRetailSyncPage.js
   const swSrc = fs.readFileSync(path.join(EXT_SRC_DIR, "background/serviceWorker.js"), "utf8");
-  const popupSrc = fs.readFileSync(path.join(EXT_SRC_DIR, "popup/popup.js"), "utf8");
+  const rsSrc = fs.readFileSync(path.join(EXT_SRC_DIR, "content/monarchRetailSyncPage.js"), "utf8");
   assert.doesNotMatch(swSrc, /slice\(-60\)/, "serviceWorker.js must retain full verboseLog without .slice(-60)");
-  assert.doesNotMatch(popupSrc, /slice\(-60\)/, "popup.js must retain full verboseLog without .slice(-60)");
-});
-
-test("scanLogPanel: filters by category pills & search tokens, toggles Copy all, and copies filtered text", async () => {
-  const sampleLines = [
-    "[0.0s] Background scan started (lookback: 1825d, tolerance: ±$0.01).",
-    "[0.1s] Amazon: starting receipt fetch (1825d lookback)...",
-    "[1.2s] Target (online): 40 receipt(s) from /post_orders/v1/orders/history (3 page(s), empty_page).",
-    "[2.4s] Walmart: skipped 2 order(s) without a readable date.",
-    "[3.5s] Monarch: fetched 120 transaction(s) in window.",
-    "[4.0s] Result: 5 direct, 0 split, 0 tip, 0 refund, 1 near-match, 2 unmatched.",
-  ];
-
-  assert.equal(filterScanLogLines(sampleLines, { category: "all", query: "" }).length, 6);
-  assert.equal(filterScanLogLines(sampleLines, { category: "retailers" }).length, 3);
-  assert.equal(filterScanLogLines(sampleLines, { category: "monarch" }).length, 2);
-  assert.deepEqual(
-    filterScanLogLines(sampleLines, { category: "issues" }),
-    ["[2.4s] Walmart: skipped 2 order(s) without a readable date."]
-  );
-  assert.deepEqual(
-    filterScanLogLines(sampleLines, { category: "all", query: "target empty" }),
-    ["[1.2s] Target (online): 40 receipt(s) from /post_orders/v1/orders/history (3 page(s), empty_page)."]
-  );
-
-  // Build minimal mock DOM to verify UI controller wiring
-  const mkEl = (tag, attrs = {}) => {
-    const listeners = new Map();
-    const el = {
-      tagName: tag.toUpperCase(),
-      attributes: { ...attrs },
-      children: [],
-      hidden: false,
-      value: "",
-      textContent: "",
-      tabIndex: 0,
-      scrollTop: 0,
-      scrollHeight: 100,
-      getAttribute(k) { return this.attributes[k] ?? null; },
-      setAttribute(k, v) { this.attributes[k] = String(v); },
-      addEventListener(evt, fn) {
-        if (!listeners.has(evt)) listeners.set(evt, []);
-        listeners.get(evt).push(fn);
-      },
-      dispatch(evt, eventObj = {}) {
-        for (const fn of listeners.get(evt) || []) fn(eventObj);
-      },
-      querySelectorAll() { return []; },
-      focus() {},
-    };
-    return el;
-  };
-
-  const chipAll = mkEl("button", { "data-log-filter": "all", "aria-pressed": "true" });
-  const chipIssues = mkEl("button", { "data-log-filter": "issues", "aria-pressed": "false" });
-  const filterGroupEl = mkEl("div");
-  filterGroupEl.querySelectorAll = (sel) => (sel.includes("data-log-filter") ? [chipAll, chipIssues] : [chipAll, chipIssues]);
-  const filterInputEl = mkEl("input");
-  const countEl = mkEl("span");
-  const logEl = mkEl("pre");
-  const wrapEl = mkEl("div");
-  const copyAllBtn = mkEl("button");
-  copyAllBtn.hidden = true;
-  const statusEl = mkEl("span");
-
-  const copiedCalls = [];
-  const panel = createScanLogPanel({
-    wrapEl,
-    logEl,
-    toolbarEl: filterGroupEl,
-    filterInputEl,
-    filterGroupEl,
-    countEl,
-    copyAllBtn,
-    statusEl,
-    copyFn: async (_btn, text, label) => copiedCalls.push({ text, label }),
-  });
-
-  panel.setLines(sampleLines);
-  assert.equal(countEl.textContent, "6 lines");
-  assert.equal(copyAllBtn.hidden, true);
-  assert.equal(panel.getCopyText().split("\n").length, 6);
-
-  // Activate Issues filter pill
-  chipIssues.dispatch("click");
-  assert.equal(chipIssues.getAttribute("aria-pressed"), "true");
-  assert.equal(chipAll.getAttribute("aria-pressed"), "false");
-  assert.equal(countEl.textContent, "1 / 6");
-  assert.equal(copyAllBtn.hidden, false, "Copy all button must appear when log is filtered");
-  assert.equal(panel.getCopyText(), "[2.4s] Walmart: skipped 2 order(s) without a readable date.");
-
-  // Copy all grabs all 6 lines even while filtered
-  await copyAllBtn.dispatch("click");
-  assert.equal(copiedCalls.length, 1);
-  assert.equal(copiedCalls[0].text.split("\n").length, 6);
-
-  // Search query narrows further to empty state
-  filterInputEl.value = "nonexistent-token";
-  filterInputEl.dispatch("input");
-  assert.equal(logEl.textContent, "No matching lines.");
-  assert.equal(countEl.textContent, "0 / 6");
+  assert.doesNotMatch(rsSrc, /slice\(-60\)/, "monarchRetailSyncPage.js must retain full verboseLog without .slice(-60)");
 });
 
 test("monarchRetailSyncPage includes modern filter chips, search input, Copy text, and Copy all controls", () => {

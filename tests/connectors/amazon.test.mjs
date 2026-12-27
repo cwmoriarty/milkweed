@@ -25,7 +25,6 @@ import { MonarchClient } from "../../extension/src/clients/monarchClient.js";
 import { computeMinimalSearchRoots, mergeReceiptNoteWithExisting } from "../../extension/src/clients/monarchUtils.js";
 import { AmazonClient } from "../../extension/src/clients/amazonClient.js";
 import { parseLightweightHtml } from "../../extension/src/utils/htmlParser.js";
-import { computeQuickActionStores } from "../../extension/src/utils/quickActions.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(__dirname, "../fixtures");

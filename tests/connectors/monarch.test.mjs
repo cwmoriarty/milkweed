@@ -25,7 +25,6 @@ import { MonarchClient } from "../../extension/src/clients/monarchClient.js";
 import { computeMinimalSearchRoots, mergeReceiptNoteWithExisting } from "../../extension/src/clients/monarchUtils.js";
 import { AmazonClient } from "../../extension/src/clients/amazonClient.js";
 import { parseLightweightHtml } from "../../extension/src/utils/htmlParser.js";
-import { computeQuickActionStores } from "../../extension/src/utils/quickActions.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(__dirname, "../fixtures");
@@ -483,10 +482,10 @@ test("MonarchClient & monarchRecovery: auto-injects monarchTokenSync.js, formats
   assert.equal(loginRes.focusedLoginTab, true);
   assert.deepEqual(focusedTabs, [{ id: 92, opts: { active: true } }]);
 
-  // 5. popup.html keeps #status-message and #status-action-btn as sibling buttons inside #status-row (no nested buttons)
-  const popupHtml = fs.readFileSync(path.resolve(__dirname, "../../extension/src/popup/popup.html"), "utf8");
+  // 5. monarchRecovery.js and monarchRetailSyncPage.js avoid innerHTML for recovery banners
+  const rsPageSrc = fs.readFileSync(path.resolve(__dirname, "../../extension/src/content/monarchRetailSyncPage.js"), "utf8");
   const recoverySrc = fs.readFileSync(path.resolve(__dirname, "../../extension/src/utils/monarchRecovery.js"), "utf8");
-  assert.match(popupHtml, /<div id="status-row" class="status-row">[\s\S]*?<button id="status-message"[\s\S]*?<\/button>\s*<button id="status-action-btn"[^>]*><\/button>\s*<\/div>/);
+  assert.doesNotMatch(rsPageSrc, /\.innerHTML\s*=/);
   assert.doesNotMatch(recoverySrc, /\.innerHTML\b/);
 
   // 6. createStatusBannerController: one-click Reconnect & retry flips status pill and runs retryFn

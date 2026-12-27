@@ -2787,7 +2787,7 @@
       tilesBtn.textContent = "Enable map tiles ↗";
       tilesBtn.title = "Allow Milkweed to load street map tiles from ArcGIS / OpenStreetMap.";
       tilesBtn.addEventListener("click", () => {
-        sendMapMessage({ type: "OPEN_MILKWEED_TAB", autoScan: false, initialView: "settings" });
+        sendMapMessage({ type: "OPEN_PERMISSIONS_HELPER", grant: "maps" });
       });
       toolbar.appendChild(tilesBtn);
     }
@@ -2814,7 +2814,7 @@
       } else {
         locBtn.textContent = "Enable OSM Search ↗";
         locBtn.addEventListener("click", () => {
-          sendMapMessage({ type: "OPEN_MILKWEED_TAB", autoScan: false, initialView: "settings" });
+          sendMapMessage({ type: "OPEN_PERMISSIONS_HELPER", grant: "maps" });
         });
       }
       toolbar.appendChild(locBtn);
@@ -3698,6 +3698,15 @@
       }
     }
     return false;
+  });
+
+  browserAPI?.storage?.onChanged?.addListener?.((changes, area) => {
+    if (area && area !== "local") return;
+    if (changes?.milkweed_permissions_updated_at !== undefined && isOnMapRoute()) {
+      state.tiles.clear();
+      state.anyTileLoaded = false;
+      loadTransactionsForMap({ forceRefresh: false });
+    }
   });
 
   if (typeof MutationObserver === "function") {

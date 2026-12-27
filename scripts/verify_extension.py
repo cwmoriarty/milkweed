@@ -92,32 +92,32 @@ def verify():
             else:
                 errors.append(f"Content script file not found: {js_rel}")
 
-    # 5. Check Action & App Page (full-tab via action.onClicked or default_popup)
+    # 5. Check Action & Helper Page (toolbar opens Milkweed inside Monarch; options_ui hosts permission helper)
     action = manifest.get("action", {})
     if not action:
         errors.append("Missing action definition in manifest.json")
     popup_rel = action.get("default_popup") or "src/popup/popup.html"
     popup_full = os.path.join(EXTENSION_DIR, popup_rel)
     if os.path.isfile(popup_full):
-        mode = "default_popup" if action.get("default_popup") else "full-tab (action.onClicked)"
-        print(f"✓ App HTML ({mode}): {popup_rel}")
+        mode = "default_popup" if action.get("default_popup") else "Monarch launcher + permissions helper (action.onClicked)"
+        print(f"✓ Helper HTML ({mode}): {popup_rel}")
         # Check referenced CSS and JS
         with open(popup_full, "r", encoding="utf-8") as f:
             content = f.read()
         if 'popup.css' in content:
             css_full = os.path.join(os.path.dirname(popup_full), "popup.css")
             if os.path.isfile(css_full):
-                print("  ✓ App stylesheet (popup.css) verified")
+                print("  ✓ Helper stylesheet (popup.css) verified")
             else:
                 errors.append("popup.css referenced in popup.html but not found")
         if 'popup.js' in content:
             js_full = os.path.join(os.path.dirname(popup_full), "popup.js")
             if os.path.isfile(js_full):
-                print("  ✓ App controller (popup.js) verified")
+                print("  ✓ Helper controller (popup.js) verified")
             else:
                 errors.append("popup.js referenced in popup.html but not found")
     else:
-        errors.append(f"App HTML not found: {popup_rel}")
+        errors.append(f"Helper HTML not found: {popup_rel}")
     if not action.get("default_popup") and sw_rel:
         sw_full = os.path.join(EXTENSION_DIR, sw_rel)
         if os.path.isfile(sw_full):
@@ -217,10 +217,10 @@ def verify():
     print("1. Open Chrome, Brave, Edge, or Arc to: chrome://extensions/")
     print("2. Enable 'Developer mode' (top right toggle).")
     print(f"3. Click 'Load unpacked' and choose this directory:\n   {EXTENSION_DIR}")
-    print("4. Click the Milkweed extension icon in your toolbar.")
+    print("4. Click the Milkweed extension icon in your toolbar (opens Milkweed inside Monarch Money).")
     print("5. Verify:")
-    print("   • Amazon and Monarch status indicators show green.")
-    print("   • Click 'Scan orders' to preview your matched purchases.")
+    print("   • Milkweed opens on Monarch Retail Sync with your retailer status strip.")
+    print("   • Click 'Scan receipts' to preview your matched purchases.")
     print("   • Try 'Itemized splits' to split a multi-item order in Monarch.")
     print("   • Test 'Undo last sync' to verify instant rollback.")
     print("=" * 60)
