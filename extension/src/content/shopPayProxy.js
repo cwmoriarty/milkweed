@@ -116,6 +116,7 @@
           status: resp.status,
           origin: globalThis.location.origin,
           url: resp.url || parsedUrl.href,
+          retryAfter: resp.headers?.get?.("retry-after") || null,
           text,
         };
       } catch (err) {

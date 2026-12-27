@@ -11,12 +11,22 @@ import { MatchTier, MatchResult, TransactionUpdate } from "./models.js";
 import { mapItemToCategory } from "./categoryMapper.js";
 
 const PLATFORM_KEYWORDS = {
-  amazon: ["amazon", "amzn", "amz*", "prime", "kindle", "audible", "whole foods", "amazon fresh", "aws"],
+  amazon: ["amazon", "amzn", "amz*", "prime video", "prime member", "kindle", "audible", "whole foods", "amazon fresh", "aws"],
   target: ["target", "tgt", "shipt"],
   walmart: ["walmart", "wal-mart", "wm supercenter"],
   costco: ["costco"],
   shop_app: ["shop pay", "shopify", "shop.com", "shop.app", "sp *"],
 };
+
+function matchesKeywordToken(text, kw) {
+  if (!kw) return false;
+  if (kw === "sp *") return /(?:^|[\s\-_/])sp\s*\*/i.test(text);
+  if (kw.length <= 4) {
+    const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:[^a-z0-9]|$)`, "i").test(text);
+  }
+  return text.includes(kw);
+}
 
 export function formatReceiptNote(order, items = [], shipmentNum = null, totalShipments = null, extraHeader = null) {
   const parts = [];
@@ -44,16 +54,25 @@ export function formatReceiptNote(order, items = [], shipmentNum = null, totalSh
     parts.push(`(Gift card / rewards applied: -$${order.giftCardAmount.toFixed(2)})`);
   }
 
+  const orderIdStr = String(order.orderId || "").trim().replace(/^#/, "");
+  const urlHasOrderId = Boolean(order.orderUrl && orderIdStr && order.orderUrl.includes(orderIdStr));
   if (order.orderUrl) {
     parts.push("");
+    if (orderIdStr && !urlHasOrderId) {
+      parts.push(`Order #${orderIdStr}`);
+    }
     parts.push(order.orderUrl);
+  } else if (orderIdStr) {
+    parts.push("");
+    parts.push(`Order #${orderIdStr}`);
   }
   return parts.join("\n");
 }
 
 const MERCHANT_STOPWORDS = new Set([
   "the", "our", "new", "and", "for", "all", "pro", "inc", "llc",
-  "shop", "store", "usa", "online", "order", "retail",
+  "shop", "store", "usa", "online", "order", "retail", "whole", "market",
+  "home", "best", "plus", "good", "super", "fresh", "direct",
 ]);
 
 const GENERIC_SHOP_NAMES = new Set(["shop pay", "shopify", "shop", "shop.com", "shop.app"]);
@@ -116,21 +135,21 @@ export function isMerchantCompatible(tx, order) {
   if (merchantName) {
     brandKeywords.add(merchantName);
     const words = merchantName.split(/[^a-z0-9]+/).filter(Boolean);
-    const firstSignificant = words.find(w => w.length >= 3 && !MERCHANT_STOPWORDS.has(w));
+    const firstSignificant = words.find(w => w.length >= 4 && !MERCHANT_STOPWORDS.has(w));
     if (firstSignificant) brandKeywords.add(firstSignificant);
   }
 
   for (const kw of brandKeywords) {
-    if (txText.includes(kw)) return true;
+    if (matchesKeywordToken(txText, kw)) return true;
   }
 
   // For Shopify/Shop Pay orders with a specific brand name, do not cross-match an
-  // explicit different Shopify merchant descriptor like "SP * OTHERBRAND" via generic "sp *".
+  // explicit different Shopify merchant descriptor like "SP * OTHERBRAND" or "SHOP PAY * OTHERBRAND".
   if (platform === "shop_app" && merchantName && !GENERIC_SHOP_NAMES.has(merchantName)) {
-    const spMatch = txText.match(/\bsp\s*\*\s*([a-z0-9][a-z0-9\s.&'-]{2,})/i);
+    const spMatch = txText.match(/\b(?:sp|shop\s*pay|shopify)\s*\*\s*([a-z0-9][a-z0-9\s.&'-]{2,})/i);
     if (spMatch) {
       const descriptorBrand = spMatch[1].trim();
-      const matchesBrand = Array.from(brandKeywords).some(kw => descriptorBrand.includes(kw));
+      const matchesBrand = Array.from(brandKeywords).some(kw => matchesKeywordToken(descriptorBrand, kw));
       if (!matchesBrand) return false;
     }
   }
@@ -138,7 +157,7 @@ export function isMerchantCompatible(tx, order) {
   const platformKeywords = platform && PLATFORM_KEYWORDS[platform] ? PLATFORM_KEYWORDS[platform] : [];
   if (brandKeywords.size === 0 && platformKeywords.length === 0) return true;
   for (const kw of platformKeywords) {
-    if (txText.includes(kw)) return true;
+    if (matchesKeywordToken(txText, kw)) return true;
   }
   return false;
 }
@@ -157,21 +176,51 @@ export function isCardCompatible(tx, order, overrideLast4 = null) {
   return cardDigits.includes(String(orderLast4));
 }
 
-export function inferItemCategory(item, learnedRules = {}) {
-  if (!item) return "Shopping";
+export function inferItemCategory(item, learnedRules = {}, merchantName = "") {
+  if (!item) return mapItemToCategory("", learnedRules, merchantName);
   const title = item.name || item.title || "";
   if (learnedRules && title && learnedRules[title.toLowerCase()]) {
     return learnedRules[title.toLowerCase()];
   }
   if (item.inferredCategory) {
-    const mapped = mapItemToCategory(item.inferredCategory, learnedRules);
+    const mapped = mapItemToCategory(item.inferredCategory, learnedRules, merchantName);
     return mapped !== "Shopping" ? mapped : item.inferredCategory;
   }
-  return mapItemToCategory(title, learnedRules);
+  return mapItemToCategory(title, learnedRules, merchantName);
 }
 
+function pickPrimaryOrderItem(order) {
+  const items = Array.isArray(order?.items) ? order.items : [];
+  if (items.length === 0) return null;
+  let best = items[0];
+  let bestPrice = Number(best?.totalPrice ?? best?.unitPrice ?? best?.price ?? -1);
+  for (const it of items.slice(1)) {
+    const p = Number(it?.totalPrice ?? it?.unitPrice ?? it?.price ?? -1);
+    if (Number.isFinite(p) && p > bestPrice) {
+      bestPrice = p;
+      best = it;
+    }
+  }
+  return best;
+}
+
+const MATCHER_CATEGORY_ALIASES = Object.freeze({
+  "pet food & supplies": ["pets", "pet care", "pet supplies", "pet food"],
+  "healthcare & medical": ["medical", "health", "healthcare", "pharmacy", "doctor"],
+  "kids & baby": ["child care", "baby", "kids", "children", "family"],
+  "auto maintenance": ["auto & transport", "auto", "car maintenance", "automotive"],
+  "gas": ["gas & fuel", "gas", "fuel", "auto & transport"],
+  "home supplies": ["home", "household", "home improvement"],
+  "personal care": ["personal", "beauty", "health & wellness"],
+  "books": ["books & media", "education", "entertainment"],
+  "subscriptions": ["streaming", "entertainment", "software"],
+  "office supplies": ["office", "business", "electronics & software"],
+  "electronics & software": ["electronics", "technology", "software"],
+  "clothing": ["clothing & accessories", "apparel"],
+});
+
 /**
- * Find the best matching category object from Monarch's categories list by exact or prefix match.
+ * Find the best matching category object from Monarch's categories list by exact, alias, or word-boundary prefix match.
  */
 export function findMatchingCategory(availableCategories = [], preferredNameOrId = "", fallbackCategoryId = null) {
   if (!Array.isArray(availableCategories) || availableCategories.length === 0) {
@@ -184,9 +233,20 @@ export function findMatchingCategory(availableCategories = [], preferredNameOrId
     );
     if (byExact) return byExact;
 
+    const aliases = MATCHER_CATEGORY_ALIASES[target] || [];
+    for (const alias of aliases) {
+      const byAlias = availableCategories.find(c => c.name && c.name.toLowerCase() === alias);
+      if (byAlias) return byAlias;
+    }
+
     const byPrefix = availableCategories.find(c => {
       const name = (c.name || "").toLowerCase();
-      return name && (name.startsWith(target) || target.startsWith(name));
+      const minLen = Math.min(name.length, target.length);
+      if (minLen < 4) return false;
+      return (
+        (name.startsWith(target) && (name.length === target.length || /[\s&/-]/.test(name[target.length]))) ||
+        (target.startsWith(name) && (target.length === name.length || /[\s&/-]/.test(target[name.length])))
+      );
     });
     if (byPrefix) return byPrefix;
   }
@@ -237,9 +297,11 @@ export function buildSplitsForOrder(
 
   let weights;
   if (pricedSum > 0 && unpricedCount > 0) {
-    // Distribute any unallocated residual across unpriced items instead of silently dropping them
+    // Distribute residual across unpriced items; if coupon/discount made pricedSum >= tx.absAmount,
+    // assign average priced share instead of silently dropping unpriced items.
+    const pricedCount = items.length - unpricedCount;
     const residual = Math.max(0, tx.absAmount - pricedSum);
-    const perUnpriced = residual > 0.005 ? residual / unpricedCount : 0;
+    const perUnpriced = residual > 0.005 ? residual / unpricedCount : (pricedCount > 0 ? pricedSum / pricedCount : 1);
     weights = rawTotals.map(v => (v !== null ? v : perUnpriced));
   } else if (pricedSum > 0) {
     weights = rawTotals.map(v => (v !== null ? v : 0));
@@ -342,22 +404,42 @@ function getDirectTargetAmounts(order) {
     return [];
   }
   const targets = [];
+  const hasPartialGiftCard =
+    order.giftCardAmount !== null &&
+    order.giftCardAmount > 0 &&
+    order.netChargedAmount !== null &&
+    order.netChargedAmount > 0;
+  const tipIncluded = Boolean(order.tipIncludedInTotal && order.tip !== null && order.tip > 0);
+
   if (order.netChargedAmount !== null && order.netChargedAmount > 0) {
-    targets.push({ amount: order.netChargedAmount, includesTip: false, usedNet: true });
+    targets.push({ amount: order.netChargedAmount, includesTip: tipIncluded, usedNet: true });
   }
-  if (order.totalAmount !== null && order.totalAmount > 0) {
-    targets.push({ amount: order.totalAmount, includesTip: false, usedNet: false });
+  // When a partial gift card reduced the charge to netChargedAmount, do not falsely match
+  // unrelated charges against the gross pre-gift-card totalAmount in Tier 1.
+  if (!hasPartialGiftCard && order.totalAmount !== null && order.totalAmount > 0) {
+    targets.push({ amount: order.totalAmount, includesTip: tipIncluded, usedNet: false });
   }
   if (order.tip !== null && order.tip > 0) {
     const base = order.netChargedAmount !== null && order.netChargedAmount > 0
       ? order.netChargedAmount
       : order.totalAmount;
     if (base !== null && base > 0) {
-      targets.push({
-        amount: Math.round((base + order.tip) * 100) / 100,
-        includesTip: true,
-        usedNet: base === order.netChargedAmount,
-      });
+      if (tipIncluded) {
+        const preTip = Math.round((base - order.tip) * 100) / 100;
+        if (preTip > 0.005) {
+          targets.push({
+            amount: preTip,
+            includesTip: false,
+            usedNet: base === order.netChargedAmount,
+          });
+        }
+      } else {
+        targets.push({
+          amount: Math.round((base + order.tip) * 100) / 100,
+          includesTip: true,
+          usedNet: base === order.netChargedAmount,
+        });
+      }
     }
   }
   return targets;
@@ -440,9 +522,10 @@ export function matchDirect(orders, transactions, tolerance = 0.01, windowDays =
       }
 
       const merchantLower = (order.merchantName || "").toLowerCase();
+      const primaryItem = pickPrimaryOrderItem(order);
       const category =
         (learnedRules && learnedRules[`merchant:${merchantLower}`]) ||
-        (order.items.length > 0 ? inferItemCategory(order.items[0], learnedRules) : "Shopping");
+        (primaryItem ? inferItemCategory(primaryItem, learnedRules, order.merchantName) : inferItemCategory(null, learnedRules, order.merchantName));
 
       const extraHeader = tgt.includesTip && order.tip
         ? `Includes $${order.tip.toFixed(2)} delivery tip`
@@ -511,25 +594,28 @@ export function matchSplitShipments(
     const effectiveOrderTotal = order.netChargedAmount ?? order.totalAmount;
     if (effectiveOrderTotal === null || effectiveOrderTotal <= 0 || isOrderMatched(matchedOrderIds, order)) continue;
 
-    // Filter candidate transactions in the order window matching retailer & card
-    const candidates = availableTxs.filter(
+    // Filter candidate transactions in the order window matching retailer
+    // (Card compatibility is verified per-shipment in Method A so multi-card orders work)
+    const merchantCandidates = availableTxs.filter(
       t =>
         !matchedTxIds.has(t.id) &&
         isMerchantCompatible(t, order) &&
-        isCardCompatible(t, order) &&
         isWithinWindow(t, order, windowDays)
     );
-    if (candidates.length < 2) continue;
+    if (merchantCandidates.length < 2) continue;
 
     let combination = null;
+    let usedCombinatorialGuess = false;
 
     // Method A: Match explicit shipment payment swipes directly if available
-    if (Array.isArray(order.shipments) && order.shipments.length >= 2) {
+    const validShipments = Array.isArray(order.shipments)
+      ? order.shipments.filter(s => Number.isFinite(s?.amount) && s.amount > 0)
+      : [];
+    if (validShipments.length >= 2) {
       const usedLocal = new Set();
       const swipeMatched = [];
-      for (const ship of order.shipments) {
-        if (!Number.isFinite(ship.amount) || ship.amount <= 0) continue;
-        const best = candidates
+      for (const ship of validShipments) {
+        const best = merchantCandidates
           .filter(
             tx =>
               !usedLocal.has(tx.id) &&
@@ -545,14 +631,21 @@ export function matchSplitShipments(
           swipeMatched.push(best);
         }
       }
-      if (swipeMatched.length === order.shipments.length) {
+      if (swipeMatched.length === validShipments.length) {
         combination = swipeMatched;
       }
     }
 
     // Method B: Check combinations of 2 to 4 transactions summing to effectiveOrderTotal
     if (!combination) {
-      combination = findSubsetSum(candidates, effectiveOrderTotal, tolerance, order.orderDate);
+      const combWindow = Math.min(windowDays, 21);
+      const cardCandidates = merchantCandidates.filter(
+        t => isCardCompatible(t, order) && isWithinWindow(t, order, combWindow)
+      );
+      if (cardCandidates.length >= 2) {
+        combination = findSubsetSum(cardCandidates, effectiveOrderTotal, tolerance, order.orderDate);
+        if (combination) usedCombinatorialGuess = true;
+      }
     }
 
     if (combination) {
@@ -562,8 +655,8 @@ export function matchSplitShipments(
 
       combination.forEach((tx, idx) => {
         matchedTxIds.add(tx.id);
-        const primaryItem = order.items[idx] || order.items[0] || null;
-        const category = primaryItem ? inferItemCategory(primaryItem, learnedRules) : "Shopping";
+        const primaryItem = order.items[idx] || pickPrimaryOrderItem(order);
+        const category = primaryItem ? inferItemCategory(primaryItem, learnedRules, order.merchantName) : "Shopping";
         // Include all order items on each shipment note so items beyond combination.length are never dropped
         const note = formatReceiptNote(order, order.items, idx + 1, totalParts);
 
@@ -578,12 +671,17 @@ export function matchSplitShipments(
       });
 
       const sumAmts = combination.reduce((acc, t) => acc + t.absAmount, 0);
+      const items = Array.isArray(order.items) ? order.items : [];
+      const totalItemQty = items.reduce((s, it) => s + Math.max(1, Number(it?.quantity) || 1), 0);
+      const needsReviewCombo = usedCombinatorialGuess && (combination.length >= 3 || (items.length === 1 && totalItemQty === 1));
       matches.push(
         new MatchResult({
           order,
           transactions: combination,
           tier: MatchTier.SPLIT_SHIPMENT,
           delta: Math.abs(sumAmts - effectiveOrderTotal),
+          checked: needsReviewCombo ? false : null,
+          reason: needsReviewCombo ? `Matched ${combination.length} charges by subset-sum — verify shipments before applying.` : "",
           notes: formatReceiptNote(order, order.items),
           categoryId: updates[0]?.categoryId || "Shopping",
           updates,
@@ -803,6 +901,11 @@ export function matchRefunds(orders, transactions, matchedOrderIds = new Set(), 
       if (isNaN(diffDays) || diffDays < -2 || diffDays > 90) continue;
 
       const candidateSpecs = [];
+      for (const ref of order.refunds || []) {
+        if (ref?.amount > 0) {
+          candidateSpecs.push({ amount: ref.amount, isExplicitRefund: true, item: null, unitOnly: false });
+        }
+      }
       if (order.refundAmount !== null && order.refundAmount > 0) {
         candidateSpecs.push({ amount: order.refundAmount, isExplicitRefund: true, item: null, unitOnly: false });
       }
@@ -812,12 +915,32 @@ export function matchRefunds(orders, transactions, matchedOrderIds = new Set(), 
       if (order.totalAmount !== null && order.totalAmount > 0) {
         candidateSpecs.push({ amount: order.totalAmount, isExplicitRefund: false, item: null, unitOnly: false });
       }
+      const taxRate =
+        order.tax !== null && order.tax > 0 && order.subtotal !== null && order.subtotal > 0
+          ? order.tax / order.subtotal
+          : 0;
       for (const item of order.items || []) {
         if (item.totalPrice !== null && item.totalPrice > 0) {
           candidateSpecs.push({ amount: item.totalPrice, isExplicitRefund: false, item, unitOnly: false });
+          if (taxRate > 0) {
+            candidateSpecs.push({
+              amount: Math.round(item.totalPrice * (1 + taxRate) * 100) / 100,
+              isExplicitRefund: false,
+              item,
+              unitOnly: false,
+            });
+          }
         }
         if (item.price !== null && item.price > 0 && item.quantity > 1) {
           candidateSpecs.push({ amount: item.price, isExplicitRefund: false, item, unitOnly: true });
+          if (taxRate > 0) {
+            candidateSpecs.push({
+              amount: Math.round(item.price * (1 + taxRate) * 100) / 100,
+              isExplicitRefund: false,
+              item,
+              unitOnly: true,
+            });
+          }
         }
       }
 
@@ -954,14 +1077,14 @@ function getCandidateAmountsForTx(tx, order) {
   return cands.filter(v => Number.isFinite(v) && v > 0);
 }
 
-function buildNearMatchFailureDetails({ tx, best, tolerance }) {
+function buildNearMatchFailureDetails({ tx, best, tolerance, baseWindowDays = 14 }) {
   const tol = Number.isFinite(Number(tolerance)) ? Number(tolerance) : 0.01;
   const eps = tol + 1e-6;
   const roundedDays = Math.round(best.diffDays);
   const txDateIso = fmtIsoDay(tx.date);
   const ordDateIso = fmtIsoDay(best.order.orderDate);
   const merchant = best.order.merchantName || "Retail";
-  const windowDays = tx.isDelayedCard ? 28 : 14;
+  const windowDays = tx.isDelayedCard ? Math.max(28, baseWindowDays) : baseWindowDays;
   const signedCharge = `${tx.isCredit ? "+" : "-"}$${tx.absAmount.toFixed(2)}`;
 
   if (best.absDelta <= eps && best.diffDays > windowDays) {
@@ -1147,6 +1270,10 @@ export function findClosestCandidates(
       : Number.isFinite(Number(options?.tolerance))
         ? Number(options.tolerance)
         : 0.01;
+  const baseWindowDays =
+    Number.isFinite(Number(options?.windowDays))
+      ? Math.max(0, Math.round(Number(options.windowDays)))
+      : 14;
   const enabledSet =
     options?.enabledPlatforms instanceof Set
       ? options.enabledPlatforms
@@ -1210,7 +1337,7 @@ export function findClosestCandidates(
             : `${Math.abs(roundedDays)}d before order`;
 
       const eps = tolerance + 1e-6;
-      const windowDays = tx.isDelayedCard ? 28 : 14;
+      const windowDays = tx.isDelayedCard ? Math.max(28, baseWindowDays) : baseWindowDays;
       let reason;
       if (best.absDelta <= eps && best.diffDays > windowDays) {
         reason = `Exact $${best.targetAmt.toFixed(2)} · settled ${roundedDays}d late`;
@@ -1220,7 +1347,7 @@ export function findClosestCandidates(
         const sign = best.signedDelta >= 0 ? "+" : "-";
         reason = `Δ ${sign}$${Math.abs(best.signedDelta).toFixed(2)} (receipt $${best.targetAmt.toFixed(2)}) · ${dayLabel}`;
       }
-      const failureDetails = buildNearMatchFailureDetails({ tx, best, tolerance });
+      const failureDetails = buildNearMatchFailureDetails({ tx, best, tolerance, baseWindowDays });
 
       const category =
         best.order.items?.length > 0

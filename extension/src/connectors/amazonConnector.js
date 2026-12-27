@@ -192,25 +192,25 @@ export class AmazonConnector extends BaseConnector {
     if (undatedCount > 0) {
       onProgress?.(`Amazon: skipped ${undatedCount} order(s) without a readable order date.`);
     }
-    const allKnownOrderIds = new Set(rawOrders.map(o => o.orderId).filter(Boolean));
+    const rawOrdersById = new Map(rawOrders.filter(o => o?.orderId).map(o => [o.orderId, o]));
     const seenOrderIds = new Set(inWindowOrders.map(o => o.orderId));
 
-    // Synthesize stub orders from `/cpe/yourpayments/transactions` swipes for any in-window orderId
-    // that wasn't returned on `/your-orders/orders` at all (e.g. Whole Foods, Fresh, digital, or SPA-hydrated pages)
+    // Recover orders skipped for unparseable/pre-cutoff orderDate (or absent from /your-orders/orders)
+    // whenever `/cpe/yourpayments/transactions` has an in-window settlement swipe for them.
     for (const [orderId, swipes] of chargesByOrderId.entries()) {
-      if (seenOrderIds.has(orderId) || allKnownOrderIds.has(orderId)) continue;
+      if (seenOrderIds.has(orderId)) continue;
       const datedSwipe = swipes.find(s => s.date instanceof Date && !isNaN(s.date.getTime()));
       const effectiveDate = datedSwipe ? datedSwipe.date : null;
       if (!effectiveDate || effectiveDate < cutoff) continue;
 
       const sumAmt = Math.round(swipes.reduce((acc, s) => acc + s.amount, 0) * 100) / 100;
+      const existingRaw = rawOrdersById.get(orderId);
       seenOrderIds.add(orderId);
-      inWindowOrders.push({
-        orderId,
-        orderDate: effectiveDate,
-        totalAmount: sumAmt,
-        items: [],
-      });
+      inWindowOrders.push(
+        existingRaw
+          ? { ...existingRaw, orderDate: effectiveDate, totalAmount: existingRaw.totalAmount ?? sumAmt }
+          : { orderId, orderDate: effectiveDate, totalAmount: sumAmt, items: [] }
+      );
     }
     for (const [orderId, refAmt] of refundsByOrderId.entries()) {
       if (seenOrderIds.has(orderId)) continue;
@@ -232,7 +232,8 @@ export class AmazonConnector extends BaseConnector {
       });
     }
 
-    // Lazily enrich multi-item or missing-price orders via Amazon's printable order summary
+    // Lazily enrich multi-item or missing-price orders via Amazon's printable order summary.
+    // Check amz_inv_v3: cache BEFORE applying invoiceCap as a per-scan network fetch budget!
     const invoiceCap =
       lookbackDays >= 3650 ? 1200 : lookbackDays >= 1825 ? 800 : lookbackDays >= 1095 ? 500 : lookbackDays >= 365 ? 300 : 180;
     const allNeedsInvoice = inWindowOrders
@@ -255,27 +256,20 @@ export class AmazonConnector extends BaseConnector {
         const bNoItems = hasOnlySyntheticOrderStubs(b.items) ? 0 : 1;
         return aNoItems - bNoItems;
       });
-    const needsInvoice = allNeedsInvoice.slice(0, invoiceCap);
-    if (allNeedsInvoice.length > invoiceCap) {
-      const skipCount = allNeedsInvoice.length - invoiceCap;
-      const invWarn = `Amazon: invoice enrichment capped at ${invoiceCap} of ${allNeedsInvoice.length} multi-item orders (${skipCount} using order-card totals).`;
-      this.lastFetchWarnings.push(invWarn);
-      onProgress?.(invWarn);
-    }
 
     const invoiceByOrderId = new Map();
-    if (needsInvoice.length > 0) {
+    if (allNeedsInvoice.length > 0) {
       let cachedInvHits = 0;
-      const toFetch = [];
+      const uncachedNeeds = [];
       const cacheMap = !forceRefresh
-        ? await getScanCacheEntriesBatch(needsInvoice.map((o) => `${AMAZON_INVOICE_CACHE_PREFIX}${o.orderId}`), { maxAgeMs: AMAZON_INVOICE_TTL_MS, cache })
+        ? await getScanCacheEntriesBatch(allNeedsInvoice.map((o) => `${AMAZON_INVOICE_CACHE_PREFIX}${o.orderId}`), { maxAgeMs: AMAZON_INVOICE_TTL_MS, cache })
         : new Map();
-      for (const ord of needsInvoice) {
+      for (const ord of allNeedsInvoice) {
         const hit = cacheMap.get(`${AMAZON_INVOICE_CACHE_PREFIX}${ord.orderId}`);
         const cachedData = hit?.data;
-        const usableCache =
-          cachedData &&
-          (!isWholeFoodsOrderUrl(ord.orderUrl) || (Array.isArray(cachedData.items) && cachedData.items.length > 0));
+        const hasRealItems = Array.isArray(cachedData?.items) && cachedData.items.length > 0;
+        const requiresItems = isWholeFoodsOrderUrl(ord.orderUrl) || hasOnlySyntheticOrderStubs(ord.items) || (ord.items?.length > 1);
+        const usableCache = cachedData && (!requiresItems || hasRealItems);
         if (usableCache) {
           cachedInvHits += 1;
           invoiceByOrderId.set(ord.orderId, cachedData);
@@ -284,18 +278,28 @@ export class AmazonConnector extends BaseConnector {
           }
           continue;
         }
-        toFetch.push(ord);
+        uncachedNeeds.push(ord);
       }
+
+      const toFetch = uncachedNeeds.slice(0, invoiceCap);
+      if (uncachedNeeds.length > invoiceCap) {
+        const skipCount = uncachedNeeds.length - invoiceCap;
+        const invWarn = `Amazon: invoice enrichment capped at ${invoiceCap} new fetches of ${uncachedNeeds.length} uncached orders (${skipCount} using order-card totals).`;
+        this.lastFetchWarnings.push(invWarn);
+        onProgress?.(invWarn);
+      }
+
       if (cachedInvHits > 0) {
         onProgress?.(`Amazon: reused ${cachedInvHits} cached invoice(s); fetching ${toFetch.length} new...`);
-      } else {
+      } else if (toFetch.length > 0) {
         onProgress?.(`Amazon: loading itemized invoice prices for ${toFetch.length} multi-item order(s) (cap=${invoiceCap})...`);
       }
-      const toPersist = [];
-      const concurrency = 10;
+
+      const concurrency = 5;
       for (let i = 0; i < toFetch.length; i += concurrency) {
         throwIfAborted(signal);
         const batch = toFetch.slice(i, i + concurrency);
+        const batchToPersist = [];
         await Promise.all(
           batch.map(async (ord) => {
             try {
@@ -308,8 +312,9 @@ export class AmazonConnector extends BaseConnector {
                 if (!chargesByOrderId.has(ord.orderId) && Array.isArray(inv.swipes) && inv.swipes.length > 0) {
                   chargesByOrderId.set(ord.orderId, inv.swipes);
                 }
-                if (inv.totalAmount != null || inv.items?.length > 0 || inv.swipes?.length > 0) {
-                  toPersist.push({ key: `${AMAZON_INVOICE_CACHE_PREFIX}${ord.orderId}`, data: inv });
+                const needsItems = isWholeFoodsOrderUrl(ord.orderUrl) || hasOnlySyntheticOrderStubs(ord.items) || (ord.items?.length > 1);
+                if (inv.items?.length > 0 || (!needsItems && (inv.totalAmount != null || inv.swipes?.length > 0))) {
+                  batchToPersist.push({ key: `${AMAZON_INVOICE_CACHE_PREFIX}${ord.orderId}`, data: inv });
                 }
               }
             } catch (e) {
@@ -318,12 +323,13 @@ export class AmazonConnector extends BaseConnector {
             }
           })
         );
-      }
-      if (toPersist.length > 0) {
-        await setScanCacheEntriesBatch(toPersist, { cache });
+        // Persist after each batch so timeouts/aborts never discard already-fetched invoices
+        if (batchToPersist.length > 0 && !signal?.aborted) {
+          await setScanCacheEntriesBatch(batchToPersist, { cache });
+        }
       }
       onProgress?.(
-        `Amazon: enriched ${invoiceByOrderId.size}/${needsInvoice.length} invoice(s); ${inWindowOrders.length} in-window order(s) total.`
+        `Amazon: enriched ${invoiceByOrderId.size}/${allNeedsInvoice.length} invoice(s); ${inWindowOrders.length} in-window order(s) total.`
       );
     }
 
@@ -370,7 +376,7 @@ export class AmazonConnector extends BaseConnector {
             ? Math.round(swipes.reduce((acc, s) => acc + s.amount, 0) * 100) / 100
             : null;
 
-        // If payment feed or printable invoice shows a single net charge smaller than invoice total
+        // If payment feed or printable invoice shows net charges smaller than invoice total
         let netChargedAmount = o.netChargedAmount ?? null;
         let giftCardAmount = o.giftCardAmount ?? inv?.giftCardAmount ?? null;
         if (
@@ -384,6 +390,16 @@ export class AmazonConnector extends BaseConnector {
           if (!giftCardAmount) {
             giftCardAmount = Math.round((effectiveTotal - swipeTotal) * 100) / 100;
           }
+        } else if (
+          swipes.length > 1 &&
+          swipeTotal !== null &&
+          effectiveTotal !== null &&
+          swipeTotal > 0 &&
+          swipeTotal < effectiveTotal - 0.01 &&
+          giftCardAmount !== null &&
+          giftCardAmount > 0
+        ) {
+          netChargedAmount = swipeTotal;
         } else if (
           netChargedAmount === null &&
           effectiveTotal !== null &&

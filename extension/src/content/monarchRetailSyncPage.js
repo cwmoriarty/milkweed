@@ -26,7 +26,7 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-retail-sync-page-style";
-  const STYLE_VERSION = "3";
+  const STYLE_VERSION = "4";
   const RECONCILED_ORDERS_KEY = "milkweed_reconciled_orders";
   const RETAIL_SYNC_BAR_ID = "milkweed-retail-sync-bar";
   const RETAIL_SYNC_ROW_ATTR = "data-milkweed-retail-row";
@@ -288,8 +288,8 @@
     el.style.setProperty("--mw-rs-btn-border", dark ? "rgba(242, 236, 224, 0.22)" : "rgba(31, 27, 22, 0.22)");
     el.style.setProperty("--mw-rs-text", dark ? "#f2ece0" : "#1f1b16");
     el.style.setProperty("--mw-rs-muted", dark ? "#a89f91" : "#5e554a");
-    el.style.setProperty("--mw-rs-warn-bg", dark ? "rgba(212, 162, 89, 0.16)" : "rgba(156, 107, 39, 0.12)");
-    el.style.setProperty("--mw-rs-warn-text", dark ? "#d4a259" : "#9c6b27");
+    el.style.setProperty("--mw-rs-warn-bg", dark ? "rgba(212, 162, 89, 0.16)" : "rgba(133, 88, 23, 0.12)");
+    el.style.setProperty("--mw-rs-warn-text", dark ? "#d4a259" : "#855817");
     el.style.setProperty("--mw-rs-err-bg", dark ? "rgba(239, 68, 68, 0.16)" : "rgba(185, 28, 28, 0.10)");
     el.style.setProperty("--mw-rs-err-text", dark ? "#fca5a5" : "#b91c1c");
   }
@@ -426,7 +426,7 @@
         justify-content: center;
         width: 30px;
         height: 30px;
-        border-radius: 8px;
+        border-radius: 3px;
         background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
         color: var(--mw-rs-accent-text, #2d6a4f);
         flex-shrink: 0;
@@ -604,8 +604,8 @@
         gap: 10px;
         flex-wrap: wrap;
         padding: 8px 11px;
-        border-radius: 8px;
-        background: var(--mw-rs-surface-2, #f7f7f5);
+        border-radius: 3px;
+        background: var(--mw-rs-surface-2, #f6f0e4);
         font-size: 12.5px;
       }
       .mw-rs-status-bar.is-alert {
@@ -654,10 +654,10 @@
         flex: 1 1 140px;
         min-block-size: 26px;
         padding: 3px 9px;
-        border-radius: 7px;
-        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        background: var(--mw-rs-surface-2, #f7f7f5);
-        color: var(--mw-rs-text, #191918);
+        border-radius: 3px;
+        border: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+        background: var(--mw-rs-surface-2, #f6f0e4);
+        color: var(--mw-rs-text, #1f1b16);
         font-family: inherit;
         font-size: 12px;
         box-sizing: border-box;
@@ -718,10 +718,10 @@
       .mw-rs-log-pre {
         margin: 0;
         padding: 9px 11px;
-        border-radius: 8px;
-        background: var(--mw-rs-surface-2, #f7f7f5);
-        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        color: var(--mw-rs-text, #191918);
+        border-radius: 3px;
+        background: var(--mw-rs-surface-2, #f6f0e4);
+        border: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+        color: var(--mw-rs-text, #1f1b16);
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         font-size: 11.5px;
         line-height: 1.48;
@@ -823,15 +823,22 @@
       }
       .mw-rs-th-sort-sub {
         font-size: 10.5px;
-        opacity: 0.55;
-        padding-inline: 2px;
+        color: var(--mw-rs-muted, #5e554a);
+        border: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.18));
+        border-radius: 2px;
+        min-block-size: 20px;
+        padding: 0 5px;
       }
-      .mw-rs-th-sort-sub:hover,
-      .mw-rs-th-sort-btn[data-sort-dir] {
-        opacity: 1;
+      .mw-rs-th-sort-sub:hover {
+        border-color: var(--mw-rs-accent-text, #2d6a4f);
+        color: var(--mw-rs-text, #1f1b16);
       }
       .mw-rs-th-sort-btn[data-sort-dir] {
         color: var(--mw-rs-accent-text, #2d6a4f);
+      }
+      .mw-rs-th-sort-sub[data-sort-dir] {
+        border-color: var(--mw-rs-accent-text, #2d6a4f);
+        background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
       }
       .mw-rs-th-sort-btn[data-sort-dir="desc"]::after {
         content: "↓";
@@ -1143,7 +1150,7 @@
       }
       .mw-rs-split-pill {
         padding: 2px 7px;
-        border-radius: 999px;
+        border-radius: 2px;
         background: var(--mw-rs-soft-bg, rgba(45, 106, 79, 0.11));
         color: var(--mw-rs-accent-text, #2d6a4f);
         font-size: 11.5px;
@@ -1152,48 +1159,94 @@
       .mw-rs-note-label {
         font-size: 11.5px;
         font-weight: 500;
-        color: var(--mw-rs-muted, #62615d);
+        color: var(--mw-rs-muted, #5e554a);
       }
       .mw-rs-note-input {
         inline-size: 100%;
         padding: 7px 9px;
-        border-radius: 7px;
-        border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-        background: var(--mw-rs-card-bg, #ffffff);
-        color: var(--mw-rs-text, #191918);
+        border-radius: 3px;
+        border: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+        background: var(--mw-rs-card-bg, #fcf9f2);
+        color: var(--mw-rs-text, #1f1b16);
         font-family: inherit;
         font-size: 12px;
         resize: vertical;
         box-sizing: border-box;
       }
+      .mw-rs-card-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 5px;
+        border-radius: 2px;
+        border: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+        background: var(--mw-rs-surface-2, #f6f0e4);
+        color: var(--mw-rs-muted, #5e554a);
+        font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+        font-size: 10.5px;
+        white-space: nowrap;
+      }
+      .mw-rs-empty-row td {
+        padding: 20px 14px;
+        text-align: center;
+        color: var(--mw-rs-muted, #5e554a);
+      }
+      .mw-rs-empty-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+        justify-content: center;
+      }
 
       @container (width < 600px) {
         .mw-rs-table,
-        .mw-rs-table thead,
         .mw-rs-table tbody,
         .mw-rs-table tr,
-        .mw-rs-table th,
         .mw-rs-table td {
           display: block;
         }
         .mw-rs-table thead {
+          display: block;
+          position: static;
+          border-bottom: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+        }
+        .mw-rs-table thead th:not(.mw-rs-col-check) {
           display: none;
+        }
+        .mw-rs-table thead th.mw-rs-col-check {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          inline-size: 100%;
+          text-align: start;
+          padding: 7px 10px;
+          border-bottom: 0;
+        }
+        .mw-rs-table thead th.mw-rs-col-check::after {
+          content: "Select all visible";
+          font-size: 11px;
+          font-weight: 600;
+          letter-spacing: 0.04em;
         }
         .mw-rs-table tbody tr.mw-rs-match-row {
           display: grid;
           grid-template-columns: repeat(2, minmax(0, 1fr));
-          gap: 2px 12px;
+          gap: 4px 12px;
           margin: 8px;
           padding: 8px 10px;
-          border: 1px solid var(--mw-rs-border, rgba(25, 25, 24, 0.12));
-          border-radius: 8px;
+          border: 1px solid var(--mw-rs-border, rgba(31, 27, 22, 0.16));
+          border-radius: 3px;
         }
         .mw-rs-table .mw-rs-col-check,
+        .mw-rs-table .mw-rs-diff-cell,
         .mw-rs-table .mw-rs-details-cell,
         .mw-rs-table td:nth-child(5),
-        .mw-rs-table td:nth-child(6) {
+        .mw-rs-table td:nth-child(6),
+        .mw-rs-table td:nth-child(7) {
           grid-column: 1 / -1;
           text-align: start;
+          border-inline-end: none;
+          padding-inline-end: 0;
         }
         .mw-rs-table .mw-rs-charge-cell,
         .mw-rs-table .mw-rs-order-cmp-cell {
@@ -1207,35 +1260,39 @@
           content: var(--label-2) ": ";
           display: block;
           font-weight: 600;
-          color: var(--mw-rs-muted, #62615d);
+          color: var(--mw-rs-muted, #5e554a);
         }
         .mw-rs-table td:nth-child(3)::before {
           content: var(--label-3) ": ";
           display: block;
           font-weight: 600;
-          color: var(--mw-rs-muted, #62615d);
+          color: var(--mw-rs-muted, #5e554a);
         }
         .mw-rs-table td:nth-child(4)::before {
           content: var(--label-4) ": ";
           display: block;
           font-weight: 600;
-          color: var(--mw-rs-muted, #62615d);
-          margin-block-end: 4px;
+          color: var(--mw-rs-muted, #5e554a);
+          margin-block-end: 2px;
         }
         .mw-rs-table td:nth-child(5)::before {
           content: var(--label-5) ": ";
+          display: block;
           font-weight: 600;
-          color: var(--mw-rs-muted, #62615d);
+          color: var(--mw-rs-muted, #5e554a);
+          margin-block-end: 3px;
         }
         .mw-rs-table td:nth-child(6)::before {
           content: var(--label-6) ": ";
           font-weight: 600;
-          color: var(--mw-rs-muted, #62615d);
+          color: var(--mw-rs-muted, #5e554a);
         }
         .mw-rs-table td:nth-child(7)::before {
           content: var(--label-7) ": ";
+          display: block;
           font-weight: 600;
-          color: var(--mw-rs-muted, #62615d);
+          color: var(--mw-rs-muted, #5e554a);
+          margin-block-end: 2px;
         }
       }
 
@@ -1258,8 +1315,8 @@
         flex-direction: column;
         gap: 6px;
         padding: 8px 10px;
-        border-radius: 8px;
-        background: var(--mw-rs-surface-2, #f7f7f5);
+        border-radius: 3px;
+        background: var(--mw-rs-surface-2, #f6f0e4);
         font-size: 12px;
       }
       .mw-rs-orphan-top {
@@ -1326,12 +1383,21 @@
         gap: 8px;
         padding: 12px 14px;
         margin: 10px 0;
-        border-radius: 10px;
-        background: var(--mw-rs-surface-2, #f7f7f5);
+        border-radius: 4px;
+        background: var(--mw-rs-surface-2, #f6f0e4);
         border: 1px solid var(--mw-rs-soft-border, rgba(45, 106, 79, 0.28));
-        color: var(--mw-rs-text, #191918);
+        color: var(--mw-rs-text, #1f1b16);
         font-size: 12.5px;
         line-height: 1.4;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #${RETAIL_SYNC_BAR_ID} *,
+        #${RETAIL_SYNC_DRAWER_ID} *,
+        .mw-rs-subnav-link,
+        .mw-rs-row-badge {
+          transition-duration: 0.01ms !important;
+          animation-duration: 0.01ms !important;
+        }
       }
       #${RETAIL_SYNC_DRAWER_ID} .mw-rs-drawer-head {
         display: flex;
@@ -1361,8 +1427,54 @@
 
   function csvSafeCell(val) {
     let s = String(val ?? "");
-    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    const isPlainNumeric = /^[+-]?\d+(?:\.\d+)?$/.test(s.trim());
+    if (!isPlainNumeric && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
     return `"${s.replace(/"/g, '""')}"`;
+  }
+
+  function formatPaymentMethodLabel(pm) {
+    if (!pm) return "";
+    if (typeof pm === "string") return pm.trim();
+    if (typeof pm === "object") {
+      const brand = String(pm.cardBrand || pm.brand || pm.type || "").trim();
+      const last4 = String(pm.last4 || pm.digits || "").replace(/\D/g, "").slice(-4);
+      if (brand && last4) return `${brand} ••${last4}`;
+      if (last4) return `••${last4}`;
+      return brand;
+    }
+    return "";
+  }
+
+  function resolveCategoryLabel(catIdOrName) {
+    if (!catIdOrName) return "";
+    const raw = String(catIdOrName).trim();
+    const list = Array.isArray(state.categories) ? state.categories : [];
+    const hit = list.find((c) => String(c?.id || "") === raw);
+    return hit?.name || raw;
+  }
+
+  function formatLookbackLabel(days) {
+    const d = Number(days) || 60;
+    if (d === 365) return "1 year";
+    if (d === 1095) return "3 years";
+    if (d === 1825) return "5 years";
+    if (d === 3650) return "10 years";
+    return `${d} days`;
+  }
+
+  function computeSignedTxSum(txs) {
+    return (txs || []).reduce((sum, t) => {
+      const raw = Number(t?.amount);
+      if (Number.isFinite(raw) && raw !== 0) return sum + raw;
+      const abs = Math.abs(Number(t?.absAmount ?? 0) || 0);
+      return sum + (t?.isCredit ? abs : -abs);
+    }, 0);
+  }
+
+  function formatSignedMoney(val) {
+    const n = Number(val) || 0;
+    const sign = n > 0.004 ? "+" : n < -0.004 ? "-" : "";
+    return `${sign}${formatMoney(Math.abs(n))}`;
   }
 
   function escapeHtmlText(str) {
@@ -1429,38 +1541,43 @@
       const o = m.order || {};
       const txs = Array.isArray(m.transactions) ? m.transactions : [];
       const txDate = txs[0]?.date ? String(txs[0].date).slice(0, 10) : "";
-      const txSum = txs.reduce((s, t) => s + Math.abs(Number(t?.amount ?? t?.absAmount ?? 0) || 0), 0);
+      const txAbsSum = txs.reduce((s, t) => s + Math.abs(Number(t?.amount ?? t?.absAmount ?? 0) || 0), 0);
+      const txSignedSum = computeSignedTxSum(txs);
       const orderDate = o.orderDate ? String(o.orderDate).slice(0, 10) : "";
       const grand = resolveOrderGrandTotal(o);
       const refTotal =
         m.matchedAmount !== null && m.matchedAmount !== undefined && Number.isFinite(Number(m.matchedAmount))
           ? Number(m.matchedAmount)
           : grand;
-      const priceDiff = refTotal !== null && txs.length > 0 ? (txSum - refTotal).toFixed(2) : "";
+      const priceDiff = refTotal !== null && txs.length > 0 ? (txAbsSum - refTotal).toFixed(2) : "";
       const oMs = parseUtcDayMs(orderDate);
       const tMs = parseUtcDayMs(txDate);
       const daysDiff = oMs !== null && tMs !== null ? String(Math.round((tMs - oMs) / 86_400_000)) : "";
       const status = isMatchSynced(m) ? (m.syncState === "split" ? "Split" : "Synced") : m.syncState === "failed" ? "Failed" : "Pending";
+      const cardLabel = formatPaymentMethodLabel(o.paymentMethod) || txs[0]?.accountName || "";
       const realItems = (o.items || []).filter((it) => !isSyntheticOrderStubItem(it, o));
       const rowsToEmit = realItems.length > 0 ? realItems : [{ name: o.merchantName || "Order", quantity: 1, unitPrice: grand }];
       rowsToEmit.forEach((it, idx) => {
+        const isFirst = idx === 0;
         const qty = Math.max(1, Number(it?.quantity) || 1);
         const uVal = it?.unitPrice ?? it?.price;
         const unitStr = uVal !== null && uVal !== undefined && Number.isFinite(Number(uVal)) ? Number(uVal).toFixed(2) : "";
         const lineStr = unitStr ? (Number(uVal) * qty).toFixed(2) : "";
-        const catName =
+        const rawCat =
           (Array.isArray(m.itemCategories) && m.itemCategories[idx]) ||
           m.selectedCategoryName ||
+          m.selectedCategoryId ||
           m.categoryId ||
           "";
+        const catName = resolveCategoryLabel(rawCat);
         lines.push(
           [
             txDate,
-            txs.length > 0 ? txSum.toFixed(2) : "",
+            isFirst && txs.length > 0 ? txSignedSum.toFixed(2) : "",
             orderDate,
-            grand !== null ? grand.toFixed(2) : "",
-            priceDiff,
-            daysDiff,
+            isFirst && grand !== null ? grand.toFixed(2) : "",
+            isFirst ? priceDiff : "",
+            isFirst ? daysDiff : "",
             o.merchantName || "",
             o.orderId || "",
             realItems.length > 0 ? idx + 1 : "",
@@ -1468,12 +1585,12 @@
             qty,
             unitStr,
             lineStr,
-            o.subtotal != null ? Number(o.subtotal).toFixed(2) : "",
-            o.tax != null ? Number(o.tax).toFixed(2) : "",
-            o.shipping != null ? Number(o.shipping).toFixed(2) : "",
-            o.tip != null ? Number(o.tip).toFixed(2) : "",
-            o.giftCardAmount != null ? Number(o.giftCardAmount).toFixed(2) : "",
-            o.paymentMethod || txs[0]?.accountName || "",
+            isFirst && o.subtotal != null ? Number(o.subtotal).toFixed(2) : "",
+            isFirst && o.tax != null ? Number(o.tax).toFixed(2) : "",
+            isFirst && o.shipping != null ? Number(o.shipping).toFixed(2) : "",
+            isFirst && o.tip != null ? Number(o.tip).toFixed(2) : "",
+            isFirst && o.giftCardAmount != null ? Number(o.giftCardAmount).toFixed(2) : "",
+            cardLabel,
             catName,
             m.tier || "Direct Match",
             status,
@@ -1493,7 +1610,7 @@
     const list = Array.isArray(matchesList) && matchesList.length > 0 ? matchesList : state.matches;
     if (!list.length) return;
     const today = new Date().toISOString().slice(0, 10);
-    let totalMonarch = 0;
+    let totalMonarchSigned = 0;
     let totalOrders = 0;
     let totalItems = 0;
     const rowHtml = list
@@ -1501,15 +1618,16 @@
         const o = m.order || {};
         const txs = Array.isArray(m.transactions) ? m.transactions : [];
         const txDate = txs[0]?.date ? String(txs[0].date).slice(0, 10) : "—";
-        const txSum = txs.reduce((s, t) => s + Math.abs(Number(t?.amount ?? t?.absAmount ?? 0) || 0), 0);
+        const txAbsSum = txs.reduce((s, t) => s + Math.abs(Number(t?.amount ?? t?.absAmount ?? 0) || 0), 0);
+        const txSigned = computeSignedTxSum(txs);
         const orderDate = o.orderDate ? String(o.orderDate).slice(0, 10) : "—";
         const grand = resolveOrderGrandTotal(o);
         const refTotal =
           m.matchedAmount !== null && m.matchedAmount !== undefined && Number.isFinite(Number(m.matchedAmount))
             ? Number(m.matchedAmount)
             : grand;
-        const pDiff = refTotal !== null && txs.length > 0 ? Math.round((txSum - refTotal) * 100) / 100 : null;
-        totalMonarch += txSum;
+        const pDiff = refTotal !== null && txs.length > 0 ? Math.round((txAbsSum - refTotal) * 100) / 100 : null;
+        totalMonarchSigned += txSigned;
         if (grand !== null) totalOrders += grand;
         const realItems = (o.items || []).filter((it) => !isSyntheticOrderStubItem(it, o));
         totalItems += Math.max(1, realItems.length);
@@ -1524,15 +1642,21 @@
                 })
                 .join("")}</ol>`
             : `<span class="muted">Order #${escapeHtmlText(o.orderId || "—")}</span>`;
-        const status = isMatchSynced(m) ? (m.syncState === "split" ? "SPLIT" : "SYNCED") : m.tier === "Near Match" ? "REVIEW" : "READY";
+        const isFailed = m.syncState === "failed";
+        const isSynced = isMatchSynced(m);
+        const isReview = !isSynced && !isFailed && m.tier === "Near Match";
+        const status = isSynced ? (m.syncState === "split" ? "SPLIT" : "SYNCED") : isFailed ? "FAILED" : isReview ? "REVIEW" : "READY";
+        const stampCls = isFailed ? "stamp is-failed" : isReview ? "stamp is-warn" : "stamp";
         const diffStr = pDiff === null ? "—" : Math.abs(pDiff) < 0.005 ? "$0.00" : `${pDiff > 0 ? "+" : "-"}${formatMoney(Math.abs(pDiff))}`;
+        const catLabel = resolveCategoryLabel(m.selectedCategoryName || m.selectedCategoryId || m.categoryId) || "—";
+        const cardLabel = formatPaymentMethodLabel(o.paymentMethod);
         return `<tr>
-          <td class="num">${escapeHtmlText(txDate)}<div class="sub">${escapeHtmlText(formatMoney(txSum))}</div></td>
-          <td class="num">${escapeHtmlText(orderDate)}<div class="sub">${grand !== null ? escapeHtmlText(formatMoney(grand)) : "—"}</div></td>
+          <td class="num"><strong>${txs.length > 0 ? escapeHtmlText(formatSignedMoney(txSigned)) : "—"}</strong><div class="sub">${escapeHtmlText(txDate)}</div></td>
+          <td class="num"><strong>${grand !== null ? escapeHtmlText(formatMoney(grand)) : "—"}</strong><div class="sub">${escapeHtmlText(orderDate)}</div></td>
           <td class="num">${escapeHtmlText(diffStr)}</td>
-          <td><strong>${escapeHtmlText(o.merchantName || "Retail")}</strong> <span class="muted">#${escapeHtmlText(o.orderId || "")}</span>${itemsHtml}</td>
-          <td>${escapeHtmlText(m.selectedCategoryName || m.categoryId || "—")}</td>
-          <td><span class="stamp">${escapeHtmlText(status)}</span></td>
+          <td><strong>${escapeHtmlText(o.merchantName || "Retail")}</strong> <span class="muted">#${escapeHtmlText(o.orderId || "")}${cardLabel ? ` · ${escapeHtmlText(cardLabel)}` : ""}</span>${itemsHtml}</td>
+          <td>${escapeHtmlText(catLabel)}</td>
+          <td><span class="${stampCls}">${escapeHtmlText(status)}</span></td>
         </tr>`;
       })
       .join("\n");
@@ -1543,6 +1667,7 @@
 <meta charset="utf-8" />
 <title>Milkweed Reconciliation Ledger — ${today}</title>
 <style>
+  @page { margin: 14mm; }
   body { margin: 0; padding: 28px 36px; background: #f6f0e4; color: #1f1b16; font: 12.5px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
   .sheet { max-width: 1020px; margin: 0 auto; background: #fcf9f2; border: 1px solid rgba(31,27,22,0.22); padding: 28px 32px; }
   header { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 3px double rgba(31,27,22,0.3); padding-bottom: 12px; margin-bottom: 16px; }
@@ -1550,8 +1675,11 @@
   .colophon { font: 600 12px Georgia, serif; color: #2d6a4f; }
   .meta { display: flex; gap: 22px; flex-wrap: wrap; font: 500 11.5px ui-monospace, Menlo, monospace; color: #5e554a; margin-bottom: 16px; }
   .actions { margin-bottom: 14px; display: flex; gap: 8px; }
-  .btn { padding: 6px 14px; border: 1px solid #2d6a4f; background: #2d6a4f; color: #fff; font: 600 12px inherit; border-radius: 3px; cursor: pointer; }
+  .btn { padding: 6px 14px; border: 1px solid #2d6a4f; background: #2d6a4f; color: #fff; font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; border-radius: 3px; cursor: pointer; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  thead { display: table-header-group; }
+  tfoot td { font-weight: 600; background: #efe8da; border-top: 2px solid rgba(31,27,22,0.25); }
+  tr { break-inside: avoid; page-break-inside: avoid; }
   th { text-align: left; padding: 7px 8px; font: 600 10px ui-monospace, Menlo, monospace; text-transform: uppercase; letter-spacing: 0.06em; color: #5e554a; background: #efe8da; border-bottom: 2px solid rgba(31,27,22,0.25); }
   td { padding: 8px; vertical-align: top; border-bottom: 1px solid rgba(31,27,22,0.12); }
   .num { text-align: right; font-family: ui-monospace, Menlo, monospace; white-space: nowrap; }
@@ -1561,6 +1689,8 @@
   .items li { margin: 1px 0; }
   .items span { font-family: ui-monospace, Menlo, monospace; color: #5e554a; }
   .stamp { display: inline-block; padding: 1px 6px; border: 1px solid #2d6a4f; color: #2d6a4f; font: 700 9.5px ui-monospace, Menlo, monospace; letter-spacing: 0.05em; }
+  .stamp.is-warn { border-color: #855817; color: #855817; background: rgba(133,88,23,0.08); }
+  .stamp.is-failed { border-color: #b91c1c; color: #b91c1c; background: rgba(185,28,28,0.08); }
   @media print { body { background: #fff; padding: 0; } .sheet { border: 0; padding: 0; } .actions { display: none; } }
 </style>
 </head>
@@ -1573,11 +1703,11 @@
     </header>
     <div class="meta">
       <span>Generated: ${today}</span>
-      <span>Window: ${state.settings.lookbackDays || 60}d</span>
+      <span>Window: ${escapeHtmlText(formatLookbackLabel(state.settings.lookbackDays || 60))}</span>
       <span>Matched Orders: ${list.length}</span>
       <span>Line Items: ${totalItems}</span>
-      <span>Monarch Total: ${formatMoney(totalMonarch)}</span>
-      <span>Receipt Total: ${formatMoney(totalOrders)}</span>
+      <span>Monarch Net: ${escapeHtmlText(formatSignedMoney(totalMonarchSigned))}</span>
+      <span>Receipt Total: ${escapeHtmlText(formatMoney(totalOrders))}</span>
     </div>
     <table>
       <thead>
@@ -1591,6 +1721,14 @@
         </tr>
       </thead>
       <tbody>${rowHtml}</tbody>
+      <tfoot>
+        <tr>
+          <td class="num">${escapeHtmlText(formatSignedMoney(totalMonarchSigned))}</td>
+          <td class="num">${escapeHtmlText(formatMoney(totalOrders))}</td>
+          <td class="num"></td>
+          <td colspan="3">Totals (${list.length} orders · ${totalItems} line items)</td>
+        </tr>
+      </tfoot>
     </table>
   </div>
 </body>
@@ -2431,6 +2569,13 @@
     applyThemeVars(bar, dark);
     lastMountedThemeDark = dark;
 
+    const activeEl = document.activeElement;
+    const focusRestoreId = activeEl && bar.contains?.(activeEl) && activeEl.id ? activeEl.id : null;
+    const focusRestoreKey =
+      !focusRestoreId && activeEl && bar.contains?.(activeEl)
+        ? activeEl.getAttribute?.("data-mw-focus-key") || null
+        : null;
+
     const children = [];
     let liveMsgSpan = null;
     let liveUpdateLogView = null;
@@ -2508,16 +2653,16 @@
       nameNode.textContent = shortLabel;
       pill.append(dot, nameNode);
 
-      if (typeof r.lastScanCount === "number") {
-        const cnt = document.createElement("span");
-        cnt.className = "mw-rs-store-count tabular";
-        cnt.textContent = `(${r.lastScanCount})`;
-        pill.appendChild(cnt);
-      } else if (!r.authenticated && openHref) {
+      if (!r.authenticated && openHref) {
         const sign = document.createElement("span");
         sign.className = "mw-rs-store-count";
         sign.textContent = "Sign in ↗";
         pill.appendChild(sign);
+      } else if (typeof r.lastScanCount === "number") {
+        const cnt = document.createElement("span");
+        cnt.className = "mw-rs-store-count tabular";
+        cnt.textContent = `(${r.lastScanCount})`;
+        pill.appendChild(cnt);
       }
       strip.appendChild(pill);
     }
@@ -2538,6 +2683,7 @@
 
     const collapseBtn = document.createElement("button");
     collapseBtn.type = "button";
+    collapseBtn.id = "mw-rs-collapse-btn";
     collapseBtn.className = "mw-rs-btn mw-rs-btn-xs";
     collapseBtn.textContent = state.collapsed ? "Expand ▾" : "Hide ▴";
     collapseBtn.setAttribute("aria-expanded", state.collapsed ? "false" : "true");
@@ -2744,6 +2890,7 @@
     if (state.verboseLog.length > 0) {
       const logBtn = document.createElement("button");
       logBtn.type = "button";
+      logBtn.id = "mw-rs-log-toggle";
       logBtn.className = "mw-rs-btn mw-rs-btn-xs mw-rs-log-toggle";
       logBtn.textContent = state.logOpen ? "Log ▴" : "Log ▾";
       logBtn.setAttribute("aria-expanded", state.logOpen ? "true" : "false");
@@ -2761,6 +2908,8 @@
     if (state.statusText) {
       const statusBar = document.createElement("div");
       statusBar.className = `mw-rs-status-bar${state.statusIsAlert ? " is-alert" : ""}`;
+      statusBar.setAttribute("role", state.statusIsAlert ? "alert" : "status");
+      statusBar.setAttribute("aria-live", state.statusIsAlert ? "assertive" : "polite");
       const msgSpan = document.createElement("span");
       msgSpan.className = "mw-rs-status-msg";
       msgSpan.textContent = state.statusText;
@@ -3210,9 +3359,11 @@
           else if (state.sortBy === meta.desc) dir = "desc";
           if (dir) {
             meta.btn.setAttribute("data-sort-dir", dir);
+            meta.btn.setAttribute("aria-pressed", "true");
             if (!meta.sub && meta.th) meta.th.setAttribute("aria-sort", dir === "asc" ? "ascending" : "descending");
           } else {
             meta.btn.removeAttribute("data-sort-dir");
+            meta.btn.setAttribute("aria-pressed", "false");
           }
         }
       };
@@ -3401,6 +3552,13 @@
 
         const totalsChip = buildOrderTotalsInline(order, { includeGrandTotal: false });
         if (totalsChip) headLine.appendChild(totalsChip);
+        const cardTxt = formatPaymentMethodLabel(order.paymentMethod);
+        if (cardTxt) {
+          const cardBadge = document.createElement("span");
+          cardBadge.className = "mw-rs-card-badge";
+          cardBadge.textContent = cardTxt;
+          headLine.appendChild(cardBadge);
+        }
         tdDetails.appendChild(headLine);
 
         const realItems = (order.items || []).filter((it) => !isSyntheticOrderStubItem(it, order));
@@ -3590,18 +3748,58 @@
         renderedCount = 0;
         loadMoreTr = null;
         replaceChildrenCompat(tbody, []);
-        appendNextRowBatch(Math.max(INITIAL_ROW_BATCH, state.renderedLimit));
+        if (currentVisibleEntries.length === 0) {
+          const emptyTr = document.createElement("tr");
+          emptyTr.className = "mw-rs-empty-row";
+          const emptyTd = document.createElement("td");
+          emptyTd.colSpan = 7;
+          const wrap = document.createElement("div");
+          wrap.className = "mw-rs-empty-wrap";
+          const msg = document.createElement("span");
+          msg.textContent = "No matches match the current filter.";
+          const clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.className = "mw-rs-btn mw-rs-btn-xs";
+          clearBtn.textContent = "Clear filters";
+          clearBtn.addEventListener("click", () => {
+            state.filterQuery = "";
+            state.reviewFilter = "all";
+            state.renderedLimit = INITIAL_ROW_BATCH;
+            filterInput.value = "";
+            for (const other of reviewPillEls) {
+              other.setAttribute("aria-pressed", other === reviewPillEls[0] ? "true" : "false");
+            }
+            renderMatchesTbody();
+          });
+          wrap.append(msg, clearBtn);
+          emptyTd.appendChild(wrap);
+          emptyTr.appendChild(emptyTd);
+          tbody.appendChild(emptyTr);
+        } else {
+          appendNextRowBatch(Math.max(INITIAL_ROW_BATCH, state.renderedLimit));
+        }
         syncSelectionCounters();
       };
 
       selectAllCb.addEventListener("change", () => {
         const want = Boolean(selectAllCb.checked);
+        const exactSelectable = currentSelectableVisible.filter(({ match }) => match.tier !== "Near Match");
+        const hasExact = exactSelectable.length > 0;
+        const allExactChecked = hasExact && exactSelectable.every(({ match }) => Boolean(match.checked));
         for (const { match } of currentSelectableVisible) {
-          match.checked = want;
+          if (!want) {
+            match.checked = false;
+          } else if (hasExact && !allExactChecked) {
+            match.checked = match.tier !== "Near Match";
+          } else {
+            match.checked = true;
+          }
         }
-        tbody.querySelectorAll?.("input.mw-rs-match-cb:not(:disabled)")?.forEach((cb) => {
-          cb.checked = want;
-        });
+        for (const cb of tbody.querySelectorAll?.("input.mw-rs-match-cb:not(:disabled)") || []) {
+          const tr = cb.closest?.("tr[data-match-index]");
+          const mIdx = tr ? Number.parseInt(tr.getAttribute("data-match-index"), 10) : -1;
+          if (mIdx >= 0 && state.matches[mIdx]) cb.checked = Boolean(state.matches[mIdx].checked);
+        }
         syncSelectionCounters();
       });
 
@@ -3768,6 +3966,11 @@
 
     replaceChildrenCompat(bar, children);
     barRefs = { bar, subSpan, msgSpan: liveMsgSpan, updateLogView: liveUpdateLogView };
+    if (focusRestoreId) {
+      document.getElementById(focusRestoreId)?.focus?.({ preventScroll: true });
+    } else if (focusRestoreKey) {
+      bar.querySelector?.(`[data-mw-focus-key="${focusRestoreKey}"]`)?.focus?.({ preventScroll: true });
+    }
   }
 
   function replaceChildrenCompat(parent, nextNodes) {

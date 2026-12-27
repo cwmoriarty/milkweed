@@ -491,15 +491,21 @@
       return Number.isFinite(n) ? n : null;
     };
 
-    const subMatch = raw.match(/\bSUBTOTAL\s+\$?([0-9,]+\.\d{2})\b/i);
-    const taxMatch = raw.match(/\bTAX\s+\$?([0-9,]+\.\d{2})\b/i);
-    const totalMatch =
-      raw.match(/\*{2,}\s*TOTAL\s+\$?([0-9,]+\.\d{2})\b/i) ||
-      raw.match(/\bTOTAL\s+\$?([0-9,]+\.\d{2})\b/i);
+    const parseSignedMoney = (numStr, negPrefix = "", negSuffix = "") => {
+      const n = parseMoneyToken(numStr);
+      if (n === null) return null;
+      return negPrefix === "-" || negSuffix === "-" ? -Math.abs(n) : n;
+    };
 
-    const subTotal = subMatch ? parseMoneyToken(subMatch[1]) : null;
-    const taxes = taxMatch ? parseMoneyToken(taxMatch[1]) : null;
-    const orderTotal = totalMatch ? parseMoneyToken(totalMatch[1]) : null;
+    const subMatch = raw.match(/\bSUBTOTAL\s+(-?)\$?([0-9,]+\.\d{2})(-?)(?!\d)/i);
+    const taxMatch = raw.match(/\bTAX\s+(-?)\$?([0-9,]+\.\d{2})(-?)(?!\d)/i);
+    const totalMatch =
+      raw.match(/\*{2,}\s*TOTAL\s+(-?)\$?([0-9,]+\.\d{2})(-?)(?!\d)/i) ||
+      raw.match(/\bTOTAL\s+(-?)\$?([0-9,]+\.\d{2})(-?)(?!\d)/i);
+
+    const subTotal = subMatch ? parseSignedMoney(subMatch[2], subMatch[1], subMatch[3]) : null;
+    const taxes = taxMatch ? parseSignedMoney(taxMatch[2], taxMatch[1], taxMatch[3]) : null;
+    const orderTotal = totalMatch ? parseSignedMoney(totalMatch[2], totalMatch[1], totalMatch[3]) : null;
 
     const tenderArray = [];
     const seenTenders = new Set();
@@ -634,9 +640,16 @@
             .join(" ")
         )
         .filter(Boolean);
-      const rawText = String(root.innerText || root.textContent || "");
-      // Combine header/footer lines outside table rows with structured row lines
-      return `${rowLines.join("\n")}\n${rawText}`;
+      // Extract ONLY non-table header/footer lines so <tr> item lines are never emitted twice
+      let nonTableText = "";
+      if (typeof root.cloneNode === "function") {
+        const clone = root.cloneNode(true);
+        for (const tbl of clone.querySelectorAll?.("table") || []) {
+          tbl.remove?.();
+        }
+        nonTableText = String(clone.innerText || clone.textContent || "").trim();
+      }
+      return nonTableText ? `${nonTableText}\n${rowLines.join("\n")}` : rowLines.join("\n");
     }
     return String(root.innerText || root.textContent || "");
   }
@@ -749,7 +762,7 @@
     let quartersScanned = 0;
     let warehouseCards = 0;
     let warehouseModalsParsed = 0;
-    const WAREHOUSE_MODAL_LIMIT = 15;
+    const WAREHOUSE_MODAL_LIMIT = 40;
 
     const findCostcoHistorySelect = () => {
       const selects = Array.from(doc.querySelectorAll?.("select") || []);
@@ -830,7 +843,6 @@
           }
 
           for (const btn of buttons) {
-            if (warehouseModalsParsed >= WAREHOUSE_MODAL_LIMIT) break;
             let cardEl = btn.parentElement;
             for (let depth = 0; depth < 6 && cardEl; depth += 1) {
               const t = String(cardEl.textContent || "");
@@ -839,15 +851,31 @@
             }
             const cardText = String(cardEl?.textContent || "").replace(/\s+/g, " ").trim();
             const cardDateMatch = cardText.match(/\b(\d{1,2}\/\d{1,2}\/\d{4})\b/);
-            const cardTotalMatch = cardText.match(/Total\s*\$([0-9]{1,3}(?:,[0-9]{3})*\.\d{2})/i) || cardText.match(/\$([0-9]{1,3}(?:,[0-9]{3})*\.\d{2})/);
+            const cardTotalMatch = cardText.match(/Total\s*(-?)\$([0-9]{1,3}(?:,[0-9]{3})*\.\d{2})(-?)/i) || cardText.match(/(-?)\$([0-9]{1,3}(?:,[0-9]{3})*\.\d{2})(-?)/);
             if (!cardDateMatch || !cardTotalMatch) continue;
             const parsedCardDate = new Date(cardDateMatch[1]);
             if (!isNaN(parsedCardDate.getTime()) && parsedCardDate < cutoffDate) continue;
 
-            const cardKeyBase = `${cardDateMatch[1]}-${cardTotalMatch[1]}`;
+            const cardKeyBase = `${cardDateMatch[1]}-${cardTotalMatch[2]}`;
             warehouseCards += 1;
             totalCandidateCards += 1;
             if (seen.has(`wh-modal:${cardKeyBase}`)) continue;
+            if (warehouseModalsParsed >= WAREHOUSE_MODAL_LIMIT) {
+              // Fall back to card-level total instead of silently dropping receipts past modal limit
+              seen.add(`wh-modal:${cardKeyBase}`);
+              const amt = parseFloat(cardTotalMatch[2].replace(/,/g, ""));
+              const isNeg = cardTotalMatch[1] === "-" || cardTotalMatch[3] === "-";
+              if (Number.isFinite(amt)) {
+                orders.push({
+                  orderId: `wh-${cardDateMatch[1].replace(/\//g, "-")}-${cardTotalMatch[2].replace(/[^0-9]/g, "")}`,
+                  orderDate: cardDateMatch[1],
+                  totalAmount: isNeg ? -amt : amt,
+                  inWarehouse: true,
+                  items: [],
+                });
+              }
+              continue;
+            }
             seen.add(`wh-modal:${cardKeyBase}`);
 
             let modalReceipt = null;
@@ -1142,7 +1170,9 @@
       const textId =
         text.match(/\b(?:Order|Purchase)\s*#?\s*:?\s*((?=[A-Z0-9-]*\d)[A-Z0-9-]{6,28})\b/i)?.[1] ||
         null;
-      const amtMatch = text.match(/\$([0-9]{1,3}(?:,[0-9]{3})*\.\d{2})/);
+      const amtMatch =
+        text.match(/\b(?:Order\s+total|Total)\s*:?\s*\$([0-9]{1,3}(?:,[0-9]{3})*\.\d{2})/i) ||
+        text.match(/\$([0-9]{1,3}(?:,[0-9]{3})*\.\d{2})/);
       const dateMatch = text.match(WM_DATE_RE);
       if (!amtMatch || !dateMatch) continue;
       const resolvedDate = resolveDomDateToIso(dateMatch[1]);
@@ -1154,11 +1184,21 @@
       }
       seen.add(orderId);
       const items = [];
-      for (const itemEl of card.querySelectorAll?.('a[href*="/ip/"], [data-testid*="item" i] span, img[alt]') || []) {
+      const seenItemNames = new Set();
+      const itemLinkEls = Array.from(card.querySelectorAll?.('a[href*="/ip/"]') || []);
+      const itemSourceEls = itemLinkEls.length > 0 ? itemLinkEls : Array.from(card.querySelectorAll?.("img[alt]") || []);
+      for (const itemEl of itemSourceEls) {
         const name = (itemEl.tagName === "IMG" ? itemEl.getAttribute?.("alt") : itemEl.textContent || "")
           .replace(/\s+/g, " ")
           .trim();
-        if (name && name.length > 2 && !/^walmart/i.test(name)) {
+        const key = name.toLowerCase();
+        if (
+          name &&
+          name.length > 2 &&
+          !/^(?:walmart|delivered|shipped|canceled|cancelled|returned|pickup|delivery|order\s+details|view\s+details|reorder|buy\s+again)/i.test(name) &&
+          !seenItemNames.has(key)
+        ) {
+          seenItemNames.add(key);
           items.push({ productName: name, quantity: 1 });
         }
       }
@@ -1350,6 +1390,7 @@
           status: resp.status,
           url: resp.url || parsed.href,
           contentType: resp.headers?.get?.("content-type") || "",
+          retryAfter: resp.headers?.get?.("retry-after") || null,
           text,
         };
       } catch (err) {

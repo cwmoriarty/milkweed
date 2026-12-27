@@ -9,6 +9,7 @@ import { BaseConnector } from "./baseConnector.js";
 import { NormalizedReceipt, NormalizedItem, parseValidDate } from "../engine/models.js";
 import { parseHtmlDocument } from "../utils/htmlParser.js";
 import { logDiag, throwIfAborted, fetchWithTimeout } from "../utils/diag.js";
+import { retryWithBackoff } from "../utils/resilience.js";
 import {
   normalizeAccountEmail,
   findEmailInText,
@@ -158,6 +159,9 @@ export class TargetConnector extends BaseConnector {
           const name = String(c?.name || "").trim();
           const val = String(c?.value || "").trim();
           if (!name || val.length < 4) continue;
+          if (typeof c?.expirationDate === "number" && c.expirationDate * 1000 < Date.now() - 30_000) {
+            continue;
+          }
 
           // Target member profile cookies (`SECTOK`, `guestLogonId`, `loyaltyid`) only exist for signed-in sessions
           const isMemberProfileCookie =
@@ -380,6 +384,7 @@ export class TargetConnector extends BaseConnector {
     if (!browserAPI?.tabs?.sendMessage) return null;
 
     const tryTabs = async (tabList) => {
+      let lastFail = null;
       for (const tab of tabList) {
         throwIfAborted(signal);
         if (!tab?.id) continue;
@@ -439,30 +444,47 @@ export class TargetConnector extends BaseConnector {
               this.preferTabProxy = true;
               return { ok: true, status: proxyRes.status || 200, url: proxyRes.url || url, data: parsed, via: "tabProxy" };
             }
+          } else if (proxyRes && typeof proxyRes.status === "number") {
+            const failObj = {
+              ok: false,
+              status: proxyRes.status,
+              url: proxyRes.url || url,
+              data: null,
+              via: "tabProxy",
+              ...(proxyRes.retryAfter ? { retryAfter: proxyRes.retryAfter } : {}),
+            };
+            if (proxyRes.status === 429 || (proxyRes.status >= 500 && proxyRes.status < 600)) {
+              return failObj;
+            }
+            lastFail = failObj;
           }
         } catch (e) {
           if (e?.name === "AbortError") throw e;
           logDiag("targetConnector.tabProxy", e);
         }
       }
-      return null;
+      return lastFail;
     };
 
     const existingTabs = await this._queryTargetTabs();
     const fromExisting = existingTabs.length > 0 ? await tryTabs(existingTabs) : null;
     if (fromExisting?.ok) return fromExisting;
+    if (fromExisting && (fromExisting.status === 429 || (fromExisting.status >= 500 && fromExisting.status < 600))) {
+      return fromExisting;
+    }
 
     if (allowAutoTab) {
       const autoTab = await this._ensureAutoProxyTab();
       if (autoTab?.id && !existingTabs.some((t) => t.id === autoTab.id)) {
         const fromAuto = await tryTabs([autoTab]);
         if (fromAuto?.ok) return fromAuto;
+        if (fromAuto) return fromAuto;
       }
     }
-    return null;
+    return fromExisting || null;
   }
 
-  async _fetchTargetApiJson(url, { allowAutoTab = false, signal = null } = {}) {
+  async _fetchTargetApiJsonOnce(url, { allowAutoTab = false, signal = null } = {}) {
     throwIfAborted(signal);
     const apiKey = await this._resolveApiKey();
     const headers = {
@@ -470,12 +492,17 @@ export class TargetConnector extends BaseConnector {
       "x-api-key": apiKey,
     };
 
+    let proxiedFirst = null;
     if (this.preferTabProxy) {
-      const proxiedFirst = await this._tryTargetTabProxy(url, headers, { allowAutoTab, signal });
+      proxiedFirst = await this._tryTargetTabProxy(url, headers, { allowAutoTab, signal });
       if (proxiedFirst?.ok) return proxiedFirst;
+      if (proxiedFirst && (proxiedFirst.status === 429 || (proxiedFirst.status >= 500 && proxiedFirst.status < 600))) {
+        return proxiedFirst;
+      }
     }
 
     let directStatus = 0;
+    let directRetryAfter = null;
     try {
       const resp = await fetchWithTimeout(
         url,
@@ -483,6 +510,7 @@ export class TargetConnector extends BaseConnector {
         20_000
       );
       directStatus = resp?.status || 0;
+      directRetryAfter = resp?.headers?.get?.("retry-after") || null;
       if (resp?.ok && !this._isLoginRedirect(resp.url)) {
         let data = null;
         if (typeof resp.json === "function") {
@@ -497,6 +525,14 @@ export class TargetConnector extends BaseConnector {
         if (data && typeof data === "object") {
           return { ok: true, status: resp.status || 200, url: resp.url || url, data };
         }
+      } else if (directStatus === 429 || (directStatus >= 500 && directStatus < 600)) {
+        return {
+          ok: false,
+          status: directStatus,
+          url: resp?.url || url,
+          data: null,
+          ...(directRetryAfter ? { retryAfter: directRetryAfter } : {}),
+        };
       }
     } catch (e) {
       if (signal?.aborted || e?.name === "AbortError") throw e;
@@ -529,9 +565,24 @@ export class TargetConnector extends BaseConnector {
     if (!this.preferTabProxy) {
       const proxied = await this._tryTargetTabProxy(url, headers, { allowAutoTab, signal });
       if (proxied?.ok) return proxied;
+      if (proxied?.via === "tabProxy") return proxied;
     }
 
-    return { ok: false, status: directStatus, url, data: null };
+    if (proxiedFirst?.via === "tabProxy") return proxiedFirst;
+    return {
+      ok: false,
+      status: directStatus,
+      url,
+      data: null,
+      ...(directRetryAfter ? { retryAfter: directRetryAfter } : {}),
+    };
+  }
+
+  async _fetchTargetApiJson(url, { allowAutoTab = false, signal = null } = {}) {
+    return retryWithBackoff(
+      () => this._fetchTargetApiJsonOnce(url, { allowAutoTab, signal }),
+      { label: "Target API", maxRetries: 2, baseDelayMs: 500, signal }
+    );
   }
 
   async _fetchTargetProfileEmail({ allowAutoTab = false, signal = null } = {}) {
@@ -577,11 +628,19 @@ export class TargetConnector extends BaseConnector {
 
   _extractEmailFromOrderPayload(obj) {
     if (!obj || typeof obj !== "object") return null;
-    const addrList = Array.isArray(obj.addresses)
+    const addrList = (Array.isArray(obj.addresses)
       ? obj.addresses
       : obj.addresses && typeof obj.addresses === "object"
         ? [obj.addresses]
-        : [];
+        : []
+    ).filter((a) => {
+      if (!a || typeof a !== "object") return false;
+      const types = Array.isArray(a.types) ? a.types : a.address_type ? [a.address_type] : a.type ? [a.type] : [];
+      if (types.some((t) => /ship|recipient|delivery|store|pickup|warehouse|location/i.test(String(t || "")))) {
+        return false;
+      }
+      return true;
+    });
     const candidates = [
       obj.guest_email,
       obj.customer_email,
@@ -590,10 +649,8 @@ export class TargetConnector extends BaseConnector {
       obj.guest?.email,
       obj.guest?.email_address,
       obj.billing_address?.email,
-      obj.shipping_address?.email,
       ...addrList.flatMap((a) => [a?.email, a?.email_address]),
       obj.payment_summary?.email,
-      obj.fulfillments?.[0]?.recipient?.email,
       obj.order_information?.[0]?.guest_email,
     ];
     for (const c of candidates) {
@@ -613,7 +670,9 @@ export class TargetConnector extends BaseConnector {
     ).filter((a) => {
       if (!a || typeof a !== "object") return false;
       const types = Array.isArray(a.types) ? a.types : a.address_type ? [a.address_type] : a.type ? [a.type] : [];
-      if (types.some((t) => /store|pickup|warehouse|location/i.test(String(t || "")))) return false;
+      if (types.some((t) => /ship|recipient|delivery|store|pickup|warehouse|location/i.test(String(t || "")))) {
+        return false;
+      }
       if (a.store_id || a.location_id) return false;
       const fn = String(a.first_name || a.firstName || "").trim();
       if (fn && a.city && fn.toLowerCase() === String(a.city).trim().toLowerCase()) return false;
@@ -626,11 +685,7 @@ export class TargetConnector extends BaseConnector {
       obj.guest?.firstName ||
       obj.billing_address?.first_name ||
       obj.billing_address?.firstName ||
-      obj.shipping_address?.first_name ||
-      obj.shipping_address?.firstName ||
       addrFirst ||
-      obj.fulfillments?.[0]?.recipient?.first_name ||
-      obj.fulfillments?.[0]?.recipient?.firstName ||
       obj.first_name ||
       obj.firstName ||
       "";
@@ -654,9 +709,8 @@ export class TargetConnector extends BaseConnector {
         const probeStatus = Number(probe?.status || 0);
         const probeRevoked =
           !probe?.ok &&
-          (probeStatus === 401 || probeStatus === 403) &&
-          !hasRefreshableSession &&
-          (probe?.via === "tabProxy" || (await this._queryTargetTabs()).length > 0);
+          (probeStatus === 401 || probeStatus === 403 || this._isLoginRedirect(probe?.url)) &&
+          (probe?.via === "tabProxy" || (!hasRefreshableSession && (await this._queryTargetTabs()).length > 0));
         if (probeRevoked) {
           await cacheConnectorEmail(this.id, null);
           await cacheConnectorLabel(this.id, null);
@@ -746,6 +800,7 @@ export class TargetConnector extends BaseConnector {
         };
       }
       await cacheConnectorEmail(this.id, null);
+      await cacheConnectorLabel(this.id, null);
       return { authenticated: false };
     } catch (e) {
       logDiag("targetConnector.checkAuthStatus", e);
@@ -781,6 +836,8 @@ export class TargetConnector extends BaseConnector {
     ];
     const streamLabel = purchaseType === "STORE" ? "Target Circle in-store" : "online";
     const seenAcrossEndpoints = new Set();
+    let anyCompletedCleanly = false;
+    let lastStopReason = "";
 
     for (const endpoint of endpointBases) {
       let succeededOnEndpoint = false;
@@ -912,6 +969,7 @@ export class TargetConnector extends BaseConnector {
         }
       }
 
+      lastStopReason = stopReason;
       if (succeededOnEndpoint) {
         onProgress?.(
           `Target (${streamLabel}): ${seenInStream.size} receipt(s) from ${endpoint.path} (${pagesFetched} page(s), ${stopReason}).`
@@ -921,7 +979,25 @@ export class TargetConnector extends BaseConnector {
           `Target (${streamLabel}): ${endpoint.path} returned no orders (${stopReason}).`
         );
       }
-      if (succeededOnEndpoint && streamCompleted && !degradedMode) break;
+      if (succeededOnEndpoint && streamCompleted && !degradedMode) {
+        anyCompletedCleanly = true;
+        break;
+      }
+    }
+
+    if (!anyCompletedCleanly) {
+      if (lastStopReason === "max_pages") {
+        this.lastFetchWarnings.push(
+          `Target (${streamLabel}): reached ${maxPages}-page cap (${seenAcrossEndpoints.size} receipt(s)); older receipts may be missing.`
+        );
+      } else if (
+        seenAcrossEndpoints.size > 0 ||
+        (lastStopReason && lastStopReason !== "empty_page" && !/^HTTP (0|401|403)$/.test(lastStopReason))
+      ) {
+        this.lastFetchWarnings.push(
+          `Target (${streamLabel}): incomplete history (${lastStopReason || "degraded"}); some receipts may be missing.`
+        );
+      }
     }
   }
 
@@ -931,7 +1007,7 @@ export class TargetConnector extends BaseConnector {
       const missingTotal = !(r.totalAmount > 0);
       const missingItems = r.lineItems.length === 0;
       const missingSplitPrices =
-        r.lineItems.length > 1 && r.lineItems.some((it) => it.unitPrice === null || it.unitPrice === 0);
+        r.lineItems.length > 1 && r.lineItems.some((it) => it.unitPrice === null);
       return missingTotal || missingItems || missingSplitPrices;
     });
 
@@ -948,6 +1024,11 @@ export class TargetConnector extends BaseConnector {
     });
 
     const enrichCap = candidates.length > 100 ? 250 : candidates.length > 40 ? 120 : 40;
+    if (candidates.length > enrichCap) {
+      this.lastFetchWarnings.push(
+        `Target: detail enrichment capped at ${enrichCap} of ${candidates.length} order(s).`
+      );
+    }
     const toEnrich = candidates.slice(0, enrichCap);
     const concurrency = 5;
     for (let i = 0; i < toEnrich.length; i += concurrency) {
@@ -1034,7 +1115,7 @@ export class TargetConnector extends BaseConnector {
     cutoff.setDate(cutoff.getDate() - lookbackDays);
     const pageSize = 20;
     const maxPages =
-      lookbackDays >= 3650 ? 250 : lookbackDays >= 1825 ? 150 : lookbackDays >= 1095 ? 100 : lookbackDays >= 365 ? 50 : lookbackDays >= 90 ? 15 : 6;
+      lookbackDays >= 3650 ? 250 : lookbackDays >= 1825 ? 150 : lookbackDays >= 1095 ? 100 : lookbackDays >= 365 ? 50 : lookbackDays >= 90 ? 15 : 12;
 
     try {
       const hasPerm = await this.hasPermissions();
@@ -1214,11 +1295,11 @@ export class TargetConnector extends BaseConnector {
         ) || 1;
       const rawLinePrice = parseMoney(line.price, null);
       const unitPrice = parseMoney(
-        itemObj.unit_price ??
+        line.unit_price ??
+          itemObj.unit_price ??
           itemObj.current_price ??
-          itemObj.list_price ??
-          line.unit_price ??
-          (rawLinePrice != null ? Math.round((rawLinePrice / qty) * 100) / 100 : null),
+          (rawLinePrice != null ? Math.round((rawLinePrice / qty) * 100) / 100 : null) ??
+          itemObj.list_price,
         null
       );
       const productId = itemObj.tcin || itemObj.dpci || line.tcin || line.dpci;
@@ -1248,13 +1329,69 @@ export class TargetConnector extends BaseConnector {
     });
 
     const summary = o.summary || o.order_payment_snapshot || {};
-    const totalAmount = parseMoney(
+    const signedTotal = parseMoney(
       summary.grand_total ?? o.total_amount ?? o.order_total ?? o.grand_total,
       0
     );
+    const totalAmount = signedTotal < 0 ? Math.abs(signedTotal) : signedTotal;
 
-    // Skip completely canceled $0 orders
-    if (totalAmount <= 0 && activeLines.length === 0 && rawLines.length > 0) {
+    const rawPayments = Array.isArray(o.payment_transactions)
+      ? o.payment_transactions
+      : Array.isArray(o.payments)
+      ? o.payments
+      : Array.isArray(summary.payments)
+      ? summary.payments
+      : [];
+
+    const isVoidOrPendingPayment = (p) => {
+      const st = String(p?.status || p?.transaction_status || p?.payment_status || "").toUpperCase();
+      return /VOID|CANCEL|DECLIN|FAIL|EXPIRED|REVERSAL|PENDING/i.test(st);
+    };
+    const isRefundPayment = (p) => {
+      const txType = String(p?.transaction_type || p?.type || p?.payment_action || "").toUpperCase();
+      const amt = parseMoney(p?.amount, null);
+      return /REFUND|CREDIT_RETURN|RETURN/i.test(txType) || (amt !== null && amt < 0);
+    };
+
+    const settledPayments = rawPayments.filter((p) => p && !isVoidOrPendingPayment(p));
+    const refundPayments = settledPayments.filter((p) => isRefundPayment(p));
+    const payments = settledPayments.filter((p) => !isRefundPayment(p));
+
+    const refundPaymentSum = Math.round(
+      refundPayments.reduce((acc, p) => acc + Math.abs(parseMoney(p?.amount, 0) || 0), 0) * 100
+    ) / 100;
+    const explicitRefund = parseMoney(
+      o.refund_amount ?? o.total_refund ?? summary.refund_amount ?? summary.total_refund,
+      null
+    );
+    const returnedLinesSum = Math.round(
+      rawLines
+        .filter((line) => {
+          const sk = String(line.fulfillment_spec?.status?.key || line.status?.key || "").toUpperCase();
+          return /RETURN|REFUND/i.test(sk);
+        })
+        .reduce((acc, line) => {
+          const lp = parseMoney(line.price ?? line.unit_price ?? line.item?.unit_price, 0) || 0;
+          return acc + Math.abs(lp);
+        }, 0) * 100
+    ) / 100;
+    const isRefundOrder =
+      signedTotal < 0 || /RETURN|REFUND/i.test(String(o.order_status || o.status || ""));
+    const refundAmount =
+      signedTotal < 0
+        ? Math.abs(signedTotal)
+        : explicitRefund !== null && explicitRefund > 0
+          ? explicitRefund
+          : refundPaymentSum > 0
+            ? refundPaymentSum
+            : isRefundOrder && totalAmount > 0
+              ? totalAmount
+              : returnedLinesSum > 0
+                ? returnedLinesSum
+                : null;
+
+    // Skip completely canceled $0 orders (unless it is a return/refund receipt)
+    if (totalAmount <= 0 && !(refundAmount > 0) && activeLines.length === 0 && rawLines.length > 0) {
       return null;
     }
 
@@ -1264,14 +1401,6 @@ export class TargetConnector extends BaseConnector {
       items[0].unitPrice = computedUnit;
       items[0].price = computedUnit;
     }
-
-    const payments = Array.isArray(o.payment_transactions)
-      ? o.payment_transactions
-      : Array.isArray(o.payments)
-      ? o.payments
-      : Array.isArray(summary.payments)
-      ? summary.payments
-      : [];
 
     const paymentLabel = (p) =>
       String(
@@ -1283,7 +1412,8 @@ export class TargetConnector extends BaseConnector {
           ""
       );
 
-    const isGiftOrRewardTender = (p) => /gift|circle\s*reward|reward|ebt/i.test(paymentLabel(p));
+    const isGiftOrRewardTender = (p) =>
+      /gift|circle\s*(?:reward|earning)|reward|merchandise\s*credit|store\s*credit|ebt/i.test(paymentLabel(p));
     const cardPayments = payments.filter((p) => p && !isGiftOrRewardTender(p));
     const cardPayment = cardPayments[0] || null;
     const giftCardPaymentSum = payments
@@ -1320,9 +1450,12 @@ export class TargetConnector extends BaseConnector {
             .map((p) => {
               const amt = parseMoney(p?.amount, null);
               if (!(amt > 0)) return null;
+              const pNum = String(p?.last4 || p?.card_number || p?.account_number || "").replace(/\D/g, "");
+              const pLast4 = pNum.length >= 4 ? pNum.slice(-4) : null;
               return {
                 amount: amt,
                 date: p?.transaction_date || p?.created_at || null,
+                ...(pLast4 ? { last4: pLast4 } : {}),
               };
             })
             .filter(Boolean)
@@ -1349,12 +1482,13 @@ export class TargetConnector extends BaseConnector {
       o.created_at ||
       null;
 
+    const isPureRefund = signedTotal < 0 || (isRefundOrder && !(signedTotal > 0));
     return new NormalizedReceipt({
       sourcePlatform: "target",
       merchantName: "Target",
       orderId,
       orderDate: rawDate,
-      totalAmount,
+      totalAmount: signedTotal < 0 ? null : totalAmount,
       subtotal: parseMoney(summary.total_product_price ?? summary.subtotal ?? o.subtotal, null),
       tax: parseMoney(
         summary.total_tax ?? summary.total_taxes ?? summary.tax_amount ?? summary.taxes ?? o.tax_amount,
@@ -1367,9 +1501,11 @@ export class TargetConnector extends BaseConnector {
       tip,
       giftCardAmount,
       netChargedAmount,
+      refundAmount,
       paymentMethod: cardLast4 ? { cardBrand, last4: cardLast4 } : null,
       lineItems: items,
       shipments,
+      status: isPureRefund ? "REFUND" : "COMPLETED",
       rawRef: isStore
         ? `https://www.target.com/orders/stores/${orderId}`
         : `https://www.target.com/orders/${orderId}`,

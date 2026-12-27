@@ -18,7 +18,7 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-monarch-enhancements-style";
-  const STYLE_VERSION = "14";
+  const STYLE_VERSION = "15";
   const KILL_GOLDI_DIRECT_KEY = "milkweed_kill_goldi";
   const RECONCILED_ORDERS_KEY = "milkweed_reconciled_orders";
   const ACCOUNTS_AVG_ATTR = "data-milkweed-accounts-avg";
@@ -1934,7 +1934,7 @@
     const monarchOrange = isWarmNativeOrange(monarchOrangeRaw) ? monarchOrangeRaw : null;
     const monarchBlue = rootStyle?.getPropertyValue("--chart-fill-blue")?.trim();
     const nativeSpendingOrange =
-      widget.sampledNativeOrange || monarchOrange || (dark ? "#ff692d" : "#f25f22");
+      widget.sampledNativeOrange || monarchOrange || (dark ? "#ff692d" : "#c2410c");
     const cardStyle = ref ? window.getComputedStyle(ref) : null;
 
     const cardBg =
@@ -1963,24 +1963,24 @@
       cardShadow,
       fontFamily,
       textPrimary: dark ? "#f5f4f1" : "#191918",
-      textSecondary: dark ? "#9c9a94" : "#6f6e69",
+      textSecondary: dark ? "#9c9a94" : "#5e554a",
       divider: dark ? "rgba(255, 255, 255, 0.07)" : "rgba(25, 25, 24, 0.08)",
       gridLine: dark ? "rgba(255, 255, 255, 0.08)" : "rgba(25, 25, 24, 0.08)",
       zeroLine: dark ? "rgba(255, 255, 255, 0.24)" : "rgba(25, 25, 24, 0.22)",
-      earningColor: monarchGreen || (dark ? "#29b87a" : "#1f9d6b"),
+      earningColor: monarchGreen || (dark ? "#29b87a" : "#187a52"),
       spendingOrangeColor: nativeSpendingOrange,
       spendingColor: nativeSpendingOrange,
       netBarColor: monarchBlue || (dark ? "#38bdf8" : "#0284c7"),
       netLineColor: dark ? "#f5f4f1" : "#191918",
-      previousColor: dark ? "#9c9a94" : "#8b8983",
+      previousColor: dark ? "#9c9a94" : "#66645e",
       buttonBorder: dark ? "rgba(255, 255, 255, 0.16)" : "rgba(25, 25, 24, 0.15)",
       buttonHoverBg: dark ? "rgba(255, 255, 255, 0.07)" : "rgba(25, 25, 24, 0.06)",
       menuBg: dark ? "#242422" : "#ffffff",
       menuBorder: dark ? "rgba(255, 255, 255, 0.12)" : "rgba(25, 25, 24, 0.12)",
       menuHeaderBg: dark ? "rgba(255, 255, 255, 0.05)" : "rgba(25, 25, 24, 0.045)",
       menuHoverBg: dark ? "rgba(255, 255, 255, 0.06)" : "rgba(25, 25, 24, 0.05)",
-      menuActiveBg: dark ? "rgba(9, 121, 156, 0.34)" : "rgba(9, 121, 156, 0.13)",
-      menuActiveText: dark ? "#3cc3f0" : "#066c8e",
+      menuActiveBg: dark ? "rgba(116, 198, 157, 0.16)" : "rgba(45, 106, 79, 0.11)",
+      menuActiveText: dark ? "#74c69d" : "#2d6a4f",
       tooltipBg: dark ? "#1c1c1a" : "#ffffff",
       tooltipBorder: dark ? "rgba(255, 255, 255, 0.14)" : "rgba(25, 25, 24, 0.12)",
     };
@@ -1996,6 +1996,13 @@
     }
     style.setAttribute("data-mw-ver", STYLE_VERSION);
     style.textContent = `
+      :root {
+        --mw-focus-ring: #2d6a4f;
+      }
+      html.dark,
+      html[data-theme="dark"] {
+        --mw-focus-ring: #74c69d;
+      }
       /* Replace native Spending card contents in-place so there is strictly ONE Spending graph */
       [data-milkweed-enhanced-spending="1"] > :not(#${PULLDOWN_CARD_ID}) {
         display: none !important;
@@ -2142,7 +2149,7 @@
         transition: background-color 120ms ease, border-color 120ms ease;
       }
       .mw-mode-pulldown-btn:focus-visible {
-        outline: 2px solid #3cc3f0;
+        outline: 2px solid var(--mw-focus-ring, #2d6a4f);
         outline-offset: 2px;
       }
       .mw-mode-pulldown-chevron {
@@ -2199,7 +2206,7 @@
         transition: background-color 120ms ease, color 120ms ease;
       }
       .mw-earn-icon-btn:focus-visible {
-        outline: 2px solid #3cc3f0;
+        outline: 2px solid var(--mw-focus-ring, #2d6a4f);
         outline-offset: 2px;
       }
       .mw-earn-menu-popover {
@@ -2288,7 +2295,7 @@
         margin-top: 2px;
       }
       .mw-earn-menu-item:focus-visible {
-        outline: 2px solid #3cc3f0;
+        outline: 2px solid var(--mw-focus-ring, #2d6a4f);
         outline-offset: -2px;
       }
       .mw-menu-sep {
@@ -2470,7 +2477,7 @@
         cursor: grabbing;
       }
       .mw-chart-scroll-viewport:focus-visible {
-        outline: 2px solid #3cc3f0;
+        outline: 2px solid var(--mw-focus-ring, #2d6a4f);
         outline-offset: -2px;
         border-radius: 6px;
       }
@@ -2509,7 +2516,7 @@
         cursor: not-allowed;
       }
       .mw-zoom-btn:focus-visible {
-        outline: 2px solid #3cc3f0;
+        outline: 2px solid var(--mw-focus-ring, #2d6a4f);
         outline-offset: 1px;
       }
       .mw-expanded-hint {
@@ -2957,6 +2964,26 @@
       }
       #${CONFIG_PAGE_ID} .mw-cfg-ext-link:hover {
         text-decoration: underline;
+      }
+      #${CONFIG_PAGE_ID} .mw-cfg-logout-link::after {
+        content: " · Sign out ↗";
+        opacity: 0;
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--mw-cfg-muted, #a1a19d);
+        transition: opacity 120ms ease;
+      }
+      #${CONFIG_PAGE_ID} .mw-cfg-logout-link:hover::after,
+      #${CONFIG_PAGE_ID} .mw-cfg-logout-link:focus-visible::after {
+        opacity: 1;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #${CONFIG_PAGE_ID} *, #${CONFIG_PAGE_ID} *::before, #${CONFIG_PAGE_ID} *::after,
+        #${PULLDOWN_CARD_ID} *, dialog#${EXPANDED_DIALOG_ID} * {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+        }
       }
       #${CONFIG_PAGE_ID} .mw-cfg-notice {
         padding: 9px 12px;
@@ -3699,13 +3726,6 @@
     subtitle.textContent = COMPARE_META[widget.selectedRange].headerSuffix;
 
     titleGroup.append(modeBtn, modePopover, subtitle);
-
-    if (isExpanded) {
-      const hint = document.createElement("span");
-      hint.className = "mw-expanded-hint";
-      hint.textContent = "· Pinch, wheel, or +/− to zoom · Scroll or drag to pan";
-      titleGroup.appendChild(hint);
-    }
 
     // Right actions: [Zoom toolbar in expanded view] + Expand/Collapse button (left of ...) + ... Compare button
     const actions = document.createElement("div");
@@ -4537,12 +4557,20 @@
     const xTicks = isExpanded
       ? computeZoomAdaptiveXAxisTicks(data, widget.selectedRange, zoom)
       : computeXAxisTicks(data, widget.selectedRange);
-    for (const xt of xTicks) {
+    const xRightEdge = isExpanded ? plotSvgWidth : plotOriginX + plotW;
+    for (let xi = 0; xi < xTicks.length; xi++) {
+      const xt = xTicks[xi];
       const x = xForDay(xt.day);
+      const anchor =
+        xi === 0 && x < plotOriginX + 26
+          ? "start"
+          : xi === xTicks.length - 1 && x > xRightEdge - 26
+            ? "end"
+            : "middle";
       const textEl = createSvgEl("text", {
         x,
         y: padTop + plotH + 20,
-        "text-anchor": "middle",
+        "text-anchor": anchor,
         fill: palette.textSecondary,
         "font-size": "12",
         "font-weight": "400",
@@ -6283,6 +6311,7 @@
         const link = document.createElement("a");
         link.className = "mw-invite-replacement-link";
         link.setAttribute("href", targetHref);
+        link.setAttribute("title", "Milkweed — Settings");
         link.setAttribute("aria-label", "Milkweed configuration");
 
         const iconSpan = document.createElement("span");
@@ -6688,14 +6717,15 @@
     header.append(titleGroup, headActions);
     sections.push(header);
 
-    const makeSwitch = ({ id, key, checked, labelId, onToggle }) => {
+    const makeSwitch = ({ id, key, checked, labelId, ariaLabel, onToggle }) => {
       const sw = document.createElement("button");
       sw.type = "button";
       if (id) sw.id = id;
       sw.className = "mw-cfg-switch";
       sw.setAttribute("role", "switch");
       if (key) sw.setAttribute("data-mw-cfg-switch", key);
-      if (labelId) sw.setAttribute("aria-labelledby", labelId);
+      if (ariaLabel) sw.setAttribute("aria-label", ariaLabel);
+      else if (labelId) sw.setAttribute("aria-labelledby", labelId);
       sw.setAttribute("aria-checked", checked ? "true" : "false");
       const thumb = document.createElement("span");
       thumb.className = "mw-cfg-switch-thumb";
@@ -6772,7 +6802,7 @@
         id: `mw-cfg-conn-${conn.id}`,
         key: `connector:${conn.id}`,
         checked: Boolean(conn.enabled),
-        labelId: lblId,
+        ariaLabel: `Enable ${conn.displayName}`,
         onToggle: async (next, switchEl) => {
           configPageState.permissionNeededFor = null;
           const res = await sendBackgroundBridgeMessage({
@@ -6858,10 +6888,11 @@
         const logoutHref = toSafeHttpHref(live?.logoutUrl || conn.logoutUrl || DEFAULT_CONNECTOR_LOGOUT_URLS[conn.id]);
         if (logoutHref) {
           const outA = document.createElement("a");
-          outA.className = "mw-cfg-ext-link";
+          outA.className = "mw-cfg-ext-link mw-cfg-logout-link";
           outA.setAttribute("href", logoutHref);
           outA.setAttribute("target", "_blank");
           outA.setAttribute("rel", "noopener noreferrer");
+          outA.setAttribute("aria-label", `Sign out of ${conn.displayName} (${accountLabel})`);
           outA.title = `Sign out of ${conn.displayName}`;
           outA.textContent = accountLabel;
           right.appendChild(outA);
@@ -6944,7 +6975,7 @@
     syncCard.append(
       makeSelectConfigRow(
         "mw-cfg-lookback",
-        "Lookback window",
+        "Lookback",
         [
           { value: "30", label: "30 days" },
           { value: "60", label: "60 days" },
@@ -6963,7 +6994,7 @@
       ),
       makeSelectConfigRow(
         "mw-cfg-tolerance",
-        "Amount tolerance",
+        "Tolerance",
         [
           { value: "0.00", label: "Exact" },
           { value: "0.01", label: "±$0.01" },
@@ -6981,7 +7012,7 @@
       ),
       makeSelectConfigRow(
         "mw-cfg-tolerance-days",
-        "Days tolerance",
+        "Days",
         [
           { value: "0", label: "Same day" },
           { value: "3", label: "±3 days" },
@@ -7000,7 +7031,7 @@
       ),
       makeSelectConfigRow(
         "mw-cfg-split-mode",
-        "Multi-item orders",
+        "Multi-item",
         [
           { value: "split", label: "Itemized splits" },
           { value: "single", label: "Single category" },
@@ -7013,7 +7044,7 @@
       ),
       makeSelectConfigRow(
         "mw-cfg-custom-tag",
-        "Extra tag on synced charges",
+        "Extra tag",
         (() => {
           const savedTag = String(sidebarSettings.customTag || "");
           const opts = [{ value: "", label: "None" }];
@@ -7041,7 +7072,7 @@
     autoRow.className = "mw-cfg-row";
     const autoLbl = document.createElement("span");
     autoLbl.id = "mw-cfg-autosync-label";
-    autoLbl.textContent = "Auto-sync exact 1:1 matches in background";
+    autoLbl.textContent = "Auto-sync exact matches";
     const autoSw = makeSwitch({
       id: "mw-cfg-autosync",
       key: "autoSyncTier1",
@@ -7055,12 +7086,12 @@
     autoRow.append(autoLbl, autoSw);
     syncCard.appendChild(autoRow);
 
-    const ignoredRow = document.createElement("div");
-    ignoredRow.className = "mw-cfg-row";
-    const ignoredLbl = document.createElement("span");
-    ignoredLbl.textContent = `Ignored retail charges: ${configPageState.ignoredCount || 0}`;
-    ignoredRow.appendChild(ignoredLbl);
     if (configPageState.ignoredCount > 0) {
+      const ignoredRow = document.createElement("div");
+      ignoredRow.className = "mw-cfg-row";
+      const ignoredLbl = document.createElement("span");
+      ignoredLbl.textContent = `Ignored charges: ${configPageState.ignoredCount}`;
+      ignoredRow.appendChild(ignoredLbl);
       const clearBtn = document.createElement("button");
       clearBtn.type = "button";
       clearBtn.className = "mw-cfg-btn mw-cfg-btn-xs";
@@ -7073,25 +7104,25 @@
         }
       });
       ignoredRow.appendChild(clearBtn);
+      syncCard.appendChild(ignoredRow);
     }
-    syncCard.appendChild(ignoredRow);
     sections.push(syncCard);
 
-    // 4. Monarch Interface Card
+    // 4. Monarch UI Card
     const uiCard = document.createElement("section");
     uiCard.className = "mw-cfg-card";
-    uiCard.setAttribute("aria-label", "Monarch Interface");
+    uiCard.setAttribute("aria-label", "Monarch UI");
 
     const uTitle = document.createElement("h2");
     uTitle.className = "mw-cfg-card-title";
-    uTitle.textContent = "Monarch Interface";
+    uTitle.textContent = "Monarch UI";
     uiCard.appendChild(uTitle);
 
     const killRow = document.createElement("div");
     killRow.className = "mw-cfg-row";
     const killLbl = document.createElement("span");
     killLbl.id = "mw-cfg-kill-goldi-label";
-    killLbl.textContent = "Kill Goldi (disable all AI)";
+    killLbl.textContent = "Kill Goldi (disable AI)";
     const killSw = makeSwitch({
       id: "mw-cfg-kill-goldi",
       key: "killGoldi",
@@ -7111,7 +7142,7 @@
     evsRow.className = "mw-cfg-row";
     const evsLbl = document.createElement("span");
     evsLbl.id = "mw-cfg-evs-label";
-    evsLbl.textContent = "Earning versus Spending chart & multi-year comparisons";
+    evsLbl.textContent = "Earning vs Spending chart";
     const evsSw = makeSwitch({
       id: "mw-cfg-evs-chart",
       key: "enableEvsChart",
@@ -7142,19 +7173,9 @@
     const dActions = document.createElement("div");
     dActions.className = "mw-cfg-row-right";
 
-    const scanGoBtn = document.createElement("button");
-    scanGoBtn.type = "button";
-    scanGoBtn.className = "mw-cfg-btn mw-cfg-btn-primary mw-cfg-btn-xs";
-    scanGoBtn.textContent = "Scan receipts on Retail Sync →";
-    scanGoBtn.addEventListener("click", () => {
-      navigateSpa("/transactions/retail-sync");
-      setTimeout(() => {
-        window.dispatchEvent(new CustomEvent("milkweed:trigger-retail-sync-scan"));
-      }, 60);
-    });
-
     const copyDiagBtn = document.createElement("button");
     copyDiagBtn.type = "button";
+    copyDiagBtn.id = "mw-cfg-copy-diag";
     copyDiagBtn.className = "mw-cfg-btn mw-cfg-btn-xs";
     copyDiagBtn.textContent = "Copy debug info";
     copyDiagBtn.addEventListener("click", async () => {
@@ -7171,12 +7192,23 @@
       }
     });
 
-    dActions.append(scanGoBtn, copyDiagBtn);
+    dActions.append(copyDiagBtn);
     dHead.append(dTitle, dActions);
     diagCard.appendChild(dHead);
     sections.push(diagCard);
 
+    const activeEl = document.activeElement;
+    const restoreId = activeEl && page.contains?.(activeEl) && activeEl.id ? activeEl.id : "";
+    const restoreSwitchKey =
+      !restoreId && activeEl && page.contains?.(activeEl)
+        ? activeEl.getAttribute?.("data-mw-cfg-switch") || ""
+        : "";
     replaceChildrenSafe(page, sections);
+    if (restoreId) {
+      document.getElementById(restoreId)?.focus?.();
+    } else if (restoreSwitchKey) {
+      page.querySelector?.(`[data-mw-cfg-switch="${restoreSwitchKey}"]`)?.focus?.();
+    }
   }
 
   function teardownMilkweedConfigPage() {

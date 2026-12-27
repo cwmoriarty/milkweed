@@ -98,6 +98,7 @@ export function resolveMonarchTransactionCap(daysBack, baseCap = 3000) {
 /**
  * Compute a minimal set of substring search roots from merchant patterns so multi-year
  * Monarch scans can filter server-side instead of paging through tens of thousands of rows.
+ * Returns null if any active short prefix (like `"sp *"`) would be dropped and must be matched client-side.
  */
 export function computeMinimalSearchRoots(patterns = []) {
   const cleaned = [];
@@ -117,6 +118,216 @@ export function computeMinimalSearchRoots(patterns = []) {
     roots.push(cand);
   }
   return roots;
+}
+
+/**
+ * Word-boundary safe merchant pattern matching for Monarch transactions.
+ * Short patterns (<= 3 chars like "aws", "sp ", "on") require token boundaries so
+ * "aws" never matches "Shaw's" and "sp " never matches "Crisp Salad".
+ */
+export function matchesRetailMerchantPattern(combinedLower, rawPattern) {
+  const pat = String(rawPattern || "").toLowerCase();
+  if (!pat) return false;
+  if (pat === "sp *" || pat === "sp ") {
+    return /(?:^|[\s\-_/])sp\s*(?:\*|\s)/.test(combinedLower);
+  }
+  const trimmed = pat.replace(/[*]/g, "").trim();
+  if (!trimmed) return false;
+  if (trimmed.length <= 3) {
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:[^a-z0-9]|$)`, "i").test(combinedLower);
+  }
+  return combinedLower.includes(trimmed);
+}
+
+const CATEGORY_ALIAS_MAP = Object.freeze({
+  "pet food & supplies": ["pets", "pet care", "pet supplies", "pet food"],
+  "healthcare & medical": ["medical", "health", "healthcare", "pharmacy", "doctor"],
+  "kids & baby": ["child care", "baby", "kids", "children", "family"],
+  "auto maintenance": ["auto & transport", "auto", "car maintenance", "automotive"],
+  "gas": ["gas & fuel", "gas", "fuel", "auto & transport"],
+  "home supplies": ["home", "household", "home improvement", "shopping"],
+  "personal care": ["personal", "beauty", "health & wellness", "toiletries"],
+  "books": ["books & media", "education", "entertainment"],
+  "subscriptions": ["streaming", "entertainment", "software"],
+  "office supplies": ["office", "business", "electronics & software"],
+  "electronics": ["electronics & software", "technology", "shopping"],
+  "clothing": ["clothing & accessories", "apparel", "shopping"],
+  "dining & coffee": ["restaurants & bars", "coffee shops", "dining", "restaurants", "food & dining"],
+});
+
+export function resolveMonarchCategoryFromMap(categoryCache, categoryIdOrName) {
+  if (!categoryIdOrName || !(categoryCache instanceof Map) || categoryCache.size === 0) return null;
+  const raw = String(categoryIdOrName).trim();
+  const lower = raw.toLowerCase();
+  if (categoryCache.has(lower)) return categoryCache.get(lower);
+
+  for (const id of categoryCache.values()) {
+    if (id === raw) return id;
+  }
+
+  // Exact alias match first (e.g. "Pet Food & Supplies" -> "Pets", "Healthcare & Medical" -> "Medical")
+  const aliases = CATEGORY_ALIAS_MAP[lower] || [];
+  for (const alias of aliases) {
+    if (categoryCache.has(alias)) return categoryCache.get(alias);
+  }
+
+  // Word-boundary prefix match (never let 1-3 char custom categories like "C" or "Sub" hijack unrelated categories)
+  for (const [name, id] of categoryCache.entries()) {
+    const minLen = Math.min(name.length, lower.length);
+    if (minLen < 4) continue;
+    if (
+      (name.startsWith(lower) && (name.length === lower.length || /[\s&/-]/.test(name[lower.length]))) ||
+      (lower.startsWith(name) && (lower.length === name.length || /[\s&/-]/.test(lower[name.length])))
+    ) {
+      return id;
+    }
+  }
+  return null;
+}
+
+export function parseMonarchJsonText(text, operationName = "query") {
+  const raw = String(text || "").trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch (_) {
+    const looksHtml = /^<!doctype|^<html|^<\?/i.test(raw);
+    const err = new Error(
+      looksHtml
+        ? "Monarch returned an HTML page instead of GraphQL JSON (session expired or security check). Refresh Monarch and retry."
+        : `Monarch returned invalid JSON for ${operationName || "query"}.`
+    );
+    err.status = looksHtml ? 401 : 502;
+    err.code = looksHtml ? "MONARCH_AUTH_FAILED" : "MONARCH_BAD_RESPONSE";
+    throw err;
+  }
+}
+
+export async function detectMonarchSessionCookie(browserAPI) {
+  if (!browserAPI?.cookies?.getAll) return false;
+  const nowSec = Date.now() / 1000;
+  for (const domain of ["monarch.com", "monarchmoney.com"]) {
+    try {
+      const cookies = await browserAPI.cookies.getAll({ domain });
+      for (const c of cookies || []) {
+        if (!c?.value || c.value.length < 16) continue;
+        if (typeof c.expirationDate === "number" && c.expirationDate > 0 && c.expirationDate < nowSec) continue;
+        const lower = String(c.name || "").toLowerCase();
+        if (lower === "session_id" || lower === "sessionid" || lower.includes("auth") || lower.includes("token")) {
+          if (lower.includes("csrf") || lower.includes("xsrf")) continue;
+          return true;
+        }
+      }
+    } catch (_) {
+      // ignore cookie probe errors
+    }
+  }
+  return false;
+}
+
+export async function openSilentMonarchProxyTab(browserAPI, signal = null) {
+  if (!browserAPI?.tabs?.create) return null;
+  if (signal?.aborted) return null;
+  let tab = null;
+  try {
+    tab = await browserAPI.tabs.create({ url: "https://app.monarch.com/dashboard", active: false });
+  } catch (_) {
+    return null;
+  }
+  if (!tab?.id) return null;
+  const tabId = tab.id;
+  if (tab.status === "complete") return tabId;
+  await new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearInterval(poller);
+      browserAPI.tabs?.onUpdated?.removeListener?.(onUpdated);
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    };
+    const onUpdated = (id, info) => {
+      if (id === tabId && info?.status === "complete") finish();
+    };
+    const onAbort = () => finish();
+    const timer = setTimeout(finish, 10_000);
+    const poller = setInterval(async () => {
+      try {
+        const cur = await browserAPI.tabs?.get?.(tabId);
+        if (!cur || cur.status === "complete") finish();
+      } catch (_) {
+        finish();
+      }
+    }, 250);
+    browserAPI.tabs?.onUpdated?.addListener?.(onUpdated);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+  return tabId;
+}
+
+export async function inspectMonarchCookiesForToken(browserAPI, diag) {
+  if (!browserAPI?.cookies?.getAll) return null;
+  const nowSec = Date.now() / 1000;
+  for (const domain of ["monarch.com", "monarchmoney.com"]) {
+    try {
+      const cookies = await browserAPI.cookies.getAll({ domain });
+      for (const c of cookies || []) {
+        const lower = (c.name || "").toLowerCase();
+        diag.cookiesSeen.push({
+          domain: c.domain,
+          name: c.name,
+          httpOnly: Boolean(c.httpOnly),
+          sameSite: c.sameSite || null,
+          len: (c.value || "").length,
+        });
+        if (typeof c.expirationDate === "number" && c.expirationDate > 0 && c.expirationDate < nowSec) continue;
+        if (lower.includes("csrf") || lower.includes("xsrf")) continue;
+        if ((lower.includes("token") || lower.includes("auth")) && c.value && c.value.length > 20) {
+          return { value: c.value, httpOnly: Boolean(c.httpOnly) };
+        }
+      }
+    } catch (e) {
+      diag.cookiesSeen.push({ domain, err: e?.message || String(e) });
+    }
+  }
+  return null;
+}
+
+export async function fetchMonarchCsrfCookie(browserAPI, preferredDomain = "monarch.com", onErr = null) {
+  if (!browserAPI?.cookies?.getAll) return null;
+  const domains = preferredDomain === "monarchmoney.com"
+    ? ["monarchmoney.com", "monarch.com"]
+    : ["monarch.com", "monarchmoney.com"];
+  for (const domain of domains) {
+    try {
+      const cookies = await browserAPI.cookies.getAll({ domain });
+      const csrf = (cookies || []).find(c => c.name.toLowerCase() === "csrftoken" && c.value);
+      if (csrf?.value) return csrf.value;
+    } catch (e) { onErr?.(e); }
+  }
+  return null;
+}
+
+export function extractLiveSchemaSummary(data) {
+  const allTxField = (data?.queryType?.fields || []).find(f => f.name === "allTransactions");
+  const connFields =
+    allTxField?.type?.fields ||
+    allTxField?.type?.ofType?.fields ||
+    data?.allTxConn?.fields ||
+    [];
+  const resultsField = connFields.find(f => f.name === "results");
+  return {
+    ok: true,
+    allTransactionsArgs: (allTxField?.args || []).map(a => a.name),
+    connFieldNames: connFields.map(f => f.name),
+    resultsArgs: (resultsField?.args || []).map(a => a.name),
+    txFieldNames: (data?.txType?.fields || []).map(f => f.name),
+    filterInputNames: (data?.filterInput?.inputFields || []).map(f => f.name),
+    updateInputNames: (data?.updateInput?.inputFields || []).map(f => f.name),
+  };
 }
 
 /**

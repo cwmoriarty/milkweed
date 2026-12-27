@@ -17,7 +17,7 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-transaction-map-style";
-  const STYLE_VERSION = "3";
+  const STYLE_VERSION = "4";
   const SIDEBAR_MAP_NAV_ID = "milkweed-sidebar-map-nav";
   const MAP_TAB_LINK_ATTR = "data-milkweed-map-tab-link";
   const HIDDEN_NATIVE_MAP_ATTR = "data-milkweed-hidden-map-native";
@@ -159,6 +159,8 @@
     selectedPlaceKey: null,
     hoveredClusterKey: null,
     txVisibleLimit: 150,
+    unlocatedVisibleLimit: 150,
+    placeTxVisibleLimit: 40,
     // Geocoding progress
     geocoding: false,
     geocodeDone: 0,
@@ -450,7 +452,7 @@
     ctx.fillStyle = muted;
     ctx.font = '500 12.5px ui-monospace, Menlo, monospace';
     const rangeTxt = `${state.startDate || (state.daysBack === "all" ? "All time" : `${state.daysBack}d`)} — ${state.endDate || "today"}  ·  ${formatMoney(totalSpend)} across ${locations.length} places  ·  ${formatCoordsBadge(state.centerLat, state.centerLng, state.zoom)}`;
-    ctx.fillText(rangeTxt, 52, 88);
+    ctx.fillText(rangeTxt, 52, 88, W - 104);
 
     ctx.fillStyle = accent;
     ctx.font = '600 12px Georgia, serif';
@@ -467,17 +469,34 @@
     ctx.lineTo(W - 52, 106);
     ctx.stroke();
 
-    // Draw live map viewport inside double cartographic mat
+    // Draw live map viewport inside double cartographic mat with aspect-preserving center crop
+    const topBySpend = [...locations].sort((a, b) => b.spend - a.spend || b.count - a.count);
+    const hasFooter = topBySpend.length > 0;
     const mapX = 52;
     const mapY = 122;
     const mapW = W - 104;
-    const mapH = H - 216;
+    const mapH = hasFooter ? H - 216 : H - 160;
     ctx.save();
     ctx.beginPath();
     ctx.rect(mapX, mapY, mapW, mapH);
     ctx.clip();
     try {
-      ctx.drawImage(mapCanvasEl, mapX, mapY, mapW, mapH);
+      const srcW = Number(mapCanvasEl.width) || mapW;
+      const srcH = Number(mapCanvasEl.height) || mapH;
+      const srcAspect = srcW / Math.max(1, srcH);
+      const dstAspect = mapW / Math.max(1, mapH);
+      let sx = 0;
+      let sy = 0;
+      let sw = srcW;
+      let sh = srcH;
+      if (srcAspect > dstAspect) {
+        sw = srcH * dstAspect;
+        sx = (srcW - sw) / 2;
+      } else if (srcAspect < dstAspect) {
+        sh = srcW / dstAspect;
+        sy = (srcH - sh) / 2;
+      }
+      ctx.drawImage(mapCanvasEl, sx, sy, sw, sh, mapX, mapY, mapW, mapH);
     } catch (_) {
       ctx.fillStyle = dark ? "#141614" : "#ebe5d8";
       ctx.fillRect(mapX, mapY, mapW, mapH);
@@ -487,24 +506,26 @@
     ctx.lineWidth = 1.5;
     ctx.strokeRect(mapX + 0.5, mapY + 0.5, mapW - 1, mapH - 1);
 
-    // Bottom top-places ledger bar
-    ctx.fillStyle = muted;
-    ctx.font = '600 11px ui-monospace, Menlo, monospace';
-    ctx.fillText("TOP LOCATIONS", 52, H - 64);
-    let tx = 52;
-    const ty = H - 44;
-    ctx.font = '500 12.5px system-ui, -apple-system, sans-serif';
-    for (const loc of locations.slice(0, 5)) {
-      const seg = `${loc.label} (${formatMoney(loc.spend)} · ${loc.count})`;
-      const sw = ctx.measureText(seg).width + 24;
-      if (tx + sw > W - 52) break;
-      ctx.fillStyle = accent;
-      ctx.beginPath();
-      ctx.arc(tx + 4, ty - 4, 3.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = ink;
-      ctx.fillText(seg, tx + 12, ty);
-      tx += sw + 10;
+    // Bottom top-places ledger bar (omitted when no mapped places)
+    if (hasFooter) {
+      ctx.fillStyle = muted;
+      ctx.font = '600 11px ui-monospace, Menlo, monospace';
+      ctx.fillText("TOP LOCATIONS", 52, H - 64);
+      let tx = 52;
+      const ty = H - 44;
+      ctx.font = '500 12.5px system-ui, -apple-system, sans-serif';
+      for (const loc of topBySpend.slice(0, 5)) {
+        const seg = `${loc.label} (${formatMoney(loc.spend)} · ${loc.count})`;
+        const sw = ctx.measureText(seg).width + 24;
+        if (tx + sw > W - 52) break;
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.arc(tx + 4, ty - 4, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = ink;
+        ctx.fillText(seg, tx + 12, ty);
+        tx += sw + 10;
+      }
     }
 
     out.toBlob((blob) => {
@@ -797,14 +818,20 @@
         align-items: center;
         min-block-size: 28px;
         padding: 4px 10px;
-        border-radius: 999px;
-        border: 1px solid rgba(116, 198, 157, 0.35);
-        background: rgba(116, 198, 157, 0.12);
-        color: #74c69d;
+        border-radius: 3px;
+        border: 1px solid rgba(45, 106, 79, 0.35);
+        background: rgba(45, 106, 79, 0.11);
+        color: #2d6a4f;
         font-size: 12.5px;
         font-weight: 600;
         text-decoration: none;
         cursor: pointer;
+      }
+      html[data-theme="dark"] .mw-map-subnav-link,
+      html.dark .mw-map-subnav-link {
+        border-color: rgba(116, 198, 157, 0.35);
+        background: rgba(116, 198, 157, 0.12);
+        color: #74c69d;
       }
       .mw-map-subnav-link[aria-current="page"] {
         background: #2d6a4f;
@@ -1201,16 +1228,20 @@
         cursor: pointer;
         box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
       }
-      #${MAP_PAGE_ID} .mw-map-zoom-controls button:hover {
+      #${MAP_PAGE_ID} .mw-map-zoom-controls button:hover:not(:disabled) {
         background: var(--mw-map-accent);
         color: var(--mw-map-accent-ink);
+      }
+      #${MAP_PAGE_ID} .mw-map-zoom-controls button:disabled {
+        opacity: 0.42;
+        cursor: not-allowed;
       }
       #${MAP_PAGE_ID} .mw-map-pick-banner {
         position: absolute;
         inset-block-start: 12px;
         inset-inline-start: 12px;
         padding: 7px 12px;
-        border-radius: 8px;
+        border-radius: 4px;
         background: var(--mw-map-accent);
         color: var(--mw-map-accent-ink);
         font-size: 12.5px;
@@ -1224,7 +1255,7 @@
         position: absolute;
         pointer-events: none;
         padding: 6px 10px;
-        border-radius: 8px;
+        border-radius: 4px;
         background: var(--mw-map-card);
         border: 1px solid var(--mw-map-border);
         color: var(--mw-map-text);
@@ -1232,6 +1263,13 @@
         box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
         max-inline-size: 240px;
         z-index: 4;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #${MAP_PAGE_ID} *, #${MAP_PAGE_ID} *::before, #${MAP_PAGE_ID} *::after {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+        }
       }
       #${MAP_PAGE_ID} .mw-map-credit {
         position: absolute;
@@ -1841,7 +1879,7 @@
               ? String(cl.count)
               : "";
       if (badgeText) {
-        ctx.fillStyle = isSelected || isHovered ? "#ffffff" : accentInk;
+        ctx.fillStyle = isSelected || isHovered ? "#1f1b16" : accentInk;
         ctx.font = `700 ${badgeText.length > 4 ? 9.5 : 11}px system-ui, -apple-system, sans-serif`;
         ctx.fillText(badgeText, cl.x, cl.y + 0.5);
       }
@@ -2054,6 +2092,14 @@
       byDay.set(tx.date, cur);
     }
 
+    const endD = state.endDate ? new Date(`${state.endDate}T12:00:00Z`) : new Date();
+    const spanDays = state.daysBack === "all" ? 370 : Math.min(Number(state.daysBack) || 180, 370);
+    const startD = new Date(endD.getTime() - spanDays * 86_400_000);
+    // Align to Sunday start so rows match Sun–Sat cleanly
+    startD.setUTCDate(startD.getUTCDate() - startD.getUTCDay());
+    const stripStartIso = startD.toISOString().slice(0, 10);
+    const stripEndIso = endD.toISOString().slice(0, 10);
+
     const head = document.createElement("div");
     head.className = "mw-map-cal-head";
     const title = document.createElement("h2");
@@ -2061,7 +2107,7 @@
     title.textContent =
       state.selectedDate
         ? `Daily activity · Filtered to ${state.selectedDate}`
-        : `Daily activity (${state.startDate || (state.daysBack === "all" ? "all time" : `${state.daysBack}d`)} – ${state.endDate || "today"})`;
+        : `Daily activity (${stripStartIso} – ${stripEndIso})`;
 
     const legend = document.createElement("div");
     legend.className = "mw-map-cal-legend";
@@ -2092,12 +2138,6 @@
     }
     head.append(title, legend);
     card.appendChild(head);
-
-    const endD = state.endDate ? new Date(`${state.endDate}T12:00:00Z`) : new Date();
-    const spanDays = state.daysBack === "all" ? 370 : Math.min(Number(state.daysBack) || 180, 370);
-    const startD = new Date(endD.getTime() - spanDays * 86_400_000);
-    // Align to Sunday start so rows match Sun–Sat cleanly
-    startD.setUTCDate(startD.getUTCDate() - startD.getUTCDay());
 
     const vals = [];
     for (const v of byDay.values()) {
@@ -2907,14 +2947,30 @@
 
       const zoomControls = document.createElement("div");
       zoomControls.className = "mw-map-zoom-controls";
-      const makeZoomBtn = (label, aria, onClick) => {
+      const makeZoomBtn = (label, aria, onClick, id = "") => {
         const b = document.createElement("button");
         b.type = "button";
+        if (id) b.id = id;
         b.textContent = label;
+        b.title = aria;
         b.setAttribute("aria-label", aria);
         b.addEventListener("click", onClick);
         return b;
       };
+      const homeBtn = makeZoomBtn(
+        "⌂",
+        state.homeCenter ? "Center on home area" : "Home area unavailable",
+        () => {
+          if (state.homeCenter) {
+            state.centerLat = state.homeCenter.lat;
+            state.centerLng = state.homeCenter.lng;
+            state.zoom = 11;
+            scheduleCanvasPaint();
+          }
+        },
+        "mw-map-home-btn"
+      );
+      homeBtn.disabled = !state.homeCenter;
       zoomControls.append(
         makeZoomBtn("+", "Zoom in", () => {
           state.zoom = Math.min(MAX_ZOOM, state.zoom + 1);
@@ -2930,14 +2986,7 @@
           fitCameraToLocations(locs, rect?.width || 760, rect?.height || 520);
           scheduleCanvasPaint();
         }),
-        makeZoomBtn("⌂", "Center on home area", () => {
-          if (state.homeCenter) {
-            state.centerLat = state.homeCenter.lat;
-            state.centerLng = state.homeCenter.lng;
-            state.zoom = 11;
-            scheduleCanvasPaint();
-          }
-        })
+        homeBtn
       );
 
       const credit = document.createElement("div");
@@ -2959,6 +3008,13 @@
     }
 
     mapCanvasEl.classList?.toggle?.("is-picking", Boolean(state.pickOnMapMode));
+    const liveHomeBtn = stage.querySelector?.("#mw-map-home-btn");
+    if (liveHomeBtn) {
+      liveHomeBtn.disabled = !state.homeCenter;
+      const homeLabel = state.homeCenter ? "Center on home area" : "Home area unavailable";
+      liveHomeBtn.title = homeLabel;
+      liveHomeBtn.setAttribute("aria-label", homeLabel);
+    }
     const creditEl = stage.querySelector?.(".mw-map-credit");
     if (creditEl) {
       creditEl.textContent = !state.hasTilePermission || state.provider === "vector" ? "Offline basemap" : state.provider === "osm" ? "© OpenStreetMap" : "© Esri";
@@ -2989,20 +3045,37 @@
     const tablist = document.createElement("div");
     tablist.className = "mw-map-tablist";
     tablist.setAttribute("role", "tablist");
-    for (const t of [
+    const mapTabDefs = [
       { k: "locations", label: `Places (${locations.length})` },
       { k: "transactions", label: `Charges (${filtered.length})` },
       { k: "unlocated", label: `Unlocated (${unlocated.length})` },
-    ]) {
+    ];
+    for (let ti = 0; ti < mapTabDefs.length; ti++) {
+      const t = mapTabDefs[ti];
       const tabBtn = document.createElement("button");
       tabBtn.type = "button";
+      tabBtn.id = `mw-map-tab-${t.k}`;
       tabBtn.className = "mw-map-tab";
       tabBtn.setAttribute("role", "tab");
-      tabBtn.setAttribute("aria-selected", state.sidebarTab === t.k ? "true" : "false");
+      const isSelectedTab = state.sidebarTab === t.k;
+      tabBtn.setAttribute("aria-selected", isSelectedTab ? "true" : "false");
+      tabBtn.tabIndex = isSelectedTab ? 0 : -1;
       tabBtn.textContent = t.label;
       tabBtn.addEventListener("click", () => {
         state.sidebarTab = t.k;
         renderMapPageContents();
+      });
+      tabBtn.addEventListener("keydown", (e) => {
+        let nextIdx = -1;
+        if (e.key === "ArrowRight") nextIdx = (ti + 1) % mapTabDefs.length;
+        else if (e.key === "ArrowLeft") nextIdx = (ti + mapTabDefs.length - 1) % mapTabDefs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = mapTabDefs.length - 1;
+        if (nextIdx < 0) return;
+        e.preventDefault();
+        state.sidebarTab = mapTabDefs[nextIdx].k;
+        renderMapPageContents();
+        document.getElementById(`mw-map-tab-${mapTabDefs[nextIdx].k}`)?.focus?.();
       });
       tablist.appendChild(tabBtn);
     }
@@ -3073,6 +3146,7 @@
         trigger.append(top, meta);
         trigger.addEventListener("click", () => {
           state.selectedPlaceKey = isSel ? null : loc.key;
+          state.placeTxVisibleLimit = 40;
           if (!isSel) {
             state.centerLat = loc.lat;
             state.centerLng = loc.lng;
@@ -3106,19 +3180,20 @@
         if (isSel) {
           const subList = document.createElement("div");
           subList.className = "mw-map-tx-sublist";
-          const gmapsUrl = buildGoogleMapsUrl(loc.lat, loc.lng, loc.label);
-          if (gmapsUrl) {
-            const gmapsLink = document.createElement("a");
-            gmapsLink.className = "mw-map-btn mw-map-btn-xs mw-map-gmaps-link";
-            gmapsLink.href = gmapsUrl;
-            gmapsLink.target = "_blank";
-            gmapsLink.rel = "noopener noreferrer";
-            gmapsLink.textContent = "Open in Google Maps ↗";
-            gmapsLink.setAttribute("aria-label", `Open ${loc.label} in Google Maps`);
-            subList.appendChild(gmapsLink);
-          }
-          for (const tx of loc.transactions.slice(0, 40)) {
+          for (const tx of loc.transactions.slice(0, state.placeTxVisibleLimit)) {
             subList.appendChild(buildTxRowElement(tx));
+          }
+          if (loc.transactions.length > state.placeTxVisibleLimit) {
+            const moreSubBtn = document.createElement("button");
+            moreSubBtn.type = "button";
+            moreSubBtn.className = "mw-map-btn mw-map-btn-xs";
+            moreSubBtn.style.width = "100%";
+            moreSubBtn.textContent = `Show more (${loc.transactions.length - state.placeTxVisibleLimit} remaining)`;
+            moreSubBtn.addEventListener("click", () => {
+              state.placeTxVisibleLimit += 40;
+              renderMapPageContents();
+            });
+            subList.appendChild(moreSubBtn);
           }
           li.appendChild(subList);
         }
@@ -3136,9 +3211,27 @@
           const locLine = document.createElement("button");
           locLine.type = "button";
           locLine.className = "mw-map-loc-trigger";
-          locLine.textContent = `📍 ${tx.label} (${sourceBadgeLabel(tx.source, tx.isOnline)})`;
           locLine.style.fontSize = "11.5px";
           locLine.style.color = "var(--mw-map-muted)";
+          locLine.style.flexDirection = "row";
+          locLine.style.alignItems = "center";
+          locLine.style.gap = "4px";
+          const pinSvg = createSvgEl("svg", {
+            width: "12",
+            height: "12",
+            viewBox: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "2",
+            "stroke-linecap": "round",
+            "stroke-linejoin": "round",
+            "aria-hidden": "true",
+          });
+          pinSvg.appendChild(createSvgEl("path", { d: "M12 21s-6-5.2-6-10a6 6 0 1 1 12 0c0 4.8-6 10-6 10Z" }));
+          pinSvg.appendChild(createSvgEl("circle", { cx: "12", cy: "11", r: "2.2" }));
+          const pinText = document.createElement("span");
+          pinText.textContent = `${tx.label} (${sourceBadgeLabel(tx.source, tx.isOnline)})`;
+          locLine.append(pinSvg, pinText);
           locLine.addEventListener("click", () => {
             state.selectedPlaceKey = `${tx.lat.toFixed(3)},${tx.lng.toFixed(3)}`;
             state.centerLat = tx.lat;
@@ -3178,12 +3271,54 @@
         ul.appendChild(moreLi);
       }
     } else {
-      for (const tx of unlocated.slice(0, 150)) {
+      for (const tx of unlocated.slice(0, state.unlocatedVisibleLimit)) {
         const li = document.createElement("li");
         li.className = "mw-map-loc-card";
         li.appendChild(buildTxRowElement(tx));
         ul.appendChild(li);
       }
+      if (unlocated.length > state.unlocatedVisibleLimit) {
+        const moreLi = document.createElement("li");
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "mw-map-btn";
+        moreBtn.style.width = "100%";
+        moreBtn.textContent = `Show more (${unlocated.length - state.unlocatedVisibleLimit} remaining)`;
+        moreBtn.addEventListener("click", () => {
+          state.unlocatedVisibleLimit += 150;
+          renderMapPageContents();
+        });
+        moreLi.appendChild(moreBtn);
+        ul.appendChild(moreLi);
+      }
+    }
+
+    const activeCount =
+      state.sidebarTab === "locations"
+        ? locations.length
+        : state.sidebarTab === "transactions"
+          ? filtered.length
+          : unlocated.length;
+    const hasActiveFilter = Boolean(state.searchQuery.trim() || state.categoryFilter || state.selectedDate);
+    if (activeCount === 0 && hasActiveFilter) {
+      const emptyLi = document.createElement("li");
+      emptyLi.className = "mw-map-loc-card";
+      emptyLi.style.alignItems = "flex-start";
+      const emptyMsg = document.createElement("span");
+      emptyMsg.style.color = "var(--mw-map-muted)";
+      emptyMsg.textContent = "No items match the current filters.";
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "mw-map-btn mw-map-btn-xs";
+      clearBtn.textContent = "Clear filters";
+      clearBtn.addEventListener("click", () => {
+        state.searchQuery = "";
+        state.categoryFilter = "";
+        state.selectedDate = "";
+        renderMapPageContents();
+      });
+      emptyLi.append(emptyMsg, clearBtn);
+      ul.appendChild(emptyLi);
     }
 
     listScroll.appendChild(ul);
@@ -3198,11 +3333,16 @@
     split.append(stage, sidebar);
     children.push(split);
 
+    const activeEl = document.activeElement;
     const searchWasFocused =
-      searchInputEl && (document.activeElement === searchInputEl || page.querySelector?.(":focus") === searchInputEl);
+      searchInputEl && (activeEl === searchInputEl || page.querySelector?.(":focus") === searchInputEl);
+    const restoreFocusId =
+      !searchWasFocused && activeEl && page.contains?.(activeEl) && activeEl.id ? activeEl.id : "";
     replaceChildrenSafe(page, children);
     if (searchWasFocused && document.activeElement !== searchInputEl) {
       searchInputEl.focus?.();
+    } else if (restoreFocusId) {
+      document.getElementById(restoreFocusId)?.focus?.();
     }
     scheduleCanvasPaint();
   }

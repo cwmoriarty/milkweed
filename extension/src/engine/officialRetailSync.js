@@ -140,7 +140,7 @@ export function extractOrderRefsFromNote(notes, merchantHint = "") {
     pushRef(m[1], "amazon");
   }
 
-  const storePathRe = /https?:\/\/(?:www\.|pay\.)?(target\.com|walmart\.com|costco\.com|shop\.app|shop\.com)\/[^\s"'<>]*?\/(?:orders|receipts?)(?:\/details)?\/([A-Za-z0-9-]{4,})/gi;
+  const storePathRe = /https?:\/\/(?:www\.|pay\.)?(target\.com|walmart\.com|costco\.com|shop\.app|shop\.com)\/[^\s"'<>]*?\/(?:orders|receipts?)(?:\/(?:details|stores))?\/([A-Za-z0-9-]{4,})/gi;
   while ((m = storePathRe.exec(text)) !== null) {
     const host = m[1].toLowerCase();
     const plat = host.includes("target")
@@ -302,7 +302,23 @@ export async function syncReconciledLedgerFromMonarchTransactions(rawTransaction
   }
 
   // Backfill orders from "Retail Sync"-tagged transactions' receipt notes/URLs
+  // Track distinct debit transaction amounts per order key so split shipments sum accurately.
   const now = Date.now();
+  const debitSumsByKey = new Map();
+  for (const t of syncedRows) {
+    if (Number(t.amount || 0) > 0) continue;
+    const merchantLabel = t.merchant?.name || t.plaidName || "Retail";
+    const refs = extractOrderRefsFromNote(t.notes, merchantLabel);
+    const absAmt = Math.abs(Number(t.amount || 0));
+    const txIdStr = String(t.id);
+    for (const ref of refs) {
+      const key = makeReconciledLedgerKey(ref.sourcePlatform, ref.orderId);
+      if (!key) continue;
+      if (!debitSumsByKey.has(key)) debitSumsByKey.set(key, new Map());
+      debitSumsByKey.get(key).set(txIdStr, absAmt);
+    }
+  }
+
   for (const t of syncedRows) {
     const merchantLabel = t.merchant?.name || t.plaidName || "Retail";
     const refs = extractOrderRefsFromNote(t.notes, merchantLabel);
@@ -320,9 +336,12 @@ export async function syncReconciledLedgerFromMonarchTransactions(rawTransaction
       const nextSyncState = Boolean(t.hasSplitTransactions || t.isSplitTransaction)
         ? "split"
         : (prev?.syncState || "synced");
+      const summedDebits = debitSumsByKey.has(key)
+        ? Array.from(debitSumsByKey.get(key).values()).reduce((s, a) => s + a, 0)
+        : absAmt;
       const nextAmount = isCredit
         ? Number(prev?.amount || 0)
-        : Math.round(Math.max(Number(prev?.amount || 0), absAmt) * 100) / 100;
+        : Math.round(Math.max(Number(prev?.amount || 0), summedDebits) * 100) / 100;
 
       if (
         !prev ||
@@ -522,13 +541,19 @@ export function normalizeOfficialRetailOrder(orderNode) {
     }
   }
 
-  if (refundedTotal <= 0 && unlinkedRefundTxs.length > 0) {
+  // Prefer exact post-tax unlinkedRefundTxs over pre-tax line-item refund sums
+  if (unlinkedRefundTxs.length > 0) {
     refundedTotal = Math.round(unlinkedRefundTxs.reduce((s, r) => s + r.amount, 0) * 100) / 100;
   }
 
-  const allDebitsLinked = debitTxs.length > 0 && debitTxs.every(d => d.linked);
+  const unlinkedDebits = debitTxs.filter(d => !d.linked);
+  const allDebitsLinked = debitTxs.length > 0 && unlinkedDebits.length === 0;
   const isRefundOnly = allDebitsLinked && refundedTotal > 0;
-  const shipments = debitTxs.map(({ amount, date }) => ({ amount, date }));
+  const shipments = unlinkedDebits.map(({ amount, date }) => ({ amount, date }));
+  const singleUnlinkedDebit =
+    unlinkedDebits.length === 1 && unlinkedDebits[0].amount > 0
+      ? Math.round(unlinkedDebits[0].amount * 100) / 100
+      : null;
 
   return new NormalizedReceipt({
     orderId,
@@ -540,8 +565,11 @@ export function normalizeOfficialRetailOrder(orderNode) {
     tax: tax || null,
     shipping: shipping || null,
     tip: tipAmount || null,
+    tipIncludedInTotal: tipAmount > 0,
     giftCardAmount: giftCardApplied || null,
+    netChargedAmount: singleUnlinkedDebit,
     refundAmount: refundedTotal || null,
+    refunds: unlinkedRefundTxs,
     items,
     shipments: shipments.length > 1 ? shipments : [],
     orderUrl: typeof orderNode.orderUrl === "string" ? orderNode.orderUrl : (typeof orderNode.url === "string" ? orderNode.url : ""),
@@ -552,10 +580,11 @@ export function normalizeOfficialRetailOrder(orderNode) {
 
 /**
  * Deduplicate and merge receipts from Milkweed's direct connectors and Monarch's
- * official Retail Sync extension. Direct connector receipts take precedence.
+ * official Retail Sync extension. Direct connector receipts take precedence, while
+ * enriching missing items/refunds/tips from matching official receipts.
  */
 export function mergeAndDeduplicateReceipts(directReceipts = [], officialReceipts = []) {
-  const seen = new Set();
+  const byKey = new Map();
   const directShopOrderIds = new Set();
   const merged = [];
 
@@ -569,6 +598,27 @@ export function mergeAndDeduplicateReceipts(directReceipts = [], officialReceipt
     return `${plat}::${oid}`;
   };
 
+  const enrichDirectFromOfficial = (target, official) => {
+    if (!target || !official) return;
+    if ((!target.items || target.items.length === 0) && Array.isArray(official.items) && official.items.length > 0) {
+      target.lineItems = official.items;
+      target.items = official.items;
+    }
+    if ((target.refundAmount === null || target.refundAmount <= 0) && official.refundAmount > 0) {
+      target.refundAmount = official.refundAmount;
+    }
+    if ((!Array.isArray(target.refunds) || target.refunds.length === 0) && Array.isArray(official.refunds) && official.refunds.length > 0) {
+      target.refunds = official.refunds;
+    }
+    if ((target.tip === null || target.tip <= 0) && official.tip > 0) {
+      target.tip = official.tip;
+      target.tipIncludedInTotal = Boolean(official.tipIncludedInTotal);
+    }
+    if ((target.giftCardAmount === null || target.giftCardAmount <= 0) && official.giftCardAmount > 0) {
+      target.giftCardAmount = official.giftCardAmount;
+    }
+  };
+
   for (const r of directReceipts || []) {
     if (!r) continue;
     const plat = String(r?.sourcePlatform || "").trim().toLowerCase();
@@ -577,8 +627,8 @@ export function mergeAndDeduplicateReceipts(directReceipts = [], officialReceipt
       directShopOrderIds.add(oid);
     }
     const k = makeKey(r);
-    if (!seen.has(k)) {
-      seen.add(k);
+    if (!byKey.has(k)) {
+      byKey.set(k, r);
       merged.push(r);
     }
   }
@@ -592,8 +642,10 @@ export function mergeAndDeduplicateReceipts(directReceipts = [], officialReceipt
       continue;
     }
     const k = makeKey(r);
-    if (!seen.has(k)) {
-      seen.add(k);
+    if (byKey.has(k)) {
+      enrichDirectFromOfficial(byKey.get(k), r);
+    } else {
+      byKey.set(k, r);
       merged.push(r);
     }
   }
@@ -612,11 +664,11 @@ function decodePasteEntities(str) {
     if (low === "nbsp") return " ";
     if (low.startsWith("#x")) {
       const cp = parseInt(low.slice(2), 16);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
     }
     if (low.startsWith("#")) {
       const cp = parseInt(low.slice(1), 10);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : m;
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
     }
     return m;
   });

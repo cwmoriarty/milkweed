@@ -77,6 +77,19 @@ function parseLabeledAmount(rawText, labelPattern) {
   return m ? parseFloat(m[1].replace(/,/g, "")) : null;
 }
 
+function parseDeductionAmount(rawText, labelPattern) {
+  if (!rawText) return null;
+  // Require payment-summary deduction format ("Gift Card Amount: -$50.00", "Gift Card: -$10.00",
+  // "Rewards Points: -$5.00", "Promotional Credit: -$10.00") so product titles like
+  // "Apple Gift Card - $50.00" are never treated as gift-card payment deductions.
+  const re = new RegExp(
+    `\\b(?:${labelPattern})(?:\\s+(?:Amount|Applied|Balance|Credit))?\\s*(?::\\s*-?|-)\\$([0-9]{1,3}(?:,[0-9]{3})*(?:\\.[0-9]{2})?)`,
+    "i"
+  );
+  const m = String(rawText).match(re);
+  return m ? parseFloat(m[1].replace(/,/g, "")) : null;
+}
+
 export class AmazonClient {
   constructor() {
     this.baseUrl = "https://www.amazon.com";
@@ -162,37 +175,53 @@ export class AmazonClient {
     }
   }
 
-  async _sendTabMessageTimed(tabId, msg) {
+  async _sendTabMessageTimed(tabId, msg, { timeoutMs = null, signal = null } = {}) {
+    throwIfAborted(signal);
     const browserAPI = globalThis.browser || globalThis.chrome;
-    const timeoutMs = Math.max(20, Number(this.proxyMessageTimeoutMs) || 22_000);
+    const waitMs = Math.max(20, Number(timeoutMs || this.proxyMessageTimeoutMs) || 22_000);
     return await new Promise((resolve, reject) => {
       let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener?.("abort", onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      };
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        cleanup();
         const err = new Error("Amazon tab proxy timed out");
         err.name = "TimeoutError";
         reject(err);
-      }, timeoutMs);
+      }, waitMs);
       timer?.unref?.();
+      signal?.addEventListener?.("abort", onAbort, { once: true });
       Promise.resolve(browserAPI.tabs.sendMessage(tabId, msg)).then(
         (res) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          cleanup();
           resolve(res);
         },
         (err) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          cleanup();
           reject(err);
         }
       );
     });
   }
 
-  async _sendProxyMessageWithInject(tabId, urlOrMsg) {
+  async _sendProxyMessageWithInject(tabId, urlOrMsg, { timeoutMs = null, signal = null } = {}) {
+    throwIfAborted(signal);
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.tabs?.sendMessage || !tabId) return null;
     const msg =
@@ -201,9 +230,10 @@ export class AmazonClient {
         : urlOrMsg;
     let firstTimedOut = false;
     try {
-      const res = await this._sendTabMessageTimed(tabId, msg);
+      const res = await this._sendTabMessageTimed(tabId, msg, { timeoutMs, signal });
       if (res !== undefined) return res;
     } catch (firstErr) {
+      if (firstErr?.name === "AbortError" || signal?.aborted) throw firstErr;
       if (firstErr?.name === "TimeoutError") firstTimedOut = true;
       if (firstTimedOut || !browserAPI?.scripting?.executeScript) {
         logDiag("amazonClient.sendMessage", firstErr);
@@ -216,9 +246,10 @@ export class AmazonClient {
           target: { tabId },
           files: ["src/content/amazonProxy.js"],
         });
-        const retryRes = await this._sendTabMessageTimed(tabId, msg);
+        const retryRes = await this._sendTabMessageTimed(tabId, msg, { timeoutMs, signal });
         return retryRes !== undefined ? retryRes : null;
       } catch (injectErr) {
+        if (injectErr?.name === "AbortError" || signal?.aborted) throw injectErr;
         logDiag("amazonClient.injectProxy", injectErr);
       }
     }
@@ -288,8 +319,9 @@ export class AmazonClient {
 
   async _tryTabProxyFetch(
     url,
-    { allowAutoTab = true, allowIframeHydration = true, method = "GET", headers = null, body = null } = {}
+    { allowAutoTab = true, allowIframeHydration = true, method = "GET", headers = null, body = null, signal = null } = {}
   ) {
+    throwIfAborted(signal);
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.tabs?.query || !browserAPI?.tabs?.sendMessage) {
       return null;
@@ -308,8 +340,9 @@ export class AmazonClient {
 
     const tryTabs = async (tabsList) => {
       for (const tab of tabsList) {
+        throwIfAborted(signal);
         if (this._isSigninUrl(tab.url)) continue;
-        const res = await this._sendProxyMessageWithInject(tab.id, proxyMsg);
+        const res = await this._sendProxyMessageWithInject(tab.id, proxyMsg, { signal });
         if (
           res?.ok &&
           (res.html ||
@@ -360,13 +393,16 @@ export class AmazonClient {
       method === "GET" && (url.includes("/your-orders/orders") || url.includes("/order-history"));
 
     // Once Safari SameSite=Lax tab proxy has succeeded in this session, prefer it first to avoid wasted 65KB sign-in fetches
+    let triedTabProxy = false;
     if (this._preferTabProxy) {
+      triedTabProxy = true;
       const proxiedFirst = await this._tryTabProxyFetch(url, {
         allowAutoTab,
         allowIframeHydration,
         method,
         headers,
         body,
+        signal,
       });
       if (proxiedFirst?.ok) return proxiedFirst;
       if (proxiedFirst?.redirectedToSignin) directRedirected = true;
@@ -404,16 +440,19 @@ export class AmazonClient {
 
     throwIfAborted(signal);
     // Safari strips SameSite=Lax Amazon cookies on cross-origin extension fetch();
-    // proxy through any open https://www.amazon.com/* tab (or temporary background tab during scans).
-    const proxied = await this._tryTabProxyFetch(url, {
-      allowAutoTab,
-      allowIframeHydration,
-      method,
-      headers,
-      body,
-    });
-    if (proxied?.ok) return proxied;
-    if (proxied?.redirectedToSignin) directRedirected = true;
+    // proxy through any open https://www.amazon.com/* tab (avoiding double proxy calls if already tried).
+    if (!triedTabProxy) {
+      const proxied = await this._tryTabProxyFetch(url, {
+        allowAutoTab,
+        allowIframeHydration,
+        method,
+        headers,
+        body,
+        signal,
+      });
+      if (proxied?.ok) return proxied;
+      if (proxied?.redirectedToSignin) directRedirected = true;
+    }
 
     if (directHtmlFallback !== null) {
       return { ok: true, html: directHtmlFallback, parsedOrders: null, via: "direct", redirectedToSignin: false };
@@ -587,26 +626,33 @@ export class AmazonClient {
     };
 
     // Kick off Digital Orders (Prime Video, Kindle, Subscriptions) in parallel with physical orders
+    this.lastFetchWarnings = [];
     const digitalPromise = includeDigital
       ? (async () => {
           const allDigital = [];
-          const maxDigitalPages = lookbackDays >= 1095 ? 40 : lookbackDays > 90 ? 20 : 4;
-          for (let dPage = 0; dPage < maxDigitalPages; dPage++) {
+          const maxDigitalPages = lookbackDays >= 1095 ? 40 : lookbackDays > 90 ? 20 : 8;
+          let dPage = 0;
+          for (; dPage < maxDigitalPages; dPage++) {
             if (signal?.aborted) break;
             const dUrl =
               dPage === 0
                 ? `${this.baseUrl}/gp/your-account/order-history?opt=digital`
                 : `${this.baseUrl}/gp/your-account/order-history?opt=digital&startIndex=${dPage * 10}`;
-            const batch = await this._fetchOrdersPage(dUrl, diag).catch((e) => {
+            const batch = await this._fetchOrdersPage(dUrl, diag, { signal }).catch((e) => {
+              if (signal?.aborted || e?.name === "AbortError") return [];
               logDiag("amazonClient.digitalOrders", e);
               return [];
             });
             if (signal?.aborted || batch.length === 0) break;
             allDigital.push(...batch);
             const dated = batch.filter((o) => o.orderDate);
-            if (batch.length < 8 || (dated.length > 0 && dated.every((o) => o.orderDate < cutoff))) {
+            if (dated.length > 0 && dated.every((o) => o.orderDate < cutoff)) {
               break;
             }
+          }
+          if (dPage >= maxDigitalPages) {
+            const dWarn = `Amazon Digital: reached ${maxDigitalPages}-page cap; older digital orders may be missing.`;
+            this.lastFetchWarnings.push(dWarn);
           }
           return allDigital;
         })()
@@ -640,7 +686,6 @@ export class AmazonClient {
     };
 
     // 1. Fetch Physical Orders across relevant years with parallel batch pagination
-    this.lastFetchWarnings = [];
     const maxPagesPerYear = lookbackDays >= 365 ? 100 : lookbackDays >= 90 ? 40 : 30;
     try {
       for (const year of years) {
@@ -660,12 +705,13 @@ export class AmazonClient {
         }
 
         if (firstPage.orders.length === 0) {
-          onProgress?.(
-            diag.redirectedToSignin
-              ? `Amazon ${year}: redirected to sign-in (open amazon.com/your-orders in a tab & sign in).`
-              : `Amazon ${year}: 0 order cards returned on page 1.`
-          );
-          if (diag.redirectedToSignin) break;
+          if (diag.redirectedToSignin) {
+            const signWarn = `Amazon ${year}: redirected to sign-in (open amazon.com/your-orders in a tab & sign in).`;
+            this.lastFetchWarnings.push(signWarn);
+            onProgress?.(signWarn);
+            break;
+          }
+          onProgress?.(`Amazon ${year}: 0 order cards returned on page 1.`);
           continue;
         }
 
@@ -693,8 +739,7 @@ export class AmazonClient {
                 pageRes.orders.length === 0 &&
                 !pageRes.explicitZeroOrders &&
                 !diag.redirectedToSignin &&
-                !signal?.aborted &&
-                (allowIframe || p === 1)
+                !signal?.aborted
               ) {
                 pageRes = await this._fetchOrdersPageWithMeta(pUrl, diag, {
                   allowIframeHydration: allowIframe,
@@ -775,8 +820,9 @@ export class AmazonClient {
             (it) => new AmazonItem({ title: it.title, price: it.unitPrice ?? it.price, quantity: it.quantity || 1 })
           );
           if (items.length === 1 && items[0].price === null && raw.totalAmount !== null) {
-            items[0].price = raw.totalAmount;
-            items[0].unitPrice = raw.totalAmount / (items[0].quantity || 1);
+            const unit = Math.round((raw.totalAmount / (items[0].quantity || 1)) * 100) / 100;
+            items[0].price = unit;
+            items[0].unitPrice = unit;
           }
           return new AmazonOrder({
             orderId: raw.orderId,
@@ -848,8 +894,8 @@ export class AmazonClient {
         parseLabeledAmount(headerText || cardText, "\\b(?:Grand\\s+Total|Order\\s+Total|Total(?!\\s+before\\s+tax))\\b") ??
         parseMoney(totalEl?.textContent || headerText || cardText);
 
-      const giftCardAmount = parseLabeledAmount(cardText, "(?:Gift Card|Gift Certificate|Rewards Points)");
-      const tipAmount = parseLabeledAmount(cardText, "(?:Delivery Tip|Driver Tip)");
+      const giftCardAmount = parseDeductionAmount(cardText, "Gift Card|Gift Certificate|Reward(?:s)? Points|Promotional Credit|Courtesy Credit");
+      const tipAmount = parseLabeledAmount(cardText, "\\b(?:Delivery\\s+Tip|Driver\\s+Tip)\\b");
 
       const items = [];
       const itemRows = card.querySelectorAll(".yohtmlc-item, .shipment .a-fixed-left-grid");
@@ -959,13 +1005,14 @@ export class AmazonClient {
       const paymentsUrl = `${this.baseUrl}/cpe/yourpayments/transactions`;
       const cutoff = new Date();
       cutoff.setDate(cutoff.getDate() - (lookbackDays + 14));
-      const maxPages = lookbackDays >= 1095 ? 50 : lookbackDays >= 365 ? 25 : 6;
+      const maxPages = lookbackDays >= 1095 ? 50 : lookbackDays >= 365 ? 25 : lookbackDays > 90 ? 15 : 8;
 
       const collected = new Map();
       const mergeEntries = (list) => {
         let added = 0;
         let datedCount = 0;
         let olderCount = 0;
+        const pageOcc = new Map();
         for (const entry of list || []) {
           const dateKey =
             entry.date instanceof Date && !isNaN(entry.date.getTime())
@@ -975,7 +1022,11 @@ export class AmazonClient {
             datedCount += 1;
             if (entry.date < cutoff) olderCount += 1;
           }
-          const key = `${entry.orderId}|${entry.amount}|${entry.isRefund}|${dateKey}|${entry.last4 || ""}`;
+          // Preserve multiplicity of identical same-day split-shipment swipes on the same page
+          const baseKey = `${entry.orderId}|${entry.amount}|${entry.isRefund}|${dateKey}|${entry.last4 || ""}`;
+          const occ = entry._occ || (pageOcc.get(baseKey) || 0) + 1;
+          pageOcc.set(baseKey, occ);
+          const key = `${baseKey}|#${occ}`;
           if (!collected.has(key)) {
             collected.set(key, entry);
             added += 1;
@@ -984,7 +1035,7 @@ export class AmazonClient {
         return { added, reachedCutoff: datedCount > 0 && olderCount === datedCount };
       };
 
-      let res = await this._fetchHtmlWithTabFallback(paymentsUrl, { allowIframeHydration: false });
+      let res = await this._fetchHtmlWithTabFallback(paymentsUrl, { allowIframeHydration: false, signal });
       if (!res.ok || !res.html) {
         onProgress?.("Amazon: payment transactions feed unavailable or signed out (continuing with order cards).");
         return [];
@@ -1011,29 +1062,36 @@ export class AmazonClient {
           method: "POST",
           headers: { "Content-Type": "application/x-www-form-urlencoded" },
           body: nextForm.body,
+          signal,
         });
         if (!res.ok || !res.html) break;
       }
 
-      // If modern React payments portal returned a full first page (~20 entries) with no SSR Next-Page form
-      // and hasn't reached cutoff yet, paginate via same-origin iframe in the open/helper Amazon tab.
+      // If modern React payments portal returned a page with no SSR Next-Page form
+      // and hasn't reached cutoff yet, paginate via same-origin iframe with a generous timeout.
       const currentList = Array.from(collected.values());
       const anyNewerThanCutoff = currentList.some((e) => !e.date || e.date >= cutoff);
       const allNewerThanCutoff =
-        currentList.length >= 18 && currentList.every((e) => !e.date || e.date >= cutoff);
+        currentList.length >= 10 && currentList.every((e) => !e.date || e.date >= cutoff);
       if (!hadNextForm && lookbackDays > 30 && allNewerThanCutoff && anyNewerThanCutoff) {
         let tabs = await this._queryAmazonTabs();
         if (tabs.length === 0) {
           const autoTab = await this._ensureAutoProxyTab();
           if (autoTab?.id) tabs = [autoTab];
         }
+        const hydrateTimeoutMs = Math.min(120_000, Math.max(30_000, maxPages * 4500));
         for (const tab of tabs) {
+          throwIfAborted(signal);
           if (String(tab.url || "").includes("/ap/signin")) continue;
-          const hydrated = await this._sendProxyMessageWithInject(tab.id, {
-            type: "AMAZON_PAYMENTS_HYDRATE",
-            maxPages,
-            cutoffMs: cutoff.getTime(),
-          });
+          const hydrated = await this._sendProxyMessageWithInject(
+            tab.id,
+            {
+              type: "AMAZON_PAYMENTS_HYDRATE",
+              maxPages,
+              cutoffMs: cutoff.getTime(),
+            },
+            { timeoutMs: hydrateTimeoutMs, signal }
+          );
           if (hydrated?.ok && Array.isArray(hydrated.entries) && hydrated.entries.length > 0) {
             const normalized = hydrated.entries.map((e) => ({
               orderId: e.orderId,
@@ -1042,6 +1100,7 @@ export class AmazonClient {
               date: parseOrderDate(e.dateStr),
               last4: e.last4 || null,
               cardBrand: e.cardBrand || null,
+              _occ: e._occ || 1,
             }));
             mergeEntries(normalized);
             break;
@@ -1110,7 +1169,7 @@ export class AmazonClient {
       const amtMatch = text.match(/([+-])\s*\$([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)/) ||
         text.match(/\$([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?)/);
       if (!amtMatch) continue;
-      const isRefund = amtMatch[1] === "+" || /refund/i.test(text);
+      const isRefund = amtMatch[1] === "+" || (amtMatch[1] !== "-" && /refund/i.test(text));
       const numStr = amtMatch[2] || amtMatch[1];
       const amount = parseFloat(numStr.replace(/,/g, ""));
       if (!Number.isFinite(amount)) continue;
@@ -1199,8 +1258,13 @@ export class AmazonClient {
         "#wfm-grand-total-amount, #wfm-subtotal-amount, img.ufpo-brand-logo, img.ufpo-itemListWidget-image, span[id$='-item-total-price']"
       )
     );
+    const brandLogoAlt = String(doc.querySelector?.("img.ufpo-brand-logo")?.getAttribute?.("alt") || "");
+    const isAmazonFresh =
+      /\bamazon\s+fresh\b/i.test(brandLogoAlt) ||
+      (/\/fopo\/|\/uff\//i.test(String(sourceUrl || "")) && /\bamazon\s+fresh\b/i.test(fullText) && !/\bwhole\s+foods\b/i.test(brandLogoAlt));
     const isWholeFoods =
-      /\/fopo\/|\/uff\/|wfm_ATVPDKIKX0DER|wwgs_yo_odp/i.test(String(sourceUrl || "")) || hasWfmDomMarker;
+      !isAmazonFresh &&
+      (/\/fopo\/|\/uff\/|wfm_ATVPDKIKX0DER|wwgs_yo_odp/i.test(String(sourceUrl || "")) || hasWfmDomMarker);
 
     const wfmSubtotal = parseMoney(doc.querySelector?.("#wfm-subtotal-amount")?.textContent);
     const wfmGrandTotal = parseMoney(doc.querySelector?.("#wfm-grand-total-amount")?.textContent);
@@ -1209,11 +1273,14 @@ export class AmazonClient {
     const wfmTip = parseMoney(doc.querySelector?.("#wfm-tip-amount")?.textContent);
 
     const subtotal = wfmSubtotal ?? parseLabeledAmount(fullText, "(?:Item\\(s\\)\\s*Subtotal|Subtotal)");
-    const shipping = parseLabeledAmount(fullText, "(?:Shipping\\s*&\\s*Handling|Delivery\\s*Fee|Shipping)");
+    const shipping = parseLabeledAmount(fullText, "(?:Shipping\\s*&\\s*Handling|Delivery\\s*Fee|Shipping\\s*:)");
     const tax = wfmTax ?? parseLabeledAmount(fullText, "(?:Estimated\\s+tax\\s+to\\s+be\\s+collected|Total\\s+Tax|Tax\\s+Collected)");
-    const giftCardAmount = parseLabeledAmount(fullText, "(?:Gift\\s+Card\\s+Amount|Gift\\s+Card|Rewards\\s+Points)");
+    const giftCardAmount = parseDeductionAmount(
+      fullText,
+      "Gift\\s+Card|Gift\\s+Certificate|Reward(?:s)?\\s+Points|Promotional\\s+Credit|Courtesy\\s+Credit|Promo\\s+Applied"
+    );
     const totalAmount = wfmGrandTotal ?? parseLabeledAmount(fullText, "(?:Grand\\s+Total|Order\\s+Total)");
-    const tip = wfmTip ?? parseLabeledAmount(fullText, "(?:Delivery\\s+Tip|Driver\\s+Tip|Tip)");
+    const tip = wfmTip ?? parseLabeledAmount(fullText, "(?:\\bDelivery\\s+Tip\\b|\\bDriver\\s+Tip\\b|(?:^|\\n)\\s*Tip\\s*:)");
 
     const items = [];
     const seenItems = new Set();
@@ -1277,10 +1344,11 @@ export class AmazonClient {
         let block = img.parentElement || img.parent;
         for (let depth = 0; depth < 6 && block; depth++) {
           const cls = String(block.getAttribute?.("class") || "");
-          const hasLinkOrPrice =
-            Boolean(block.querySelector?.("a[href*='/dp/'], a[href*='/gp/product/'], a.a-link-normal")) &&
-            /\$[0-9]/.test(block.textContent || "");
-          if (hasLinkOrPrice && (/\ba-row\b/.test(cls) || /\ba-spacing-base\b/.test(cls) || /\ba-fixed-left-grid\b/.test(cls))) {
+          const hasPrice = /\$[0-9]/.test(block.textContent || "");
+          const hasTitleCandidate =
+            Boolean(block.querySelector?.("a[href*='/dp/'], a[href*='/gp/product/'], a.a-link-normal")) ||
+            String(img.getAttribute?.("alt") || "").trim().length > 1;
+          if (hasPrice && hasTitleCandidate && (/\ba-row\b/.test(cls) || /\ba-spacing-base\b/.test(cls) || /\ba-fixed-left-grid\b/.test(cls))) {
             break;
           }
           block = block.parentElement || block.parent;
@@ -1306,7 +1374,8 @@ export class AmazonClient {
         if (!title) continue;
 
         const blockText = (block.textContent || "").replace(/\s+/g, " ").trim();
-        const qtyMatch = blockText.match(/\bQty:\s*(\d+)\b/i);
+        // Reject decimal weights like "Qty: 2.5 lb" so produce weight is never treated as integer item qty
+        const qtyMatch = blockText.match(/\bQty:\s*(\d+)(?!\.\d)(?!\s*(?:lb|lbs|oz|kg|g)\b)/i);
         const parsedQty = qtyMatch ? parseInt(qtyMatch[1], 10) : 1;
         const quantity = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 1;
 
@@ -1315,14 +1384,15 @@ export class AmazonClient {
         if (eachMatch) {
           unitPrice = parseFloat(eachMatch[1].replace(/,/g, ""));
         } else {
-          // Top-line price span or first standalone money value inside the item block
+          // Prefer final charged price (skip strikethrough regular/list prices on Prime-discounted WFM items)
           const priceSpans = block.querySelectorAll("span.a-size-small, .a-price .a-offscreen, .a-color-price");
           let lineTotal = null;
           for (const sp of priceSpans) {
+            const cls = String(sp.getAttribute?.("class") || "");
+            if (/strike|text-strike/i.test(cls)) continue;
             const txt = (sp.textContent || "").trim();
             if (/^\$[0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2}$/.test(txt)) {
               lineTotal = parseFloat(txt.slice(1).replace(/,/g, ""));
-              break;
             }
           }
           if (lineTotal === null) {
@@ -1368,10 +1438,12 @@ export class AmazonClient {
         if (!title) continue;
 
         let quantity = 1;
-        const qtySpan = doc.querySelector?.(`#${asin}-item-priced-by-quantity`);
+        const safeAsinAttr = asin.replace(/["\\]/g, "\\$&");
+        const qtySpan = doc.querySelector?.(`[id="${safeAsinAttr}-item-priced-by-quantity"]`);
         const qtyText = (qtySpan?.textContent || "").replace(/\s+/g, " ").trim();
-        if (qtyText && !/\b(?:lb|lbs|oz|kg|g)\b/i.test(qtyText)) {
-          const mQty = qtyText.match(/\b(\d+)\b/);
+        // Reject prices ("$4.99 each") and decimal weights ("2.5 lb") when reading quantity
+        if (qtyText && !qtyText.includes("$") && !/\b(?:lb|lbs|oz|kg|g)\b/i.test(qtyText)) {
+          const mQty = qtyText.match(/\b(\d+)(?!\.\d)\b/);
           if (mQty) {
             const n = parseInt(mQty[1], 10);
             if (Number.isFinite(n) && n > 0 && n <= 99) quantity = n;
@@ -1418,7 +1490,7 @@ export class AmazonClient {
 
     return {
       orderId,
-      merchantName: isWholeFoods ? "Whole Foods Market" : null,
+      merchantName: isAmazonFresh ? "Amazon Fresh" : isWholeFoods ? "Whole Foods Market" : null,
       subtotal,
       shipping,
       tax,

@@ -21,7 +21,11 @@ import {
   safeHttpUrl,
   copyTextWithFeedback,
   getExtensionVersion,
-  buildMatchesCsv,
+  downloadMatchesCsv,
+  printPopupReconciliationLedger,
+  syncFilterEmptyRow,
+  formatLookbackOptionLabel,
+  formatScanSummaryMessage,
   setStatusPill,
   createExtLink,
   buildCategorySelect,
@@ -63,9 +67,11 @@ let learnedCategoryRules = {};
 const monarchStatusEl = document.getElementById("monarch-status");
 const retailersStatusEl = document.getElementById("retailers-status");
 const scanBtn = document.getElementById("scan-btn");
+const forceScanBtn = document.getElementById("force-scan-btn");
 const cancelScanBtn = document.getElementById("cancel-scan-btn");
 const applyBtn = document.getElementById("apply-btn");
 const exportCsvBtn = document.getElementById("export-csv-btn");
+const printLedgerBtn = document.getElementById("print-ledger-btn");
 const statusRowEl = document.getElementById("status-row");
 const statusMessageBtn = document.getElementById("status-message");
 const statusMessageEl = document.getElementById("status-message-text") || statusMessageBtn;
@@ -115,6 +121,7 @@ const debugPanel = document.getElementById("debug-panel");
 const debugOutput = document.getElementById("debug-output");
 const copyDebugBtn = document.getElementById("copy-debug-btn");
 const quickActionBarEl = document.getElementById("quick-action-bar");
+const ignoredChargesCardEl = document.getElementById("ignored-charges-card");
 const ignoredChargesSummaryEl = document.getElementById("ignored-charges-summary");
 const clearIgnoredBtn = document.getElementById("clear-ignored-btn");
 
@@ -207,18 +214,15 @@ function setVerboseHistoryOpen(open) {
 }
 
 function markVerboseHistoryAvailable() {
-  if (statusHistoryChevronEl) {
-    statusHistoryChevronEl.hidden = !(scanLogPanel.hasLines() || Boolean(scanVerboseLogEl?.textContent?.trim()));
-  }
+  const hasLog = scanLogPanel.hasLines() || Boolean(scanVerboseLogEl?.textContent?.trim());
+  if (statusHistoryChevronEl) statusHistoryChevronEl.hidden = !hasLog;
+  if (statusMessageBtn) statusMessageBtn.disabled = !hasLog;
 }
 
 function refreshIgnoredSummary() {
-  if (ignoredChargesSummaryEl) {
-    ignoredChargesSummaryEl.textContent = `Ignored charges: ${ignoredTxIds.length}`;
-  }
-  if (clearIgnoredBtn) {
-    clearIgnoredBtn.hidden = ignoredTxIds.length === 0;
-  }
+  if (ignoredChargesCardEl) ignoredChargesCardEl.hidden = ignoredTxIds.length === 0;
+  if (ignoredChargesSummaryEl) ignoredChargesSummaryEl.textContent = `Ignored charges: ${ignoredTxIds.length}`;
+  if (clearIgnoredBtn) clearIgnoredBtn.hidden = ignoredTxIds.length === 0;
 }
 
 async function ignoreOrphanCharge(txId, summaryLabel = "") {
@@ -324,14 +328,7 @@ async function handleCancelScan() {
 }
 
 function getSelectedLookbackLabel(daysOverride = null) {
-  if (daysOverride !== null && daysOverride !== undefined && lookbackSelect) {
-    const matchOpt = Array.from(lookbackSelect.options || []).find(
-      o => Number(o.value) === Number(daysOverride)
-    );
-    if (matchOpt) return matchOpt.text;
-    return `${daysOverride} days`;
-  }
-  return lookbackSelect?.options?.[lookbackSelect.selectedIndex]?.text || `${lookbackSelect?.value || 60} days`;
+  return formatLookbackOptionLabel(lookbackSelect, daysOverride);
 }
 
 function renderPinBadgeBar(count, lookbackDays = null) {
@@ -580,7 +577,9 @@ async function checkSessions({ allowEmailTabLookup = false } = {}) {
       await loadMetadata(prefetchedCategories);
       refreshPinBadgeCount();
     }
+    monarchClient.cleanupAutoProxyTab?.();
   } else {
+    monarchClient.cleanupAutoProxyTab?.();
     setStatusPill(monarchStatusEl, "Monarch", "dot-alert");
     monarchStatusEl.title = "Monarch sign-in needed — click for auth & debug";
     if (recheckMonarchBtn) recheckMonarchBtn.textContent = "Connect Monarch";
@@ -851,14 +850,7 @@ async function restoreCachedScanIfFresh() {
 }
 
 function displayScanSummary(counts, total) {
-  if (!counts) {
-    statusMessageEl.textContent = `Matched ${total} orders.`;
-    return;
-  }
-  const parts = [`${counts.direct || 0} direct`, `${counts.split || 0} split`];
-  if (counts.tip) parts.push(`${counts.tip} tip`);
-  parts.push(`${counts.refund || 0} refund`);
-  statusMessageEl.textContent = `Matched ${total} orders (${parts.join(", ")}).`;
+  statusMessageEl.textContent = formatScanSummaryMessage(counts, total);
 }
 
 async function checkUndoState() {
@@ -876,7 +868,7 @@ async function checkUndoState() {
 
 function setupEventListeners() {
   initReasonTooltipController();
-  brandHomeBtn?.closest?.(".header-brand")?.addEventListener("click", () => {
+  brandHomeBtn?.addEventListener("click", () => {
     showView("main");
   });
 
@@ -984,13 +976,16 @@ function setupEventListeners() {
   });
 
   scanBtn.addEventListener("click", () => handleScan());
+  forceScanBtn?.addEventListener("click", () => handleScan({ forceRefresh: true }));
   cancelScanBtn?.addEventListener("click", handleCancelScan);
   statusMessageBtn?.addEventListener("click", () => {
     const isCurrentlyOpen = scanVerboseWrapEl ? !scanVerboseWrapEl.hidden : false;
     setVerboseHistoryOpen(!isCurrentlyOpen);
   });
+  markVerboseHistoryAvailable();
   applyBtn.addEventListener("click", () => handleApply());
-  exportCsvBtn.addEventListener("click", handleExportCsv);
+  exportCsvBtn.addEventListener("click", () => downloadMatchesCsv(currentMatches, availableCategories));
+  printLedgerBtn?.addEventListener("click", () => printPopupReconciliationLedger(currentMatches, { availableCategories, lookbackLabel: getSelectedLookbackLabel() }));
   undoBtn.addEventListener("click", () => handleUndo());
 
   selectAllCheckbox.addEventListener("change", (e) => {
@@ -1226,7 +1221,7 @@ function setupEventListeners() {
   });
 }
 
-async function runVerbosePopupScan(lookback, tolerance, toleranceDays, onProgress, verboseLog = []) {
+async function runVerbosePopupScan(lookback, tolerance, toleranceDays, onProgress, verboseLog = [], { forceRefresh = false } = {}) {
   popupScanAbort = new AbortController();
   const result = await runReconciliationScan({
     registry,
@@ -1234,6 +1229,7 @@ async function runVerbosePopupScan(lookback, tolerance, toleranceDays, onProgres
     lookbackDays: lookback,
     tolerance,
     toleranceDays,
+    forceRefresh,
     learnedRules: learnedCategoryRules,
     onProgress,
     signal: popupScanAbort.signal,
@@ -1279,6 +1275,7 @@ function linkOrphanChargeToReceipt(ch, receipt) {
   tableContainerEl.hidden = false;
   filterBarEl.hidden = false;
   exportCsvBtn.hidden = false;
+  if (printLedgerBtn) printLedgerBtn.hidden = false;
   renderOrphanCharges(currentOrphanCharges, Boolean(unmatchedDrawerEl?.open));
   updateApplyButton();
   setStatusBanner(`Linked #${receipt.orderId} to $${tx.absAmount.toFixed(2)} charge.`);
@@ -1485,17 +1482,19 @@ function presentScanOutcome(state, exactMatches = [], nearMatches = [], orphanCh
     tableContainerEl.hidden = false;
     filterBarEl.hidden = false;
     exportCsvBtn.hidden = false;
+    if (printLedgerBtn) printLedgerBtn.hidden = false;
   } else {
     tableContainerEl.hidden = true;
     filterBarEl.hidden = true;
     exportCsvBtn.hidden = true;
+    if (printLedgerBtn) printLedgerBtn.hidden = true;
   }
 
   renderOrphanCharges(orphanCharges, exactMatches.length === 0 && nearMatches.length === 0);
   updateApplyButton();
 }
 
-async function handleScan() {
+async function handleScan({ forceRefresh = false } = {}) {
   if (scanBtn.disabled) return;
   // Ensure newly added shop.com origin permission can be granted synchronously on Scan click if needed
   const shopCheckbox = document.getElementById("connector-shop_app");
@@ -1503,13 +1502,15 @@ async function handleScan() {
   stopBgPoll();
   const runId = ++activeScanRunId;
   scanBtn.disabled = true;
+  if (forceScanBtn) forceScanBtn.disabled = true;
   scanBtn.textContent = "Scanning...";
   if (cancelScanBtn) cancelScanBtn.hidden = false;
-  setStatusBanner("Starting receipt scan...");
+  setStatusBanner(forceRefresh ? "Starting fresh scan (bypassing cache)..." : "Starting receipt scan...");
   setVerboseHistoryOpen(false);
   tableContainerEl.hidden = true;
   filterBarEl.hidden = true;
   exportCsvBtn.hidden = true;
+  if (printLedgerBtn) printLedgerBtn.hidden = true;
   if (unmatchedDrawerEl) unmatchedDrawerEl.hidden = true;
   lastScanState = null;
   renderQuickActionBar(null, []);
@@ -1575,6 +1576,7 @@ async function handleScan() {
         lookbackDays: lookback,
         tolerance,
         toleranceDays,
+        forceRefresh,
       });
     } catch (_) {
       bgRes = null;
@@ -1628,7 +1630,7 @@ async function handleScan() {
         return;
       }
 
-      const fallbackResult = await runVerbosePopupScan(lookback, tolerance, toleranceDays, appendLog, verboseLog);
+      const fallbackResult = await runVerbosePopupScan(lookback, tolerance, toleranceDays, appendLog, verboseLog, { forceRefresh });
       if (runId !== activeScanRunId) return;
       state = fallbackResult.state;
       exactMatches = fallbackResult.matches;
@@ -1659,6 +1661,7 @@ async function handleScan() {
   } finally {
     if (runId === activeScanRunId && !handedOffToBgPoll) {
       scanBtn.disabled = false;
+      if (forceScanBtn) forceScanBtn.disabled = false;
       scanBtn.textContent = "Scan receipts";
       if (cancelScanBtn) cancelScanBtn.hidden = true;
       updateApplyButton();
@@ -1675,9 +1678,7 @@ async function persistLearnedCategoryOverride(match, categoryName) {
   try {
     if (match.order.items.length === 1) {
       const titleKey = (match.order.items[0].name || match.order.items[0].title || "").trim().toLowerCase();
-      if (titleKey.length >= 4) {
-        learnedCategoryRules[titleKey] = categoryName;
-      }
+      if (titleKey.length >= 4) learnedCategoryRules[titleKey] = categoryName;
     } else if (match.order.sourcePlatform === "shop_app" && match.order.merchantName) {
       learnedCategoryRules[`merchant:${match.order.merchantName.toLowerCase()}`] = categoryName;
     }
@@ -1710,9 +1711,11 @@ function handleFilter() {
   hideReasonTooltip();
   const query = searchInput.value.toLowerCase().trim();
   const rf = getActiveReviewFilter();
+  let visibleCount = 0;
   matchesTbody.querySelectorAll("tr[data-search]").forEach(row => {
     const matches = (query === "" || (row.dataset.search || "").includes(query)) && (rf === "all" || row.dataset.reviewState === rf);
     row.hidden = !matches;
+    if (matches) visibleCount += 1;
     const drawer = document.getElementById(`drawer-${row.dataset.index}`);
     if (drawer && !matches) {
       drawer.hidden = true;
@@ -1722,7 +1725,11 @@ function handleFilter() {
       });
     }
   });
-
+  syncFilterEmptyRow(matchesTbody, visibleCount, currentMatches.length, () => {
+    searchInput.value = "";
+    document.querySelector('#review-bar [data-review-filter="all"]')?.click?.();
+    handleFilter();
+  });
   updateApplyButton();
 }
 
@@ -1736,17 +1743,6 @@ function updateApplyButton() {
   applyBtn.textContent = `Apply matches (${selected.length})`;
   applyBtn.disabled = selected.length === 0;
   syncReviewFilterBar(matchesTbody);
-}
-
-function handleExportCsv() {
-  if (currentMatches.length === 0) return;
-  const blob = new Blob([buildMatchesCsv(currentMatches)], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `milkweed-sync-${new Date().toISOString().split("T")[0]}.csv`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function buildSyncActionContext() {

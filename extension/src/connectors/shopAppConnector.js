@@ -92,8 +92,9 @@ function isAllowedShopHost(urlOrHost) {
 }
 
 const GUEST_SHOP_COOKIE_RE =
-  /^(_shop_app_(analytics|essential)|_shopify_(s|y|sa_t|sa_p|fs)|__cf_bm|_cfuvid|cf_clearance|_ga.*|_gid|_fbp|_gcl_.*|localization|cart.*)$/i;
-const AUTH_SHOP_COOKIE_RE = /(session|auth|login|token|jwt|user|account|customer|identity)/i;
+  /^(_shop_app_(analytics|essential)|_shopify_(s|y|sa_t|sa_p|fs|tw|ev)|__cf_bm|_cfuvid|cf_clearance|_ga.*|_gid|_fbp|_gcl_.*|localization|cart.*|csrf_token|xsrf_token|device_token|visitor_session|guest_session|anon_.*)$/i;
+const AUTH_SHOP_COOKIE_RE =
+  /^(_shop_session|_shop_app_session|shop_session|_pay_session|shopify_pay_session|secure_customer_sig|logged_in|auth_token|id_token|access_token|identity_token|user_session|account_session|customer_session|.*(?:auth|login|jwt|customer|account|identity).*)$/i;
 
 export class ShopAppConnector extends BaseConnector {
   constructor() {
@@ -209,6 +210,9 @@ export class ShopAppConnector extends BaseConnector {
           const name = String(c?.name || "").trim();
           const val = String(c?.value || "").trim();
           if (!name || val.length < 10) return false;
+          if (typeof c?.expirationDate === "number" && c.expirationDate * 1000 < Date.now() - 30_000) {
+            return false;
+          }
           if (GUEST_SHOP_COOKIE_RE.test(name)) return false;
           return AUTH_SHOP_COOKIE_RE.test(name);
         });
@@ -338,64 +342,85 @@ export class ShopAppConnector extends BaseConnector {
   async _tryTabProxy(path, options = {}, { tabsOverride = null, allowAutoTab = false, signal = null } = {}) {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.tabs?.sendMessage) return null;
-    let tabs = tabsOverride || (await this._queryShopTabs());
-    if (tabs.length === 0 && allowAutoTab) {
-      const autoTab = await this._ensureAutoProxyTab(this.lastWorkingOrigin);
-      if (autoTab?.id) {
-        tabs = [autoTab];
+
+    const tryTabList = async (tabList) => {
+      let retryableFail = null;
+      for (const tab of tabList) {
+        throwIfAborted(signal);
+        const tabOrigin = tab.url ? safeOrigin(tab.url, this.baseUrl) : this.baseUrl;
+        if (tabOrigin.includes("://pay.shop.app") && String(path || "").startsWith("/web/api/")) {
+          continue;
+        }
+        const targetUrl = new URL(path, tabOrigin).href;
+        try {
+          const proxyRes = await this._sendTabMessageWithEnsure(
+            tab.id,
+            {
+              type: "SHOP_APP_FETCH_PROXY",
+              path,
+              url: targetUrl,
+              method: options.method || "GET",
+              headers: options.headers || { Accept: "application/json" },
+              body: options.body || null,
+            },
+            "src/content/shopPayProxy.js",
+            { signal }
+          );
+          if (proxyRes?.ok && proxyRes.text) {
+            let parsed = null;
+            try {
+              parsed = JSON.parse(proxyRes.text);
+            } catch (e) { logDiag("shopAppConnector:206", e); }
+            if (this._isAuthenticatedPayload(path, parsed)) {
+              const origin = proxyRes.origin || tabOrigin;
+              this.lastWorkingOrigin = origin;
+              this.preferTabProxy = true;
+              this._lastTabProxyError = null;
+              return {
+                ok: true,
+                status: proxyRes.status || 200,
+                origin,
+                via: "tabProxy",
+                data: parsed,
+                json: async () => parsed,
+              };
+            }
+          } else if (proxyRes && (proxyRes.status === 429 || (proxyRes.status >= 500 && proxyRes.status < 600))) {
+            retryableFail = {
+              ok: false,
+              status: proxyRes.status,
+              origin: proxyRes.origin || tabOrigin,
+              via: "tabProxy",
+              data: null,
+              ...(proxyRes.retryAfter ? { retryAfter: proxyRes.retryAfter } : {}),
+              json: async () => ({}),
+            };
+          } else if (proxyRes && proxyRes.error) {
+            this._lastTabProxyError = String(proxyRes.error);
+          }
+        } catch (e) {
+          if (e?.name === "AbortError") throw e;
+          this._lastTabProxyError = e?.message || String(e);
+          logDiag("shopAppConnector:221", e);
+        }
       }
+      return retryableFail;
+    };
+
+    const existingTabs = tabsOverride || (await this._queryShopTabs());
+    const fromExisting = existingTabs.length > 0 ? await tryTabList(existingTabs) : null;
+    if (fromExisting?.ok || (fromExisting && (fromExisting.status === 429 || fromExisting.status >= 500))) {
+      return fromExisting;
     }
 
-    for (const tab of tabs) {
-      throwIfAborted(signal);
-      const tabOrigin = tab.url ? safeOrigin(tab.url, this.baseUrl) : this.baseUrl;
-      if (tabOrigin.includes("://pay.shop.app") && String(path || "").startsWith("/web/api/")) {
-        continue;
-      }
-      const targetUrl = new URL(path, tabOrigin).href;
-      try {
-        const proxyRes = await this._sendTabMessageWithEnsure(
-          tab.id,
-          {
-            type: "SHOP_APP_FETCH_PROXY",
-            path,
-            url: targetUrl,
-            method: options.method || "GET",
-            headers: options.headers || { Accept: "application/json" },
-            body: options.body || null,
-          },
-          "src/content/shopPayProxy.js",
-          { signal }
-        );
-        if (proxyRes?.ok && proxyRes.text) {
-          let parsed = null;
-          try {
-            parsed = JSON.parse(proxyRes.text);
-          } catch (e) { logDiag("shopAppConnector:206", e); }
-          if (this._isAuthenticatedPayload(path, parsed)) {
-            const origin = proxyRes.origin || tabOrigin;
-            this.lastWorkingOrigin = origin;
-            this.preferTabProxy = true;
-            this._lastTabProxyError = null;
-            return {
-              ok: true,
-              status: proxyRes.status || 200,
-              origin,
-              via: "tabProxy",
-              data: parsed,
-              json: async () => parsed,
-            };
-          }
-        } else if (proxyRes && proxyRes.error) {
-          this._lastTabProxyError = String(proxyRes.error);
-        }
-      } catch (e) {
-        if (e?.name === "AbortError") throw e;
-        this._lastTabProxyError = e?.message || String(e);
-        logDiag("shopAppConnector:221", e);
+    if (allowAutoTab) {
+      const autoTab = await this._ensureAutoProxyTab(this.lastWorkingOrigin);
+      if (autoTab?.id && !existingTabs.some((t) => t.id === autoTab.id)) {
+        const fromAuto = await tryTabList([autoTab]);
+        if (fromAuto) return fromAuto;
       }
     }
-    return null;
+    return fromExisting || null;
   }
 
   async _fetchShopEndpoint(pathOrUrl, options = {}, { allowAutoTab = false, signal = null } = {}) {
@@ -411,12 +436,17 @@ export class ShopAppConnector extends BaseConnector {
     const candidateUrls = isFullUrl ? [pathOrUrl] : orderedOrigins.map(o => `${o}${path}`);
 
     // If tab proxy already succeeded earlier in this session (e.g. Safari SameSite=Lax), try it first.
+    let retryableProxyFail = null;
     if (this.preferTabProxy) {
       const proxied = await this._tryTabProxy(path, options, { allowAutoTab, signal });
       if (proxied?.ok) return proxied;
+      if (proxied && (proxied.status === 429 || (proxied.status >= 500 && proxied.status < 600))) {
+        return proxied;
+      }
     }
 
     let lastStatus = 0;
+    let lastRetryAfter = null;
     for (const url of candidateUrls) {
       try {
         const resp = await fetchWithTimeout(
@@ -425,6 +455,9 @@ export class ShopAppConnector extends BaseConnector {
           20_000
         );
         lastStatus = resp?.status || 0;
+        if (lastStatus === 429 || (lastStatus >= 500 && lastStatus < 600)) {
+          lastRetryAfter = resp?.headers?.get?.("retry-after") || lastRetryAfter;
+        }
         if (resp?.ok) {
           const parsed = await this._parseResponseJson(resp);
           if (this._isAuthenticatedPayload(path, parsed)) {
@@ -451,9 +484,21 @@ export class ShopAppConnector extends BaseConnector {
     if (!this.preferTabProxy) {
       const proxied = await this._tryTabProxy(path, options, { allowAutoTab, signal });
       if (proxied?.ok) return proxied;
+      if (proxied && (proxied.status === 429 || (proxied.status >= 500 && proxied.status < 600))) {
+        retryableProxyFail = proxied;
+      }
     }
 
-    return { ok: false, status: lastStatus, origin: this.baseUrl, via: "none", data: null, json: async () => ({}) };
+    if (retryableProxyFail) return retryableProxyFail;
+    return {
+      ok: false,
+      status: lastStatus,
+      origin: this.baseUrl,
+      via: "none",
+      data: null,
+      ...(lastRetryAfter ? { retryAfter: lastRetryAfter } : {}),
+      json: async () => ({}),
+    };
   }
 
   async _saveDiag(diag) {
@@ -588,8 +633,8 @@ export class ShopAppConnector extends BaseConnector {
 
   _getItemDedupeKey(it) {
     if (!it || typeof it !== "object") return null;
-    return (
-      it.id ||
+    if (it.id) return String(it.id);
+    const title =
       it.title ||
       it.name ||
       it.productTitle ||
@@ -598,8 +643,23 @@ export class ShopAppConnector extends BaseConnector {
       it.product?.title ||
       it.variant?.product?.title ||
       it.merchandise?.product?.title ||
+      null;
+    if (!title) return null;
+    const variant = it.variantTitle || it.variant?.title || it.merchandise?.title || "";
+    const price = parseMoney(
+      it.unitPrice ?? it.discountedUnitPrice ?? it.originalUnitPrice ?? it.price ?? it.variant?.price,
       null
     );
+    return `${String(title).trim().toLowerCase()}|${String(variant).trim().toLowerCase()}|${price ?? ""}`;
+  }
+
+  _buildOrderMapKey(order, fallbackShop = null) {
+    const rawId = String(order?.id || order?.order_number || order?.orderNumber || order?.uuid || "").trim();
+    if (!rawId) return "";
+    const shopName = String(
+      order?.shop?.name || fallbackShop?.name || order?.merchant_name || order?.merchantName || ""
+    ).trim().toLowerCase();
+    return shopName ? `${shopName}:${rawId}` : rawId;
   }
 
   _extractOrdersFromPayload(data) {
@@ -613,7 +673,7 @@ export class ShopAppConnector extends BaseConnector {
         if (!node || typeof node !== "object") continue;
         const isDelivery = node.__typename === "Delivery" && node.order;
         const baseOrder = isDelivery ? node.order : node;
-        const orderKey = String(baseOrder.id || baseOrder.uuid || baseOrder.orderNumber || node.id || "");
+        const orderKey = this._buildOrderMapKey(baseOrder, node.shop) || String(node.id || "");
         if (!orderKey) continue;
 
         const deliveryItems = Array.isArray(node.deliveryLineItems)
@@ -628,7 +688,15 @@ export class ShopAppConnector extends BaseConnector {
               : Array.isArray(baseOrder.line_items)
                 ? baseOrder.line_items
                 : [];
-        const combinedItems = deliveryItems.length > 0 ? deliveryItems : orderItems;
+        const combinedItems = [];
+        const seenCombined = new Set();
+        for (const it of [...deliveryItems, ...orderItems]) {
+          const k = this._getItemDedupeKey(it);
+          if (!k || !seenCombined.has(k)) {
+            combinedItems.push(it);
+            if (k) seenCombined.add(k);
+          }
+        }
 
         if (byOrderId.has(orderKey)) {
           const existing = byOrderId.get(orderKey);
@@ -685,14 +753,18 @@ export class ShopAppConnector extends BaseConnector {
         o.total_amount,
       0
     );
-    const isRefundedStatus = /refunded/i.test(String(o.displayStatus || o.paymentStatus || ""));
+    const statusStr = String(o.displayStatus || o.paymentStatus || o.status || "");
+    const isCanceledStatus = /\bcancel/i.test(statusStr);
     const explicitRefund = parseMoney(o.refund_amount ?? o.refundAmount, null);
     const refundAmount =
       explicitRefund !== null
         ? explicitRefund
-        : isRefundedStatus && preRefundTotal !== null && effectiveTotal !== null && preRefundTotal > effectiveTotal
+        : preRefundTotal !== null && effectiveTotal !== null && preRefundTotal > effectiveTotal + 0.01
           ? Math.round((preRefundTotal - effectiveTotal) * 100) / 100
           : null;
+    if ((isCanceledStatus || totalAmount <= 0) && !(refundAmount > 0)) {
+      return null;
+    }
 
     const firstMoney = (candidates) => {
       for (const c of candidates) {
@@ -788,7 +860,7 @@ export class ShopAppConnector extends BaseConnector {
     let newlyAdded = 0;
     for (const o of list || []) {
       if (!o || typeof o !== "object") continue;
-      const orderKey = String(o.id || o.order_number || o.orderNumber || o.uuid || "");
+      const orderKey = this._buildOrderMapKey(o);
       if (!orderKey) continue;
       const incomingItems = Array.isArray(o._mergedItems) ? o._mergedItems : [];
 
@@ -883,6 +955,10 @@ export class ShopAppConnector extends BaseConnector {
             onProgress?.(
               `Shop Pay (${endpointPath}${labelSuffix}): HTTP ${lastStatus}${webResp?.origin ? ` on ${webResp.origin}` : ""}${this._lastTabProxyError ? ` (${this._lastTabProxyError})` : ""}.`
             );
+          } else {
+            const pageWarn = `Shop Pay (${endpointPath}${labelSuffix}): stopped at page ${page + 1} (HTTP ${lastStatus}); older orders may be missing.`;
+            this.lastFetchWarnings.push(pageWarn);
+            onProgress?.(pageWarn);
           }
           break;
         }
@@ -950,12 +1026,10 @@ export class ShopAppConnector extends BaseConnector {
           );
         }
 
-        // When /web/api/orders hits its 100-node (~99-order) server ceiling before reaching cutoff
-        // (or if /web/api/orders was unavailable), continue across /web/api/order-history!
-        const hitAllCeiling =
-          allRes.succeeded && !allRes.reachedCutoff && (allRes.rawNodeCount >= 80 || ordersById.size >= 80);
-        const hitArchivedCeiling =
-          Boolean(archivedRes?.succeeded) && !archivedRes.reachedCutoff && archivedRes.rawNodeCount >= 80;
+        // When /web/api/orders stops before reaching cutoff (whether at its ~99-order ceiling or earlier),
+        // or if /web/api/orders was unavailable, continue across /web/api/order-history!
+        const hitAllCeiling = allRes.succeeded && !allRes.reachedCutoff;
+        const hitArchivedCeiling = Boolean(archivedRes?.succeeded) && !archivedRes.reachedCutoff;
         const hitOverviewCeiling = hitAllCeiling || hitArchivedCeiling;
         let histRes = null;
         if ((!allRes.succeeded || hitOverviewCeiling) && ordersById.size < orderLimit) {
@@ -1099,8 +1173,10 @@ export class ShopAppConnector extends BaseConnector {
 
       for (const o of rawOrders) {
         const normalized = this._normalizeOrder(o, resolvedOrigin);
-        if (seenIds.has(normalized.orderId)) continue;
-        seenIds.add(normalized.orderId);
+        if (!normalized) continue;
+        const dedupeKey = `${String(normalized.merchantName || "").toLowerCase()}:${normalized.orderId}`;
+        if (seenIds.has(dedupeKey)) continue;
+        seenIds.add(dedupeKey);
         receipts.push(normalized);
       }
     } catch (e) {

@@ -34,13 +34,13 @@ export const VENDOR_PALETTE_LIGHT = Object.freeze([
 ]);
 
 const TRANSFER_CATEGORY_RE =
-  /\b(?:transfer|credit card payment|payment|paycheck|income|interest|dividend|investment|brokerage|401k|ira|internal|balance adjustment)\b/i;
+  /\b(?:transfers?|credit card payments?|loan payments?|debt payments?|paychecks?|income|interest|dividends?|investments?|brokerage|401k|ira|internal|balance adjustments?|bank fees?)\b/i;
 
 const TRANSFER_MERCHANT_RE =
-  /\b(?:autopay|online payment|ach\b|wire transfer|direct dep|payroll|plan contribution|money market|index fund|fidelity|vanguard|schwab|401k|roth ira|chase credit crd|amex epayment|citi card online|capital one mobile pmt|discover e-payment)\b/i;
+  /\b(?:wire transfer|direct dep|payroll|plan contribution|money market|index fund|fidelity|vanguard|schwab|401k|roth ira|chase credit crd|amex epayment|citi card online|capital one mobile pmt|discover e-payment|(?:chase|amex|citi|capital one|discover|wells fargo|bofa|bank of america|us bank|barclays|synchrony|ally|marcus|goldman)\b.*(?:autopay|online payment|ach\b))\b/i;
 
 const BANK_FEE_MERCHANT_RE =
-  /^(?:fee|fees|bank fee|atm fee|service fee|monthly fee|maintenance fee|overdraft fee|late fee|foreign transaction fee|finance charge|interest charge|annual fee|wire fee|nsf fee|returned item fee)$|\b(?:foreign transaction fee|overdraft fee|atm fee|finance charge|interest charge|monthly maintenance fee)\b/i;
+  /^(?:fee|fees|bank fee|atm fee|service fee|monthly fee|maintenance fee|overdraft fee|late fee|foreign transaction fee|finance charge|interest charge|annual fee|wire fee|nsf fee|returned item fee)$|\b(?:bank fee|annual fee|membership fee|late fee|service fee|monthly fee|wire fee|nsf fee|returned item fee|foreign transaction fee|overdraft fee|atm fee|finance charge|interest charge|monthly maintenance fee)\b/i;
 
 export function normalizeVendorKey(name) {
   return String(name || "Unknown")
@@ -51,6 +51,8 @@ export function normalizeVendorKey(name) {
 
 export function isTransferTransaction(tx) {
   if (typeof tx?.isTransfer === "boolean") return tx.isTransfer;
+  const groupType = String(tx?.category?.group?.type || "").trim().toLowerCase();
+  if (groupType === "transfer" || groupType === "income") return true;
   const cat = String(tx?.category?.name || tx?.category || "").trim();
   const merch = String(tx?.merchant?.name || tx?.merchant || tx?.plaidName || "").trim();
   const plaid = String(tx?.plaidName || "").trim();
@@ -129,6 +131,11 @@ function bucketStartForDate(iso, granularity) {
   return formatUtcIso(d);
 }
 
+function formatLocalIsoToday() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 function generateBucketSequence(startDate, endDate, granularity) {
   const s = parseIsoUtc(bucketStartForDate(startDate, granularity));
   const e = parseIsoUtc(endDate);
@@ -137,7 +144,7 @@ function generateBucketSequence(startDate, endDate, granularity) {
   const buckets = [];
   const cur = new Date(s.getTime());
   let guard = 0;
-  while (cur <= e && guard < 2000) {
+  while (cur <= e && guard < 10_000) {
     guard += 1;
     const key = formatUtcIso(cur);
     buckets.push({
@@ -182,8 +189,9 @@ export function buildVendorTimelineSeries(
     })
     .sort((a, b) => String(a.date).localeCompare(String(b.date)));
 
-  const minDate = startDate || rows[0]?.date || formatUtcIso(new Date());
-  const maxDate = endDate || rows[rows.length - 1]?.date || formatUtcIso(new Date());
+  const rawStart = startDate === "2000-01-01" && rows[0]?.date ? rows[0].date : startDate;
+  const minDate = rawStart || rows[0]?.date || formatLocalIsoToday();
+  const maxDate = endDate || rows[rows.length - 1]?.date || formatLocalIsoToday();
   const sDt = parseIsoUtc(minDate);
   const eDt = parseIsoUtc(maxDate);
   const spanDays = sDt && eDt ? Math.max(1, Math.round((eDt - sDt) / 86_400_000)) : 90;
@@ -191,6 +199,8 @@ export function buildVendorTimelineSeries(
   let granularity = bucketMode;
   if (!["day", "week", "month"].includes(granularity)) {
     granularity = spanDays <= 45 ? "day" : spanDays <= 210 ? "week" : "month";
+  } else if (granularity === "day" && spanDays > 2000) {
+    granularity = "week";
   }
 
   const buckets = generateBucketSequence(minDate, maxDate, granularity);
@@ -298,20 +308,31 @@ export function buildMerchantLeaderboardFrames(
     return { frames: [], merchants: {}, startDate, endDate, windowMode };
   }
 
-  const minDate = startDate || rows[0].date;
+  const effectiveStart =
+    startDate && startDate !== "2000-01-01"
+      ? startDate
+      : rows[0].date;
+  const minDate = effectiveStart;
   const maxDate = endDate || rows[rows.length - 1].date;
   const sDt = parseIsoUtc(minDate);
   const eDt = parseIsoUtc(maxDate);
-  const spanDays = sDt && eDt ? Math.max(1, Math.round((eDt - sDt) / 86_400_000)) : 90;
+  if (!sDt || !eDt || sDt > eDt) {
+    return { frames: [], merchants: {}, startDate: minDate, endDate: maxDate, windowMode };
+  }
+  const spanDays = Math.max(1, Math.round((eDt - sDt) / 86_400_000));
 
-  // Choose keyframe step to produce ~20..55 crisp frames across any timeframe
-  const stepDays = spanDays <= 45 ? 2 : spanDays <= 180 ? 7 : spanDays <= 540 ? 14 : 30;
+  // Choose keyframe step to produce ~20..60 crisp frames across any timeframe (including 10Y / All time)
+  const stepDays = Math.max(
+    spanDays <= 45 ? 2 : spanDays <= 180 ? 7 : spanDays <= 540 ? 14 : 30,
+    Math.ceil(spanDays / 60)
+  );
   const rollingDays = spanDays <= 60 ? 14 : spanDays <= 240 ? 30 : 90;
-  const multiYear = sDt && eDt ? sDt.getUTCFullYear() !== eDt.getUTCFullYear() : false;
+  const multiYear = sDt.getUTCFullYear() !== eDt.getUTCFullYear();
 
-  // Assign deterministic colors ranked by overall spend so colors stay stable during the race
+  // Assign deterministic colors ranked by overall in-window spend so colors stay stable during the race
   const overall = new Map();
   for (const t of rows) {
+    if (t.date < minDate || t.date > maxDate) continue;
     const k = t.merchantKey || normalizeVendorKey(t.merchant);
     const cur = overall.get(k) || { key: k, name: t.merchant, spend: 0, count: 0 };
     cur.spend += t.spend;
@@ -334,7 +355,7 @@ export function buildMerchantLeaderboardFrames(
   const cutoffs = [];
   const cur = new Date(sDt.getTime());
   let guard = 0;
-  while (cur < eDt && guard < 120) {
+  while (cur < eDt && guard < 180) {
     guard += 1;
     cur.setUTCDate(cur.getUTCDate() + stepDays);
     if (cur < eDt) cutoffs.push(formatUtcIso(cur));
@@ -356,7 +377,7 @@ export function buildMerchantLeaderboardFrames(
     const cutoffDt = parseIsoUtc(cutoffIso);
     const windowStartIso =
       windowMode === "rolling"
-        ? formatUtcIso(new Date(cutoffDt.getTime() - rollingDays * 86_400_000))
+        ? formatUtcIso(new Date(cutoffDt.getTime() - Math.max(0, rollingDays - 1) * 86_400_000))
         : minDate;
 
     while (rightIdx < rows.length && rows[rightIdx].date <= cutoffIso) {

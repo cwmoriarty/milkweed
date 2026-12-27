@@ -332,6 +332,7 @@ export function createMapsView({ browserAPI, mountEl }) {
   }
 
   function requestTile(z, x, y, style, provider) {
+    if (!state.hasTiles || provider === "vector" || state.activeFetches >= MAX_ACTIVE_TILES) return null;
     const key = `${provider}/${style}/${z}/${x}/${y}`;
     const existing = state.tiles.get(key);
     if (existing) {
@@ -341,7 +342,6 @@ export function createMapsView({ browserAPI, mountEl }) {
         return existing;
       }
     }
-    if (provider === "vector" || state.activeFetches >= MAX_ACTIVE_TILES) return null;
 
     const rec = { img: null, ready: false, failedAt: 0 };
     state.tiles.set(key, rec);
@@ -395,11 +395,11 @@ export function createMapsView({ browserAPI, mountEl }) {
   }
 
   function paintVectorBasemap(ctx, w, h, left, top, isDark) {
-    ctx.fillStyle = isDark ? "#131918" : "#dfeaec";
+    ctx.fillStyle = isDark ? "#15120f" : "#e7dfd1";
     ctx.fillRect(0, 0, w, h);
 
     const step = state.zoom >= 7 ? 2 : state.zoom >= 4.5 ? 10 : 20;
-    ctx.strokeStyle = isDark ? "rgba(255,255,255,0.05)" : "rgba(25,25,24,0.07)";
+    ctx.strokeStyle = isDark ? "rgba(242,236,224,0.06)" : "rgba(31,27,22,0.08)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let lng = -180; lng <= 180; lng += step) {
@@ -418,8 +418,8 @@ export function createMapsView({ browserAPI, mountEl }) {
     }
     ctx.stroke();
 
-    ctx.fillStyle = isDark ? "#1e2724" : "#f4f6f4";
-    ctx.strokeStyle = isDark ? "rgba(116,198,157,0.22)" : "rgba(45,106,79,0.24)";
+    ctx.fillStyle = isDark ? "#231f1a" : "#f7f1e3";
+    ctx.strokeStyle = isDark ? "rgba(116,198,157,0.24)" : "rgba(45,106,79,0.28)";
     ctx.lineWidth = 1;
     for (const poly of LAND_POLYGONS) {
       ctx.beginPath();
@@ -436,8 +436,8 @@ export function createMapsView({ browserAPI, mountEl }) {
     }
 
     if (state.provider === "vector" || !state.anyTileLoaded) {
-      ctx.font = "500 11px system-ui, -apple-system, sans-serif";
-      ctx.fillStyle = isDark ? "rgba(220,224,220,0.48)" : "rgba(40,48,44,0.52)";
+      ctx.font = "500 11px Georgia, \"Iowan Old Style\", serif";
+      ctx.fillStyle = isDark ? "rgba(242,236,224,0.52)" : "rgba(31,27,22,0.56)";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       for (const c of REF_CITIES) {
@@ -473,7 +473,7 @@ export function createMapsView({ browserAPI, mountEl }) {
 
     paintVectorBasemap(ctx, w, h, left, top, isDark);
 
-    if (state.provider !== "vector") {
+    if (state.provider !== "vector" && state.hasTiles) {
       const tz = Math.max(0, Math.min(18, Math.round(state.zoom)));
       const size = TILE * 2 ** (state.zoom - tz);
       const max = 2 ** tz;
@@ -544,12 +544,12 @@ export function createMapsView({ browserAPI, mountEl }) {
       const active = p.key === state.selectedKey || p.key === state.hoveredKey;
       ctx.beginPath();
       ctx.arc(x, y, r, 0, Math.PI * 2);
-      ctx.fillStyle = p.key === state.selectedKey ? "#ff692d" : accent;
-      ctx.globalAlpha = active ? 1 : 0.8;
+      ctx.fillStyle = p.key === state.selectedKey ? "#c2410c" : accent;
+      ctx.globalAlpha = active ? 1 : 0.85;
       ctx.fill();
       ctx.globalAlpha = 1;
       ctx.lineWidth = active ? 2.5 : 1.5;
-      ctx.strokeStyle = isDark ? "#161615" : "#ffffff";
+      ctx.strokeStyle = isDark ? "#1b1814" : "#fcf9f2";
       ctx.stroke();
     }
     const labelPin =
@@ -564,9 +564,12 @@ export function createMapsView({ browserAPI, mountEl }) {
       const tw = ctx.measureText(text).width + 14;
       const bx = Math.min(Math.max(6, labelPin.x - tw / 2), w - tw - 6);
       const by = Math.max(6, labelPin.y - labelPin.r - 30);
-      ctx.fillStyle = isDark ? "rgba(22,22,21,0.92)" : "rgba(255,255,255,0.95)";
+      ctx.fillStyle = isDark ? "rgba(27,24,20,0.95)" : "rgba(252,249,242,0.96)";
       ctx.fillRect(bx, by, tw, 22);
-      ctx.fillStyle = isDark ? "#f3f3f1" : "#191918";
+      ctx.strokeStyle = isDark ? "rgba(242,236,224,0.22)" : "rgba(31,27,22,0.22)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 21);
+      ctx.fillStyle = isDark ? "#f2ece0" : "#1f1b16";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillText(text, bx + 7, by + 11);

@@ -42,6 +42,9 @@ function openCacheDb() {
           try { db.close(); } catch (_) {}
           dbPromise = null;
         };
+        db.onclose = () => {
+          dbPromise = null;
+        };
         resolve(db);
       };
       req.onerror = () => {
@@ -265,12 +268,60 @@ export async function deleteScanCacheByPrefix(prefix, { cache = null } = {}) {
         };
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
       } catch (_) {
         resolve();
       }
     });
   } catch (e) {
     logDiag("scanCache.deleteByPrefix", e);
+  }
+}
+
+/**
+ * Remove stale entries matching a prefix whose age exceeds `maxAgeMs`.
+ */
+export async function pruneExpiredScanCacheEntries({ prefix = "", maxAgeMs = AMAZON_INVOICE_TTL_MS, cache = null } = {}) {
+  try {
+    const cutoff = Date.now() - Math.max(0, Number(maxAgeMs) || 0);
+    if (cache && cache._map instanceof Map) {
+      for (const [k, rec] of Array.from(cache._map.entries())) {
+        if (prefix && !String(k).startsWith(prefix)) continue;
+        if (!rec?.savedAt || Number(rec.savedAt) < cutoff) cache._map.delete(k);
+      }
+      return;
+    }
+    const db = await openCacheDb();
+    if (!db) return;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        let range = null;
+        if (prefix && typeof globalThis.IDBKeyRange !== "undefined") {
+          const last = prefix.charCodeAt(prefix.length - 1);
+          const upper = last < 0xffff ? prefix.slice(0, -1) + String.fromCharCode(last + 1) : null;
+          range = upper ? globalThis.IDBKeyRange.bound(prefix, upper, false, true) : globalThis.IDBKeyRange.lowerBound(prefix, false);
+        }
+        const req = store.openCursor(range);
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) return;
+          const rec = cursor.value;
+          if ((!prefix || String(cursor.key).startsWith(prefix)) && (!rec?.savedAt || Number(rec.savedAt) < cutoff)) {
+            cursor.delete();
+          }
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  } catch (e) {
+    logDiag("scanCache.pruneExpired", e);
   }
 }
 
@@ -291,6 +342,7 @@ export async function clearAllScanCache({ cache = null } = {}) {
         tx.objectStore(STORE_NAME).clear();
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
       } catch (_) {
         resolve();
       }

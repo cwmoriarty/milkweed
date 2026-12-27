@@ -384,7 +384,7 @@ for (const [city, region, lat, lng, label] of CITY_GAZETTEER_RAW) {
   CITY_BY_NAME.get(city).push(entry);
 }
 
-// Precompiled word-boundary matchers for unambiguous >=5-char major cities (avoids per-tx RegExp compilation)
+// Precompiled word-boundary matchers for unambiguous >=5-char major cities (longest-first so "beverly hills" beats "beverly")
 const UNIQUE_MAJOR_CITY_MATCHERS = [];
 for (const [city, entries] of CITY_BY_NAME.entries()) {
   if (city.length < 5 || entries.length !== 1) continue;
@@ -394,6 +394,7 @@ for (const [city, entries] of CITY_BY_NAME.entries()) {
     re: new RegExp(`\\b${city.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i"),
   });
 }
+UNIQUE_MAJOR_CITY_MATCHERS.sort((a, b) => b.city.length - a.city.length);
 
 const INTL_COUNTRY_CODES = new Set([
   "GB", "UK", "IE", "FR", "NL", "BE", "DE", "CH", "AT", "CZ", "IT", "ES", "PT",
@@ -443,17 +444,17 @@ const AIRPORTS = Object.freeze({
 const REGIONAL_TRANSIT_RULES = [
   { re: /\b(?:mbta|charliecard|massdot|ezdrivema|masspike|logan express)\b/i, label: "Boston, MA", lat: 42.3601, lng: -71.0589, region: "MA" },
   { re: /\b(?:mta\*?nyct|omny|lirr|metro-?north|nj transit|port authority)\b/i, label: "New York, NY", lat: 40.7128, lng: -74.006, region: "NY" },
-  { re: /\b(?:clipper|bart\b|sfmta|muni\b|caltrain|fastrak)\b/i, label: "San Francisco, CA", lat: 37.7749, lng: -122.4194, region: "CA" },
+  { re: /\b(?:clipper\s*card|bart\b|sfmta|muni\b|caltrain|fastrak)\b/i, label: "San Francisco, CA", lat: 37.7749, lng: -122.4194, region: "CA" },
   { re: /\b(?:wmata|smartrip)\b/i, label: "Washington, DC", lat: 38.9072, lng: -77.0369, region: "DC" },
   { re: /\b(?:ventra|cta\b|metra\b|illinois tollway|ipass)\b/i, label: "Chicago, IL", lat: 41.8781, lng: -87.6298, region: "IL" },
   { re: /\b(?:septa)\b/i, label: "Philadelphia, PA", lat: 39.9526, lng: -75.1652, region: "PA" },
-  { re: /\b(?:orca card|sound transit|wsdot|good to go)\b/i, label: "Seattle, WA", lat: 47.6062, lng: -122.3321, region: "WA" },
+  { re: /\b(?:orca card|sound transit|wsdot(?:\s+good to go)?|good to go!?\s*toll)\b/i, label: "Seattle, WA", lat: 47.6062, lng: -122.3321, region: "WA" },
   { re: /\b(?:marta\b|peach pass)\b/i, label: "Atlanta, GA", lat: 33.749, lng: -84.388, region: "GA" },
   { re: /\b(?:trimet)\b/i, label: "Portland, OR", lat: 45.5152, lng: -122.6784, region: "OR" },
-  { re: /\b(?:tfl\.gov|transport for london|oyster)\b/i, label: "London, UK", lat: 51.5074, lng: -0.1278, region: "GB" },
+  { re: /\b(?:tfl\.gov|transport for london|tfl\s+oyster|oyster\s+card)\b/i, label: "London, UK", lat: 51.5074, lng: -0.1278, region: "GB" },
   { re: /\b(?:suica|pasmo|jr east)\b/i, label: "Tokyo, Japan", lat: 35.6762, lng: 139.6503, region: "JP" },
   { re: /\b(?:ratp|navigo|sncf)\b/i, label: "Paris, France", lat: 48.8566, lng: 2.3522, region: "FR" },
-  { re: /\b(?:presto|ttc\b)\b/i, label: "Toronto, ON", lat: 43.6532, lng: -79.3832, region: "ON" },
+  { re: /\b(?:presto\s*card|ttc\b)\b/i, label: "Toronto, ON", lat: 43.6532, lng: -79.3832, region: "ON" },
 ];
 
 // Compact US 3-digit ZIP prefix -> state code mapping for instant offline ZIP resolution
@@ -507,10 +508,10 @@ const ONLINE_MERCHANT_RE =
   /\b(?:amazon|amzn|prime video|audible|kindle|apple\.com\/bill|itunes|app store|netflix|spotify|hulu|disney\s*plus|disney\+|paramount\+|peacock|max\.com|hbo|openai|chatgpt|anthropic|claude\.ai|google\s*\*?\s*(?:one|cloud|play|storage|fi|workspace|fiber)|youtube|icloud|dropbox|github|gitlab|cloudflare|vercel|netlify|heroku|digitalocean|aws\b|amazon web|adobe|microsoft\s*\*|office\s*365|xbox|playstation|steamgames|steampowered|nintendo|patreon|substack|medium\.com|nytimes|wsj|washington post|economist|etsy|ebay|chewy|wayfair|zappos|shein|temu|aliexpress|paypal|venmo|zelle|cash app|stripe|shopify|shop pay|kickstarter|gofundme|mailchimp|notion|figma|linear\.app|slack|zoom\.us|1password|bitwarden|proton|fastmail|namecheap|godaddy|squarespace|wix\.com|comcast|xfinity|verizon wireless|at&t|t-mobile|mint mobile|geico|progressive|state farm|allstate|lemonade ins|blue cross|aetna|cigna|unitedhealth|monarch money|turbotax|intuit)\b/i;
 
 const TRANSFER_OR_FINANCIAL_CAT_RE =
-  /\b(?:transfer|credit card payment|payment|paycheck|income|interest|dividend|investment|brokerage|401k|ira|mortgage|rent|loan|taxes?|internal|balance adjustment)\b/i;
+  /\b(?:transfers?|credit card payments?|loan payments?|debt payments?|paychecks?|income|interest|dividends?|investments?|brokerage|401k|ira|mortgage|rent|loans?|taxes?|internal|balance adjustments?)\b/i;
 
 const TRANSFER_OR_MERCHANT_RE =
-  /\b(?:autopay|online payment|ach\b|wire transfer|direct dep|payroll|irs\b|us treasury|fidelity|vanguard|schwab|robinhood|coinbase|wealthfront|betterment|sofi|chase credit crd|amex epayment|citi card online|capital one mobile pmt|discover e-payment|barclaycard|bank of america payment)\b/i;
+  /\b(?:wire transfer|direct dep|payroll|irs\b|us treasury|fidelity|vanguard|schwab|robinhood|coinbase|wealthfront|betterment|sofi|chase credit crd|amex epayment|citi card online|capital one mobile pmt|discover e-payment|barclaycard|bank of america payment|(?:chase|amex|citi|capital one|discover|wells fargo|bofa|bank of america|us bank|barclays|synchrony|ally|marcus|goldman)\b.*(?:autopay|online payment|ach\b))\b/i;
 
 // Words that must NEVER be accepted as a city name right before an ambiguous 2-letter state code
 const CITY_STOP_WORDS = new Set([
@@ -540,7 +541,7 @@ const CITY_STOP_WORDS = new Set([
 ]);
 
 const BRAND_CITY_FALSE_POSITIVE_RE =
-  /\b(?:buffalo\s+wild\s+wings|boston\s+(?:market|pizza|beer|cracker)|chicago\s+(?:pizza|dog|style)|new\s+york\s+(?:pizza|bagel|deli|times|style)|philly\s+cheese\s*steak|california\s+pizza\s+kitchen|texas\s+roadhouse|outback\s+steakhouse|kansas\s+city\s+bbq|kentucky\s+fried\s+chicken|popeyes?\s+louisiana|jersey\s+mike'?s?|napa\s+auto\s+parts|miami\s+subs|portland\s+leather|seattle'?s\s+best|denver\s+mattress|london\s+drugs)\b/gi;
+  /\b(?:buffalo\s+wild\s+wings|boston\s+(?:market|pizza|beer|cracker)|chicago\s+(?:pizza|dog|style)|new\s+york\s+(?:pizza|bagel|deli|times|style)|philly\s+cheese\s*steak|california\s+pizza\s+kitchen|texas\s+roadhouse|outback\s+steakhouse|kansas\s+city\s+bbq|kentucky\s+fried\s+chicken|popeyes?\s+louisiana|jersey\s+mike'?s?|napa\s+auto\s+parts|miami\s+subs|portland\s+leather|seattle'?s\s+best|denver\s+mattress|london\s+drugs|victoria'?s?\s+secret|aspen\s+dental|paris\s+baguette|venice\s+beach|columbia\s+(?:sportswear|records|bank|pictures)|madison\s+(?:ave|avenue|sq|square)|tokyo\s+(?:sushi|ramen|grill|express|bowl|joe)|bangkok\s+(?:thai|kitchen|bistro|cuisine|express)|hawaii(?:an)?\s+(?:bbq|grill|bros)|seoul\s+(?:kitchen|bbq|garden)|kyoto\s+(?:sushi|steakhouse|grill)|naples\s+pizza|florence\s+pizza|rome\s+pizza|vienna\s+beef)\b/gi;
 
 const AMBIGUOUS_AIRPORT_FOLLOW_RE = Object.freeze({
   SAN: /\bSAN\s+(?:FRANCISCO|JOSE|MATEO|ANTONIO|DIEGO|RAFAEL|BRUNO|CARLOS|LEANDRO|RAMON|LUIS|JUAN|MARCOS|PEDRO|BERNARDINO)\b/i,
@@ -548,9 +549,13 @@ const AMBIGUOUS_AIRPORT_FOLLOW_RE = Object.freeze({
   LAS: /\bLAS\s+(?:VEGAS|CRUCES|PALMAS)\b/i,
   DEN: /\bDEN\s+(?:VER|TAL|IM|NY)\b/i,
   AUS: /\bAUS\s+(?:TIN|TRALIA|TRIA)\b/i,
+  SEA: /\bSEA\s+(?:BREEZE|FOOD|SIDE|PORT|WORLD|VIEW|SHORE|SHELL|SALT|WALL)\b/i,
 });
 
-const AMBIGUOUS_STATE_CODES = new Set(["IN", "OR", "ME", "OK", "HI", "DE", "LA", "CO", "ID", "OH", "AL", "PA", "MA"]);
+const AMBIGUOUS_STATE_CODES = new Set([
+  "IN", "OR", "ME", "OK", "HI", "DE", "LA", "CO", "ID", "OH", "AL", "PA", "MA", "MD",
+  "ON", "NO", "IT", "AT", "BE", "IS", "SE", "IE",
+]);
 
 export function normalizeMerchantKey(name) {
   return cleanMerchantSearchName(name)
@@ -793,9 +798,10 @@ function tryMatchCityRegionInText(rawText) {
         }
       }
 
-      // Not in built-in top-250 gazetteer: still extract the trailing town name if valid (for state centroid + OSM search)
+      // Not in built-in top-250 gazetteer: still extract trailing town name if unambiguous
+      // Require an explicit comma for ambiguous 2-letter codes (IN/CO/MD/ON/IT/NO/AT/etc.) and non-US intl codes
       const hasComma = /,\s*[A-Z]{2}$/.test(stripped);
-      if (hasComma || !AMBIGUOUS_STATE_CODES.has(region) || words.length >= 2) {
+      if (hasComma || (!AMBIGUOUS_STATE_CODES.has(region) && (isUS || !isIntl))) {
         // Take the last 1–2 non-stop words (preferring 2 words if first is North/South/East/West/New/San/Santa/Los/Las/Fort/Mount/Port/St/Saint/West/East)
         const multiPrefix = /^(?:new|san|santa|los|las|el|la|st\.?|saint|ft\.?|fort|mt\.?|mount|port|north|south|east|west|lake|grand|palm|long|cape|key|bar|little|big|upper|lower|old|oak|cedar|pine|white|red|blue|green|silver|golden|royal|king|queen)$/i;
         let candidateWords = [];
@@ -919,6 +925,7 @@ export function extractTransactionLocationClue(tx) {
     const fallbackLat = zipHit?.lat ?? regionObj?.lat ?? null;
     const fallbackLng = zipHit?.lng ?? regionObj?.lng ?? null;
 
+    const hasMerchantQuery = !isOnline && cleanedMerchant.length >= 3;
     return {
       isOnline,
       isTransfer,
@@ -934,12 +941,11 @@ export function extractTransactionLocationClue(tx) {
       source: zipHit ? "parsed_zip" : "parsed_state",
       clue: plaid || notes || merchant,
       geocodeCandidate: {
-        cacheKey: cityStateKey,
+        // Scope cacheKey to merchant+place whenever merchantQuery is attached so a POI result
+        // never pollutes the town-wide `place:city|region` cache entry for other merchants.
+        cacheKey: hasMerchantQuery ? merchantPlaceKey : cityStateKey,
         query: `${parsed.city}, ${parsed.region}${parsed.country === "US" ? ", USA" : ""}`,
-        merchantQuery:
-          !isOnline && cleanedMerchant.length >= 3
-            ? `${cleanedMerchant}, ${parsed.city}, ${parsed.region}`
-            : null,
+        merchantQuery: hasMerchantQuery ? `${cleanedMerchant}, ${parsed.city}, ${parsed.region}` : null,
         city: parsed.city,
         region: parsed.region,
         country: parsed.country,
@@ -969,8 +975,8 @@ export function extractTransactionLocationClue(tx) {
     }
   }
 
-  // 3. Check airport codes when paired with travel/airport/parking/airline cues
-  if (/\b(?:airport|airlines?|airways|terminal|parking|duty free|lounge|flight|delta|united|american air|jetblue|southwest|alaska air|british air|lufthansa|air france)\b/i.test(combinedAll)) {
+  // 3. Check airport codes when paired with explicit airline/airport cues (not bare parking/delta/united)
+  if (/\b(?:airport|airlines?|airways|terminal|duty free|airport lounge|flight|delta air|united air|american air|jetblue|southwest air|alaska air|british air|lufthansa|air france|tsa precheck|sky club)\b/i.test(combinedAll)) {
     const tokens = combinedAll.toUpperCase().match(/\b[A-Z]{3}\b/g) || [];
     for (const tok of tokens) {
       if (AIRPORTS[tok]) {
@@ -1291,6 +1297,11 @@ export function resolveTransactionLocations(
     let effectiveCacheKey = cand.cacheKey;
     if (cand.needsLocalBias) {
       bias = inferTemporalBias(r.date, datedPoints, homeCenter);
+      if (!bias) {
+        // Without a home or travel anchor, bare merchant names would match random foreign places
+        r.geocodeCandidate = null;
+        continue;
+      }
       if (bias) {
         effectiveCacheKey = `${cand.cacheKey}@${bias.lat.toFixed(1)},${bias.lng.toFixed(1)}`;
         // Check cache again with biased key!

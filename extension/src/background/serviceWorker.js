@@ -5,10 +5,11 @@
  */
 
 import { ConnectorRegistry } from "../connectors/registry.js";
-import { MonarchClient } from "../clients/monarchClient.js";
+import { MonarchClient, bumpSharedMonarchMutationEpoch } from "../clients/monarchClient.js";
 import { matchDirect, buildSplitsForOrder } from "../engine/matcher.js";
 import { runReconciliationScan, getRecentAuthedPlatforms } from "../engine/scanPipeline.js";
-import { recordReconciledMatches } from "../engine/officialRetailSync.js";
+import { isReceiptAlreadyReconciled, readReconciledOrdersLedger, recordReconciledMatches } from "../engine/officialRetailSync.js";
+import { MONARCH_TX_CACHE_TTL_MS, AMAZON_INVOICE_TTL_MS, pruneExpiredScanCacheEntries } from "../utils/scanCache.js";
 import { pushUndoEntry } from "../utils/undoStack.js";
 import { logDiag, isAbortError } from "../utils/diag.js";
 import { handleMonarchRetailSyncMessage } from "./retailSyncBridge.js";
@@ -23,6 +24,17 @@ const MONARCH_MAIN_SCRIPT_ID = "milkweed-monarch-main-hook";
 
 let mainScriptRegPromise = null;
 let cachedScanMonarchClient = null;
+let activeScanSignature = null;
+
+browserAPI?.storage?.onChanged?.addListener?.((changes, areaName) => {
+  if (areaName !== "local" || !changes) return;
+  if (changes.milkweed_reconciled_orders || changes.sync_backup_stack) {
+    bumpSharedMonarchMutationEpoch();
+  }
+  if (changes.monarch_token) {
+    cachedScanMonarchClient = null;
+  }
+});
 
 async function ensureMonarchMainWorldScript({ force = false } = {}) {
   const scripting = browserAPI?.scripting;
@@ -422,18 +434,23 @@ async function saveScanStateSafely(state, expectedGen = null) {
   }
 }
 
-export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, toleranceDays = 14, forceRefresh = false } = {}) {
-  if (activeScanPromise) {
-    return activeScanPromise;
-  }
-
+export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, toleranceDays = 14, forceRefresh = false, preferredTabId = null } = {}) {
   const safeLookback = Math.max(1, Math.min(3650, Math.round(Number(lookbackDays) || 60)));
   const rawTol = Number(tolerance);
   const safeTolerance = Number.isFinite(rawTol) ? Math.max(0, Math.min(10, rawTol)) : 0.01;
   const rawDays = Number(toleranceDays);
   const safeToleranceDays = Number.isFinite(rawDays) ? Math.max(0, Math.min(60, Math.round(rawDays))) : 14;
+  const reqSig = `${safeLookback}:${safeTolerance}:${safeToleranceDays}:${Boolean(forceRefresh)}`;
+
+  if (activeScanPromise) {
+    if (!forceRefresh && activeScanSignature === reqSig) {
+      return activeScanPromise;
+    }
+    try { activeScanAbort?.abort(); } catch (e) { logDiag("serviceWorker.abortPreviousScan", e); }
+  }
 
   const myGen = ++activeScanGeneration;
+  activeScanSignature = reqSig;
   const abortController = new AbortController();
   activeScanAbort = abortController;
   const startedAt = Date.now();
@@ -502,12 +519,18 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, t
       myGen
     );
 
+    let monarchClient = null;
     try {
       const stored = await browserAPI?.storage?.local?.get(["monarch_token", "learned_category_rules"]);
       const storedToken = stored?.monarch_token || null;
-      let monarchClient = cachedScanMonarchClient;
-      if (!monarchClient || (storedToken && monarchClient.token !== storedToken)) {
-        monarchClient = new MonarchClient(storedToken);
+      monarchClient = cachedScanMonarchClient;
+      if (
+        !monarchClient ||
+        (storedToken ? monarchClient.token !== storedToken : (!monarchClient._tokenFromHttpOnlyCookie && monarchClient.token !== null))
+      ) {
+        monarchClient = new MonarchClient(storedToken, { preferredTabId });
+      } else if (preferredTabId != null) {
+        monarchClient.preferredTabId = preferredTabId;
       }
       if (!monarchClient.token) {
         await monarchClient.autoDetectToken();
@@ -531,6 +554,8 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, t
 
       const finalState = { ...state, verboseLog: activeScanLog.slice() };
       await saveScanStateSafely(finalState, myGen);
+      pruneExpiredScanCacheEntries({ prefix: "monarch:", maxAgeMs: MONARCH_TX_CACHE_TTL_MS * 6 }).catch(() => {});
+      pruneExpiredScanCacheEntries({ prefix: "amz_inv_v3:", maxAgeMs: AMAZON_INVOICE_TTL_MS }).catch(() => {});
       return finalState;
     } catch (err) {
       if (myGen !== activeScanGeneration || isAbortError(err)) return { cancelled: true };
@@ -551,8 +576,10 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, t
       throw err;
     } finally {
       clearInterval(keepaliveTimer);
+      monarchClient?.cleanupAutoProxyTab?.().catch?.(() => {});
       if (myGen === activeScanGeneration) {
         activeScanPromise = null;
+        activeScanSignature = null;
         activeScanAbort = null;
         activeScanStartedAt = null;
         activeScanLastProgressAt = null;
@@ -609,104 +636,100 @@ async function updateBadgeAndMaybeAutoSync() {
     const monarchClient = new MonarchClient();
     await monarchClient.autoDetectToken();
 
-    const registry = new ConnectorRegistry();
-    const lookback = Math.max(1, Math.min(3650, Number(data.lookback_days || 60)));
-    const tolerance = Math.max(0, Math.min(10, Number(data.tolerance ?? 0.01)));
-    const rawDays = Number(data.tolerance_days);
-    const autoWindowDays = Number.isFinite(rawDays) ? Math.max(0, Math.min(14, Math.round(rawDays))) : 14;
-    const learnedRules = data.learned_category_rules || {};
+    try {
+      const registry = new ConnectorRegistry();
+      const lookback = Math.max(1, Math.min(3650, Number(data.lookback_days || 60)));
+      const rawDays = Number(data.tolerance_days);
+      const autoWindowDays = Number.isFinite(rawDays) ? Math.max(0, Math.min(14, Math.round(rawDays))) : 14;
+      const receiptLookback = Math.min(3680, lookback + Math.max(28, autoWindowDays + 14));
+      const learnedRules = data.learned_category_rules || {};
 
-    const receipts = await registry.fetchAllReceipts({ lookbackDays: lookback });
-    if (receipts.length === 0) {
-      await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
-      return;
-    }
+      const allReceipts = await registry.fetchAllReceipts({ lookbackDays: receiptLookback });
+      if (allReceipts.length === 0) {
+        await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
+        return;
+      }
 
-    const basePatterns = await registry.getActiveMerchantPatterns();
-    const discoveredMerchants = Array.from(
-      new Set(
-        receipts
-          .map(r => (r?.merchantName || "").trim().toLowerCase())
-          .filter(name => name.length >= 3 && !["retail", "shop pay"].includes(name))
-      )
-    );
-    const patterns = Array.from(new Set([...basePatterns, ...discoveredMerchants]));
+      const basePatterns = await registry.getActiveMerchantPatterns();
+      const discoveredMerchants = Array.from(
+        new Set(
+          allReceipts
+            .map(r => (r?.merchantName || "").trim().toLowerCase())
+            .filter(name => name.length >= 4 && !["retail", "shop pay", "shopify", "store", "online"].includes(name))
+        )
+      );
+      const patterns = Array.from(new Set([...basePatterns, ...discoveredMerchants]));
 
-    const transactions = await monarchClient.fetchUntaggedRetailTransactions({
-      daysBack: lookback,
-      merchantPatterns: patterns,
-    });
-    if (transactions.length === 0) {
-      await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
-      return;
-    }
+      const transactions = await monarchClient.fetchUntaggedRetailTransactions({
+        daysBack: lookback,
+        merchantPatterns: patterns,
+      });
+      if (transactions.length === 0) {
+        await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
+        return;
+      }
 
-    // Only auto-apply high-confidence exact (delta <= 0.01) Tier 1 matches
-    const tier1 = matchDirect(receipts, transactions, Math.min(tolerance, 0.01), autoWindowDays, learnedRules);
-    const highConfidence = tier1.matches.filter(m => m.delta <= 0.01);
-    if (highConfidence.length === 0) {
-      await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
-      return;
-    }
+      // Filter already-reconciled receipts so duplicate-amount orders never cross-apply
+      const reconciledLedger = monarchClient.lastReconciledOrders || (await readReconciledOrdersLedger(browserAPI));
+      const pendingReceipts = allReceipts.filter(r => !isReceiptAlreadyReconciled(r, reconciledLedger));
 
-    const categories = await monarchClient.loadCategoriesList();
-    const shouldSplit = (data.split_mode || "split") === "split";
-    const backupItems = [];
-    const reconciledAuto = [];
-    let anyFatalError = false;
+      // Only auto-apply exact penny (delta < 0.005) Tier 1 matches in unattended background sync
+      const tier1 = matchDirect(pendingReceipts, transactions, 0.0, autoWindowDays, learnedRules);
+      const highConfidence = tier1.matches.filter(m => m.delta < 0.005 && m.checked !== false);
+      if (highConfidence.length === 0) {
+        await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
+        return;
+      }
 
-    for (const match of highConfidence) {
-      const update = match.updates[0];
-      const tx = match.transactions[0];
-      if (!update || !tx) continue;
+      const categories = await monarchClient.loadCategoriesList();
+      const shouldSplit = (data.split_mode || "split") === "split";
+      const backupItems = [];
+      const reconciledAuto = [];
+      let anyFatalError = false;
 
-      try {
-        let wasSplit = false;
-        if (shouldSplit && match.order.items.length > 1 && !tx.isCredit && !tx.hasSplitTransactions) {
-          const fallbackCatId =
-            (await monarchClient.resolveCategoryId(update.categoryId)) || tx.categoryId || null;
-          const splits = buildSplitsForOrder(match.order, tx, categories, fallbackCatId, learnedRules);
-          if (splits.length > 1) {
-            await monarchClient.splitTransaction({ transactionId: tx.id, splits });
-            tx.hasSplitTransactions = true;
-            wasSplit = true;
-            backupItems.push({
-              transactionId: tx.id,
-              previousNotes: tx.notes || "",
-              previousCategoryId: tx.categoryId || null,
-              previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
-              wasSplit: true,
-            });
-            await monarchClient.updateTransaction({
-              transactionId: tx.id,
-              notes: update.notes,
-              existingNotes: tx.notes || "",
-              syncTag: match.tier,
-              customTag: data.custom_tag || null,
-              existingTags: tx.tags,
-            });
+      for (const match of highConfidence) {
+        const update = match.updates[0];
+        const tx = match.transactions[0];
+        if (!update || !tx) continue;
+
+        try {
+          let wasSplit = false;
+          if (shouldSplit && match.order.items.length > 1 && !tx.isCredit && !tx.hasSplitTransactions) {
+            const fallbackCatId =
+              (await monarchClient.resolveCategoryId(update.categoryId)) || tx.categoryId || null;
+            const splits = buildSplitsForOrder(match.order, tx, categories, fallbackCatId, learnedRules);
+            if (splits.length > 1) {
+              await monarchClient.splitTransaction({ transactionId: tx.id, splits });
+              tx.hasSplitTransactions = true;
+              wasSplit = true;
+              backupItems.push({
+                transactionId: tx.id,
+                previousNotes: tx.notes || "",
+                previousCategoryId: tx.categoryId || null,
+                previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
+                wasSplit: true,
+              });
+              await monarchClient.updateTransaction({
+                transactionId: tx.id,
+                notes: update.notes,
+                existingNotes: tx.notes || "",
+                syncTag: match.tier,
+                customTag: data.custom_tag || null,
+                existingTags: tx.tags,
+              });
+            }
           }
-        }
-        if (!wasSplit) {
-          try {
-            await monarchClient.updateTransaction({
-              transactionId: tx.id,
-              categoryId: update.categoryId,
-              notes: update.notes,
-              existingNotes: tx.notes || "",
-              syncTag: match.tier,
-              customTag: data.custom_tag || null,
-              existingTags: tx.tags,
-            });
-            backupItems.push({
-              transactionId: tx.id,
-              previousNotes: tx.notes || "",
-              previousCategoryId: tx.categoryId || null,
-              previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
-              wasSplit: false,
-            });
-          } catch (updateErr) {
-            if (updateErr?.partialMutation) {
+          if (!wasSplit) {
+            try {
+              await monarchClient.updateTransaction({
+                transactionId: tx.id,
+                categoryId: update.categoryId,
+                notes: update.notes,
+                existingNotes: tx.notes || "",
+                syncTag: match.tier,
+                customTag: data.custom_tag || null,
+                existingTags: tx.tags,
+              });
               backupItems.push({
                 transactionId: tx.id,
                 previousNotes: tx.notes || "",
@@ -714,35 +737,47 @@ async function updateBadgeAndMaybeAutoSync() {
                 previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
                 wasSplit: false,
               });
+            } catch (updateErr) {
+              if (updateErr?.partialMutation) {
+                backupItems.push({
+                  transactionId: tx.id,
+                  previousNotes: tx.notes || "",
+                  previousCategoryId: tx.categoryId || null,
+                  previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
+                  wasSplit: false,
+                });
+              }
+              throw updateErr;
             }
-            throw updateErr;
+          }
+          reconciledAuto.push({
+            order: match.order,
+            transactions: match.transactions,
+            tier: match.tier,
+            syncState: wasSplit ? "split" : "synced",
+          });
+        } catch (e) {
+          logDiag("serviceWorker.autoSyncItem", e);
+          if (e?.status === 401 || e?.status === 403 || e?.status === 429) {
+            anyFatalError = true;
+            break;
           }
         }
-        reconciledAuto.push({
-          order: match.order,
-          transactions: match.transactions,
-          tier: match.tier,
-          syncState: wasSplit ? "split" : "synced",
-        });
-      } catch (e) {
-        logDiag("serviceWorker.autoSyncItem", e);
-        if (e?.status === 401 || e?.status === 403 || e?.status === 429) {
-          anyFatalError = true;
-          break;
-        }
       }
-    }
 
-    if (reconciledAuto.length > 0) {
-      await recordReconciledMatches(browserAPI, reconciledAuto).catch(e => logDiag("serviceWorker.autoSync.ledger", e));
-    }
-    if (backupItems.length > 0) {
-      await browserAPI.storage.local.remove?.("last_scan_state")?.catch?.(e => logDiag("serviceWorker.autoSync.clearState", e));
-      await pushUndoEntry({ source: "auto", items: backupItems });
-      await updateBadge();
-    }
-    if (!anyFatalError) {
-      await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
+      if (reconciledAuto.length > 0) {
+        await recordReconciledMatches(browserAPI, reconciledAuto).catch(e => logDiag("serviceWorker.autoSync.ledger", e));
+      }
+      if (backupItems.length > 0) {
+        await browserAPI.storage.local.remove?.("last_scan_state")?.catch?.(e => logDiag("serviceWorker.autoSync.clearState", e));
+        await pushUndoEntry({ source: "auto", items: backupItems });
+        await updateBadge();
+      }
+      if (!anyFatalError) {
+        await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
+      }
+    } finally {
+      await monarchClient.cleanupAutoProxyTab?.();
     }
   } catch (e) {
     logDiag("serviceWorker.autoSync", e);

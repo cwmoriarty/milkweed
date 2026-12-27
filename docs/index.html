@@ -102,6 +102,12 @@
       color: var(--accent-hover);
     }
 
+    a:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: 0.25rem;
+    }
+
     code {
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 0.9em;
@@ -332,6 +338,10 @@
       left: 10px;
       bottom: 10px;
       z-index: 20;
+      padding: 0.2rem 0.55rem;
+      border-radius: 0.45rem;
+      background: color-mix(in srgb, var(--bg) 86%, transparent);
+      backdrop-filter: blur(6px);
     }
 
     .libleft a {
@@ -361,11 +371,11 @@
            href="https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm">
           <span id="primary-install-label">Install for Chrome</span>
         </a>
-        <div class="other-browsers" aria-label="Other supported browsers">
+        <nav class="other-browsers" aria-label="Other supported browsers">
           <a id="link-chrome" href="https://chromewebstore.google.com/detail/milkweed/kanebohekmaaeoemecikigfiggdlnanm">Chrome/Brave</a>
           <a id="link-firefox" href="https://addons.mozilla.org/en-US/firefox/addon/milkweed/">Firefox</a>
           <a id="link-safari" href="https://github.com/cwmoriarty/milkweed/releases/latest/download/Milkweed-Safari.dmg">Safari</a>
-        </div>
+        </nav>
       </div>
     </header>
 
@@ -389,7 +399,7 @@
         <li>No passwords or card information is used.</li>
         <li>The extension is written in standard, unminified JavaScript. You can read the exact files running in your browser.</li>
         <li>Ask-first permissions and 1-Click Undo. Every scan shows a preview table before anything changes, and <strong>Undo last sync</strong> reverts any changes.</li>
-        <li>Extra stores (Target, Shop Pay, Walmart, Costco) are disabled by default and will only request browser access if needed.</li>
+        <li>All five retailers can be toggled individually in <strong>Retailers</strong>, and optional map street tiles / OpenStreetMap lookup stay off until enabled in <strong>Settings</strong>.</li>
       </ol>
     </section>
 
@@ -449,7 +459,7 @@
           <source media="(prefers-color-scheme: dark)" srcset="assets/settings-retail-sources-dark.png">
           <source media="(prefers-color-scheme: light)" srcset="assets/settings-retail-sources.png">
           <img src="assets/settings-retail-sources.png"
-               alt="Settings &amp; Retail Sources drawer showing checkboxes for Amazon, Target &amp; Circle, Shop Pay, Walmart, and Costco Wholesale"
+               alt="Retailers panel showing toggles for Amazon, Target &amp; Circle, Shop Pay, Walmart, and Costco Wholesale"
                width="480"
                height="238"
                loading="lazy">

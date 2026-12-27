@@ -151,10 +151,11 @@ export async function runReconciliationScan({
   ]);
   throwIfAborted(signal);
 
+  const GENERIC_DISCOVERED_MERCHANTS = new Set(["retail", "shop", "shop pay", "shopify", "store", "online", "order"]);
   const receipts = mergeAndDeduplicateReceipts(directReceipts, [...officialReceipts, ...importedReceipts]);
   const discoveredMerchants = receipts
     .map(r => (r.merchantName || "").toLowerCase().trim())
-    .filter(Boolean);
+    .filter(name => name.length >= 4 && !GENERIC_DISCOVERED_MERCHANTS.has(name));
   const patterns = Array.from(new Set([...basePatterns, ...discoveredMerchants]));
   onProgress?.(
     `Pipeline: merged receipts=${receipts.length} (direct=${directReceipts.length}, official=${officialReceipts.length}, imported=${importedReceipts.length}), merchantPatterns=${patterns.length}.`
@@ -200,7 +201,7 @@ export async function runReconciliationScan({
   const tier1 = matchDirect(activeReceipts, transactions, tolerance, safeWindowDays, learnedRules);
   const tier2 = matchSplitShipments(activeReceipts, transactions, tier1.matchedOrderIds, tier1.matchedTxIds, tolerance, Math.max(safeWindowDays, 14), learnedRules);
   const tierTip = matchDeliveryTips(activeReceipts, transactions, tier2.matchedOrderIds, tier2.matchedTxIds, tolerance, tier1.tipConsumedOrderIds, learnedRules);
-  const tierRefund = matchRefunds(activeReceipts, transactions, tierTip.matchedOrderIds, tierTip.matchedTxIds, tolerance, learnedRules);
+  const tierRefund = matchRefunds(receipts, transactions, tierTip.matchedOrderIds, tierTip.matchedTxIds, tolerance, learnedRules);
   const matches = [...tier1.matches, ...tier2.matches, ...tierTip.matches, ...tierRefund.matches];
   onProgress?.(
     `Matcher: tiers complete in ${Date.now() - matchT0}ms — direct=${tier1.matches.length}, split=${tier2.matches.length}, tip=${tierTip.matches.length}, refund=${tierRefund.matches.length}.`
@@ -229,7 +230,7 @@ export async function runReconciliationScan({
     learnedRules,
     50,
     authed,
-    { tolerance, enabledPlatforms }
+    { tolerance, windowDays: safeWindowDays, enabledPlatforms }
   );
   const unmatchedReceipts = activeReceipts.filter(r => !isOrderMatched(tierRefund.matchedOrderIds, r)).slice(0, 150);
 

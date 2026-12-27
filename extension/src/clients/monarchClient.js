@@ -33,6 +33,14 @@ import {
   formatCompactCount,
   resolveMonarchTransactionCap,
   computeMinimalSearchRoots,
+  matchesRetailMerchantPattern,
+  resolveMonarchCategoryFromMap,
+  parseMonarchJsonText,
+  detectMonarchSessionCookie,
+  openSilentMonarchProxyTab,
+  inspectMonarchCookiesForToken,
+  fetchMonarchCsrfCookie,
+  extractLiveSchemaSummary,
   mergeReceiptNoteWithExisting,
   throwIfMutationErrors,
   buildDynamicTransactionsSpec,
@@ -44,6 +52,14 @@ import { MONARCH_TX_CACHE_TTL_MS, getScanCacheEntry, setScanCacheEntry, deleteSc
 const GRAPHQL_URL = "https://api.monarch.com/graphql";
 const MAX_TRANSACTIONS_TO_SCAN = 2000;
 const AUTH_CACHE_TTL_MS = 30_000;
+const METADATA_CACHE_TTL_MS = 5 * 60 * 1000;
+
+let sharedMutationEpoch = 0;
+
+export function bumpSharedMonarchMutationEpoch() {
+  sharedMutationEpoch += 1;
+  return sharedMutationEpoch;
+}
 
 export class MonarchClient {
   constructor(token = null, { preferredTabId = null } = {}) {
@@ -52,13 +68,17 @@ export class MonarchClient {
     this.categoryCache = new Map();
     this.tagCache = new Map();
     this._categoriesList = null;
+    this._categoriesLoadedAt = 0;
     this._tagsList = null;
+    this._tagsLoadedAt = 0;
     this._tagsLoaded = false;
     this._authProbedAt = 0;
+    this._tokenFromHttpOnlyCookie = false;
     this._csrfCache = null;
     this._csrfCachedAt = 0;
-    this._mutationEpoch = 0;
-    this._pendingCacheInvalidation = false;
+    this._mutationEpoch = sharedMutationEpoch;
+    this._autoProxyTabId = null;
+    this._autoProxyCloseTimer = null;
     this._workingTxVariant = null;
     this._cachedDynamicTxSpec = null;
     this._pacer = sharedMonarchPacer;
@@ -66,14 +86,35 @@ export class MonarchClient {
     this.lastReconciledOrders = null;
   }
 
+  _clearMetadataCaches() {
+    this.categoryCache.clear();
+    this.tagCache.clear();
+    this._categoriesList = null;
+    this._categoriesLoadedAt = 0;
+    this._tagsList = null;
+    this._tagsLoadedAt = 0;
+    this._tagsLoaded = false;
+  }
+
+  async cleanupAutoProxyTab() {
+    if (this._autoProxyCloseTimer) {
+      clearTimeout(this._autoProxyCloseTimer);
+      this._autoProxyCloseTimer = null;
+    }
+    const tabId = this._autoProxyTabId;
+    this._autoProxyTabId = null;
+    if (!tabId) return;
+    const browserAPI = globalThis.browser || globalThis.chrome;
+    try { await browserAPI?.tabs?.remove?.(tabId); } catch (e) { logDiag("monarchClient.cleanupAutoProxyTab", e); }
+  }
+
   async setToken(token) {
     this.token = token;
     this._authProbedAt = 0;
+    this._tokenFromHttpOnlyCookie = false;
     this._csrfCache = null;
     this._csrfCachedAt = 0;
-    this._categoriesList = null;
-    this._tagsList = null;
-    this._tagsLoaded = false;
+    this._clearMetadataCaches();
   }
 
   /**
@@ -85,24 +126,9 @@ export class MonarchClient {
       return this._csrfCache;
     }
     const browserAPI = globalThis.browser || globalThis.chrome;
-    if (!browserAPI?.cookies?.getAll) return null;
-    const domains = preferredDomain === "monarchmoney.com"
-      ? ["monarchmoney.com", "monarch.com"]
-      : ["monarch.com", "monarchmoney.com"];
-    for (const domain of domains) {
-      try {
-        const cookies = await browserAPI.cookies.getAll({ domain });
-        const csrf = (cookies || []).find(c => c.name.toLowerCase() === "csrftoken" && c.value);
-        if (csrf?.value) {
-          this._csrfCache = csrf.value;
-          this._csrfCachedAt = Date.now();
-          return csrf.value;
-        }
-      } catch (e) { logDiag("monarchClient:57", e); }
-    }
-    this._csrfCache = null;
+    this._csrfCache = await fetchMonarchCsrfCookie(browserAPI, preferredDomain, (e) => logDiag("monarchClient:57", e));
     this._csrfCachedAt = Date.now();
-    return null;
+    return this._csrfCache;
   }
 
   async autoDetectToken() {
@@ -168,35 +194,13 @@ export class MonarchClient {
     }
 
     // 3. Fallback: inspect monarch.com / monarchmoney.com session cookies (NEVER treat csrftoken as auth token!)
-    if (browserAPI?.cookies?.getAll) {
-      for (const domain of ["monarch.com", "monarchmoney.com"]) {
-        try {
-          const cookies = await browserAPI.cookies.getAll({ domain });
-          for (const c of cookies || []) {
-            const lower = (c.name || "").toLowerCase();
-            diag.cookiesSeen.push({
-              domain: c.domain,
-              name: c.name,
-              httpOnly: Boolean(c.httpOnly),
-              sameSite: c.sameSite || null,
-              len: (c.value || "").length,
-            });
-            if (lower.includes("csrf") || lower.includes("xsrf")) continue;
-            if ((lower.includes("token") || lower.includes("auth")) && c.value && c.value.length > 20) {
-              this.token = c.value;
-              // Do not downgrade HttpOnly cookies into persistent storage.local
-              if (!c.httpOnly) {
-                await browserAPI.storage?.local?.set({ monarch_token: c.value, monarch_client_diag: diag }).catch?.(() => {});
-              } else {
-                await browserAPI.storage?.local?.set({ monarch_client_diag: diag }).catch?.(() => {});
-              }
-              return this.token;
-            }
-          }
-        } catch (e) {
-          diag.cookiesSeen.push({ domain, err: e?.message || String(e) });
-        }
-      }
+    const cookieToken = await inspectMonarchCookiesForToken(browserAPI, diag);
+    if (cookieToken) {
+      this.token = cookieToken.value;
+      this._tokenFromHttpOnlyCookie = cookieToken.httpOnly;
+      const toStore = cookieToken.httpOnly ? { monarch_client_diag: diag } : { monarch_token: cookieToken.value, monarch_client_diag: diag };
+      await browserAPI.storage?.local?.set(toStore).catch?.(() => {});
+      return this.token;
     }
 
     await browserAPI?.storage?.local?.set({ monarch_client_diag: diag }).catch?.(() => {});
@@ -262,8 +266,12 @@ export class MonarchClient {
         url: ["https://app.monarch.com/*", "https://app.monarchmoney.com/*"],
       });
       const tabs = sortTabsByPreference(rawTabs, this.preferredTabId);
+      if (this._autoProxyTabId && !tabs.some((t) => t?.id === this._autoProxyTabId)) {
+        tabs.push({ id: this._autoProxyTabId, url: "https://app.monarch.com/dashboard" });
+      }
       proxyLog.tabsFound = tabs.length;
       const maxAttempts = isMutation ? 2 : 4;
+      let lastAuthFailureRes = null;
       for (const tab of tabs) {
         if (!tab?.id) continue;
         for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
@@ -287,6 +295,10 @@ export class MonarchClient {
                 await this._pacer.sleepWithSignal(this._retryDelayMs(res.status, attemptIdx, res.retryAfter), signal);
                 continue;
               }
+              if ((res.status === 401 || res.status === 403) && tabs.length > 1) {
+                lastAuthFailureRes = res;
+                break; // Try next open Monarch tab before failing
+              }
               if (res.status > 0) return { res, proxyLog };
             }
             if (isMutation && res && res.status === 0 && !/timed out/i.test(String(res.statusText || ""))) break;
@@ -303,6 +315,7 @@ export class MonarchClient {
           }
         }
       }
+      if (lastAuthFailureRes) return { res: lastAuthFailureRes, proxyLog };
     } catch (err) {
       if (err?.name === "AbortError") throw err;
       proxyLog.err = err?.message || String(err);
@@ -315,7 +328,8 @@ export class MonarchClient {
     const activeSignal = signal || null;
     const operationName = extractOperationName(query);
     const isMutation = isMutationOperation(query);
-    if (!this.token && (!this._authProbedAt || Date.now() - this._authProbedAt >= AUTH_CACHE_TTL_MS)) {
+    if ((!this.token || this._tokenFromHttpOnlyCookie) && (!this._authProbedAt || Date.now() - this._authProbedAt >= AUTH_CACHE_TTL_MS)) {
+      if (this._tokenFromHttpOnlyCookie) this.token = null;
       await this.autoDetectToken();
       this._authProbedAt = Date.now();
     }
@@ -336,39 +350,44 @@ export class MonarchClient {
         })
         ?.catch?.(() => {});
 
+    const unwrapTabProxyRes = async (tabRes, schemeLabel = "TabSameSiteProxy") => {
+      const pinpointedLines = pinpointGraphQLErrors(query, tabRes.text);
+      if (tabRes.ok) {
+        const parsed = parseMonarchJsonText(tabRes.text, operationName);
+        if (parsed.errors && parsed.errors.length > 0) {
+          await saveGqlDiag({ schemeTried: schemeLabel, status: tabRes.status, pinpointedLines });
+          const detail = pinpointedLines[0] || parsed.errors[0].message;
+          const err = new Error(`GraphQL Error (${operationName || "query"}): ${detail}`);
+          err.status = tabRes.status;
+          err.pinpointedLines = pinpointedLines;
+          throw err;
+        }
+        return parsed.data;
+      }
+      if (tabRes.status === 401 || tabRes.status === 403) this._clearMetadataCaches();
+      await saveGqlDiag({ schemeTried: schemeLabel, status: tabRes.status, pinpointedLines });
+      throw buildMonarchHttpError(tabRes.status, tabRes.statusText, pinpointedLines, tabRes.retryAfter, tabRes.text || "");
+    };
+
     // If no explicit API token exists (e.g. Sign in with Apple / HttpOnly SameSite=Lax session_id),
-    // proxy directly through the open app.monarch.com tab so Safari sends same-site cookies.
+    // proxy directly through an open app.monarch.com tab so same-site Origin + cookies are sent.
     let lastProxyLog = null;
     if (!this.token) {
       const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName, activeSignal, csrfToken);
       lastProxyLog = proxyLog;
       if (tabRes) {
-        const pinpointedLines = pinpointGraphQLErrors(query, tabRes.text);
-        if (tabRes.ok) {
-          const parsed = JSON.parse(tabRes.text || "{}");
-          if (parsed.errors && parsed.errors.length > 0) {
-            await saveGqlDiag({ schemeTried: "TabSameSiteProxy", status: tabRes.status, pinpointedLines });
-            const detail = pinpointedLines[0] || parsed.errors[0].message;
-            const err = new Error(`GraphQL Error (${operationName || "query"}): ${detail}`);
-            err.status = tabRes.status;
-            err.pinpointedLines = pinpointedLines;
-            throw err;
-          }
-          return parsed.data;
-        }
-        await saveGqlDiag({ schemeTried: "TabSameSiteProxy", status: tabRes.status, pinpointedLines });
-        throw buildMonarchHttpError(tabRes.status, tabRes.statusText, pinpointedLines, tabRes.retryAfter, tabRes.text || "");
+        return unwrapTabProxyRes(tabRes);
       }
     }
 
-    const doFetch = async (authHeader) => {
+    const doFetch = async (authHeader, activeCsrf = csrfToken) => {
       const headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
         "Client-Platform": "web",
       };
       if (authHeader) headers["Authorization"] = authHeader;
-      if (csrfToken) headers["X-CSRFToken"] = csrfToken;
+      if (activeCsrf) headers["X-CSRFToken"] = activeCsrf;
       const payload = operationName ? { query, variables, operationName } : { query, variables };
 
       const maxAttempts = isMutation ? 2 : 4;
@@ -390,34 +409,56 @@ export class MonarchClient {
     };
 
     let schemeTried = this.token ? "Token" : "Cookie+CSRF";
-    let resp = await doFetch(this.token ? `Token ${this.token}` : null);
+    let resp = await doFetch(this.token ? `Token ${this.token}` : null, csrfToken);
     if (resp.status === 401 && this.token && this.token.startsWith("eyJ")) {
       schemeTried = "Bearer";
-      resp = await doFetch(`Bearer ${this.token}`);
+      resp = await doFetch(`Bearer ${this.token}`, csrfToken);
     }
 
-    // If a stale/invalid token failed with 401, clear it and try same-site tab proxy
+    // If a stale/invalid token failed with 401/403, clear it, refresh CSRF, and try same-site tab proxy
     if ((resp.status === 401 || resp.status === 403) && this.token) {
       this.token = null;
+      this._tokenFromHttpOnlyCookie = false;
       this._authProbedAt = 0;
       this._csrfCachedAt = 0;
       await browserAPI?.storage?.local?.remove?.("monarch_token").catch?.(() => {});
-      const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName, activeSignal, csrfToken);
+      const freshCsrf = await this.getCsrfToken("monarch.com");
+      const { res: tabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName, activeSignal, freshCsrf);
       lastProxyLog = proxyLog;
       if (tabRes?.ok) {
-        const parsed = JSON.parse(tabRes.text || "{}");
-        if (parsed.errors && parsed.errors.length > 0) throw new Error(`GraphQL Error: ${parsed.errors[0].message}`);
-        return parsed.data;
+        return unwrapTabProxyRes(tabRes, "TabSameSiteProxy-Recovery");
       }
       if (tabRes && tabRes.status > 0 && tabRes.status !== 401 && tabRes.status !== 403) {
         const pinpointedLines = pinpointGraphQLErrors(query, tabRes.text);
         throw buildMonarchHttpError(tabRes.status, tabRes.statusText, pinpointedLines, tabRes.retryAfter, tabRes.text || "");
       }
       schemeTried = "Cookie+CSRF-Fallback";
-      resp = await doFetch(null);
+      resp = await doFetch(null, freshCsrf);
+    }
+
+    // When 0 Monarch tabs are open and Monarch rejects extension Origin with 401/403 CSRF despite
+    // an active HttpOnly session_id cookie, route through a silent auto-closed Monarch tab.
+    if ((resp.status === 401 || resp.status === 403) && (!lastProxyLog || lastProxyLog.tabsFound === 0)) {
+      const hasSessionCookie = await detectMonarchSessionCookie(browserAPI);
+      if (hasSessionCookie) {
+        if (!this._autoProxyTabId) {
+          this._autoProxyTabId = await openSilentMonarchProxyTab(browserAPI, activeSignal);
+        }
+        if (this._autoProxyTabId) {
+          if (this._autoProxyCloseTimer) clearTimeout(this._autoProxyCloseTimer);
+          this._autoProxyCloseTimer = setTimeout(() => { this.cleanupAutoProxyTab(); }, 30_000);
+          const freshCsrf = await this.getCsrfToken("monarch.com");
+          const { res: autoTabRes, proxyLog } = await this._gqlViaMonarchTab(query, variables, null, operationName, activeSignal, freshCsrf);
+          lastProxyLog = proxyLog;
+          if (autoTabRes) {
+            return unwrapTabProxyRes(autoTabRes, "AutoTabSameSiteProxy");
+          }
+        }
+      }
     }
 
     if (resp.status === 401 || resp.status === 403) {
+      this._clearMetadataCaches();
       let bodyText = "";
       try { bodyText = await resp.clone().text(); } catch (e) { logDiag("monarchClient.authErrBody", e); }
       await saveGqlDiag({ schemeTried, status: resp.status });
@@ -437,7 +478,9 @@ export class MonarchClient {
       );
     }
 
-    const data = await resp.json();
+    const data = typeof resp.text === "function"
+      ? parseMonarchJsonText(await resp.text(), operationName)
+      : await resp.json();
     if (data.errors && data.errors.length > 0) {
       const rawJson = JSON.stringify(data);
       const pinpointedLines = pinpointGraphQLErrors(query, rawJson);
@@ -449,26 +492,7 @@ export class MonarchClient {
   async _introspectLiveSchema(signal = null) {
     try {
       const data = await this._gql(INTROSPECT_SCHEMA_QUERY, {}, { signal });
-      const allTxField = (data?.queryType?.fields || []).find(f => f.name === "allTransactions");
-      const connFields =
-        allTxField?.type?.fields ||
-        allTxField?.type?.ofType?.fields ||
-        data?.allTxConn?.fields ||
-        [];
-      const resultsField = connFields.find(f => f.name === "results");
-      const txFieldNames = (data?.txType?.fields || []).map(f => f.name);
-      const filterInputNames = (data?.filterInput?.inputFields || []).map(f => f.name);
-      const updateInputNames = (data?.updateInput?.inputFields || []).map(f => f.name);
-
-      return {
-        ok: true,
-        allTransactionsArgs: (allTxField?.args || []).map(a => a.name),
-        connFieldNames: connFields.map(f => f.name),
-        resultsArgs: (resultsField?.args || []).map(a => a.name),
-        txFieldNames,
-        filterInputNames,
-        updateInputNames,
-      };
+      return extractLiveSchemaSummary(data);
     } catch (err) {
       return { ok: false, err: err?.message || String(err) };
     }
@@ -619,41 +643,29 @@ export class MonarchClient {
   async resolveCategoryId(categoryIdOrName) {
     if (!categoryIdOrName) return null;
     await this.loadCategories();
-    const raw = String(categoryIdOrName).trim();
-    const lower = raw.toLowerCase();
-
-    if (this.categoryCache.has(lower)) {
-      return this.categoryCache.get(lower);
-    }
-
-    // Check if raw is already a known category ID
-    for (const id of this.categoryCache.values()) {
-      if (id === raw) return id;
-    }
-
-    // Fuzzy prefix fallback (e.g. "Electronics & Software" vs "Electronics")
-    for (const [name, id] of this.categoryCache.entries()) {
-      if (name.startsWith(lower) || lower.startsWith(name)) {
-        return id;
-      }
-    }
-
-    return null;
+    return resolveMonarchCategoryFromMap(this.categoryCache, categoryIdOrName);
   }
 
   /**
    * Get sorted list of all categories for dropdown selection.
    */
   async loadCategoriesList({ forceRefresh = false } = {}) {
-    if (!forceRefresh && Array.isArray(this._categoriesList) && this._categoriesList.length > 0) {
+    if (
+      !forceRefresh &&
+      Array.isArray(this._categoriesList) &&
+      this._categoriesList.length > 0 &&
+      Date.now() - this._categoriesLoadedAt < METADATA_CACHE_TTL_MS
+    ) {
       return this._categoriesList;
     }
     const data = await this._gql(GET_CATEGORIES_QUERY);
     const list = data?.categories || [];
+    if (forceRefresh) this.categoryCache.clear();
     for (const cat of list) {
       this.categoryCache.set(cat.name.toLowerCase(), cat.id);
     }
     this._categoriesList = list.sort((a, b) => a.name.localeCompare(b.name));
+    this._categoriesLoadedAt = Date.now();
     return this._categoriesList;
   }
 
@@ -661,12 +673,18 @@ export class MonarchClient {
    * Get all household tags for custom tag appender and populate tagCache.
    */
   async loadHouseholdTags({ strict = false, forceRefresh = false } = {}) {
-    if (!forceRefresh && this._tagsLoaded && Array.isArray(this._tagsList)) {
+    if (
+      !forceRefresh &&
+      this._tagsLoaded &&
+      Array.isArray(this._tagsList) &&
+      Date.now() - this._tagsLoadedAt < METADATA_CACHE_TTL_MS
+    ) {
       return this._tagsList;
     }
     try {
       const data = await this._gql(GET_TAGS_QUERY);
       const tags = data?.householdTransactionTags || [];
+      if (forceRefresh) this.tagCache.clear();
       for (const tag of tags) {
         if (tag.name && tag.id) {
           this.tagCache.set(tag.name.trim().toLowerCase(), tag.id);
@@ -674,6 +692,7 @@ export class MonarchClient {
       }
       this._tagsList = tags;
       this._tagsLoaded = true;
+      this._tagsLoadedAt = Date.now();
       return tags;
     } catch (e) {
       logDiag("monarchClient.loadHouseholdTags", e);
@@ -718,6 +737,9 @@ export class MonarchClient {
     const newTag = res?.createTransactionTag?.tag;
     if (newTag?.id) {
       this.tagCache.set(raw.toLowerCase(), newTag.id);
+      if (Array.isArray(this._tagsList) && !this._tagsList.some((t) => t?.id === newTag.id)) {
+        this._tagsList.push(newTag);
+      }
       return newTag.id;
     }
     return null;
@@ -739,7 +761,7 @@ export class MonarchClient {
       input: { transactionId, tagIds: resolvedIds },
     });
     this._throwIfMutationErrors(res?.setTransactionTags, "setTransactionTags");
-    this._invalidateMonarchWindowCache();
+    await this._invalidateMonarchWindowCache();
     return resolvedIds;
   }
 
@@ -763,11 +785,14 @@ export class MonarchClient {
       const block = data?.allTransactions;
       const rawBatch = block?.results || [];
       const batch = rawBatch.length > maxTransactions - offset ? rawBatch.slice(0, maxTransactions - offset) : rawBatch;
-      total = block?.totalCount ?? total ?? batch.length;
+      if (typeof block?.totalCount === "number" && Number.isFinite(block.totalCount)) {
+        total = block.totalCount;
+      }
       rows.push(...batch);
       offset += batch.length;
-      onPage?.(rows.length, total);
-      if (batch.length === 0 || offset >= total) break;
+      onPage?.(rows.length, total ?? rows.length);
+      if (batch.length === 0) break;
+      if (total !== null ? offset >= total : batch.length < reqLimit) break;
     }
     return { rows, total, truncated };
   }
@@ -854,7 +879,12 @@ export class MonarchClient {
     const searchRoots = computeMinimalSearchRoots(merchantPatterns);
     const cacheKey = `${startDate}:${endDate}:${maxTransactions}:${searchRoots.join("|")}`;
     const persistentKey = `monarch:${cacheKey}`;
-    const scanEpoch = this._mutationEpoch;
+    if (this._mutationEpoch !== sharedMutationEpoch) {
+      this._txWindowCache.clear();
+      this.lastReconciledOrders = null;
+      this._mutationEpoch = sharedMutationEpoch;
+    }
+    const scanEpoch = sharedMutationEpoch;
     let cachedWin = !forceRefresh ? this._txWindowCache.get(cacheKey) : null;
     if (!cachedWin && !forceRefresh) {
       const idbHit = await getScanCacheEntry(persistentKey, { maxAgeMs: MONARCH_TX_CACHE_TTL_MS, cache });
@@ -921,7 +951,7 @@ export class MonarchClient {
       truncated = res.truncated;
     }
 
-    if (!cachedWin && Array.isArray(allResults) && this._mutationEpoch === scanEpoch) {
+    if (!cachedWin && Array.isArray(allResults) && sharedMutationEpoch === scanEpoch) {
       this._txWindowCache.set(cacheKey, { rows: allResults, truncated });
       await setScanCacheEntry(persistentKey, { rows: allResults, truncated }, { cache });
     }
@@ -951,7 +981,7 @@ export class MonarchClient {
 
       // If patterns provided, verify transaction matches at least one supported retailer
       if (normalizedPatterns.length > 0) {
-        const matchesAny = normalizedPatterns.some(pat => combined.includes(pat));
+        const matchesAny = normalizedPatterns.some(pat => matchesRetailMerchantPattern(combined, pat));
         if (!matchesAny) continue;
       }
 
@@ -986,20 +1016,15 @@ export class MonarchClient {
   }
 
   _invalidateMonarchWindowCache() {
-    this._mutationEpoch += 1;
+    sharedMutationEpoch += 1;
+    this._mutationEpoch = sharedMutationEpoch;
     this._txWindowCache.clear();
-    if (this._pendingCacheInvalidation) return;
-    this._pendingCacheInvalidation = true;
-    const flush = () => {
-      this._pendingCacheInvalidation = false;
-      deleteScanCacheByPrefix("monarch:");
-    };
-    if (typeof queueMicrotask === "function") queueMicrotask(flush);
-    else Promise.resolve().then(flush);
+    this.lastReconciledOrders = null;
+    return deleteScanCacheByPrefix("monarch:");
   }
 
   async _mutateUpdateTransaction(input, finalCategoryId = null) {
-    this._invalidateMonarchWindowCache();
+    await this._invalidateMonarchWindowCache();
     try {
       return await this._gql(UPDATE_TRANSACTION_MUTATION, { input });
     } catch (err) {
@@ -1065,7 +1090,7 @@ export class MonarchClient {
    * @param {Array<{amount: number, categoryId?: string, notes?: string}>} params.splits
    */
   async splitTransaction({ transactionId, splits }) {
-    this._invalidateMonarchWindowCache();
+    await this._invalidateMonarchWindowCache();
     const result = await this._gql(UPDATE_TRANSACTION_SPLIT_MUTATION, { input: { transactionId, splitData: splits } });
     this._throwIfMutationErrors(result?.updateTransactionSplit, "updateTransactionSplit");
     return result?.updateTransactionSplit?.transaction;
@@ -1082,39 +1107,30 @@ export class MonarchClient {
    * Restore a transaction to its previous state (Undo Last Sync).
    */
   async restoreTransaction({ transactionId, categoryId = null, notes = "", previousTags = null, wasSplit = false }) {
+    let unsplitCompleted = false;
     if (wasSplit) {
       await this.unsplitTransaction(transactionId);
+      unsplitCompleted = true;
     }
-    const input = {
-      id: transactionId,
-      notes: notes,
-    };
-    let resolvedCatId = null;
-    if (categoryId) {
-      resolvedCatId = await this.resolveCategoryId(categoryId);
+    try {
+      const input = { id: transactionId, notes };
+      const resolvedCatId = categoryId ? await this.resolveCategoryId(categoryId) : null;
       if (resolvedCatId) input.category = resolvedCatId;
+      const result = await this._mutateUpdateTransaction(input, resolvedCatId);
+      this._throwIfMutationErrors(result?.updateTransaction, "updateTransaction(restore)");
+      if (Array.isArray(previousTags)) await this.setTransactionTags(transactionId, previousTags);
+      return result?.updateTransaction?.transaction;
+    } catch (err) {
+      if (unsplitCompleted && err && typeof err === "object") err.unsplitCompleted = true;
+      throw err;
     }
-    const result = await this._mutateUpdateTransaction(input, resolvedCatId);
-    this._throwIfMutationErrors(result?.updateTransaction, "updateTransaction(restore)");
-
-    if (Array.isArray(previousTags)) {
-      await this.setTransactionTags(transactionId, previousTags);
-    }
-
-    return result?.updateTransaction?.transaction;
   }
 
-  /**
-   * Fetch unmatched retail orders from Monarch's official Retail Sync extension
-   * (`retailOrdersConnection` on `api.monarch.com/graphql`) within `daysBack`.
-   * Non-fatal: returns `[]` if the household has no Retail Sync orders or the field is unavailable.
-   */
   async fetchUnmatchedOfficialRetailOrders({ daysBack = 60, onProgress = null, signal = null } = {}) {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - daysBack);
     const cutoffStr = formatLocalIsoDate(cutoff);
-
-    const reconciledLedger = this.lastReconciledOrders || (await readReconciledOrdersLedger());
+    const reconciledLedger = await readReconciledOrdersLedger();
     const receipts = [];
     let after = null;
     const maxPages = computeOfficialRetailOrdersMaxPages(daysBack);
@@ -1125,17 +1141,13 @@ export class MonarchClient {
       try {
         data = await this._gql(OFFICIAL_RETAIL_ORDERS_QUERY, { first: 50, after }, { signal });
       } catch (err) {
-        if (err?.name === "AbortError" || err?.status === 429 || err?.code === "MONARCH_RATE_LIMIT") {
-          throw err;
-        }
+        if (err?.name === "AbortError" || err?.status === 429 || err?.code === "MONARCH_RATE_LIMIT") throw err;
         logDiag("monarchClient.fetchUnmatchedOfficialRetailOrders", err);
-        return receipts;
+        return null;
       }
-
       const conn = data?.retailOrdersConnection;
       const edges = Array.isArray(conn?.edges) ? conn.edges : [];
       if (edges.length === 0) break;
-
       let lastDatedOnPage = "";
       for (const edge of edges) {
         const node = edge?.node;
@@ -1149,17 +1161,10 @@ export class MonarchClient {
         const normalized = normalizeOfficialRetailOrder(node);
         if (normalized) receipts.push(normalized);
       }
-
-      const reachedOlderThanCutoff = Boolean(lastDatedOnPage && lastDatedOnPage < cutoffStr);
-      if (reachedOlderThanCutoff || !conn?.pageInfo?.hasNextPage || !conn?.pageInfo?.endCursor) {
-        break;
-      }
+      if ((lastDatedOnPage && lastDatedOnPage < cutoffStr) || !conn?.pageInfo?.hasNextPage || !conn?.pageInfo?.endCursor) break;
       after = conn.pageInfo.endCursor;
     }
-
-    if (receipts.length > 0) {
-      onProgress?.(`Monarch Retail Sync: found ${receipts.length} unmatched official order(s) to reconcile.`);
-    }
+    if (receipts.length > 0) onProgress?.(`Monarch Retail Sync: found ${receipts.length} unmatched official order(s) to reconcile.`);
     return receipts;
   }
 

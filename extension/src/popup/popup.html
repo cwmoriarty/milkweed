@@ -156,7 +156,7 @@
         </div>
       </div>
 
-      <div class="subpage-card">
+      <div id="ignored-charges-card" class="subpage-card" hidden>
         <div class="debug-header">
           <span id="ignored-charges-summary" class="subpage-label">Ignored charges: 0</span>
           <button id="clear-ignored-btn" type="button" class="btn btn-secondary btn-xs" hidden>Restore all</button>
@@ -228,17 +228,23 @@
       </div>
 
       <div class="button-bar">
-        <button id="scan-btn" type="button" class="btn btn-primary">
+        <button id="scan-btn" type="button" class="btn btn-accent">
           Scan receipts
+        </button>
+        <button id="force-scan-btn" type="button" class="btn btn-secondary" title="Bypass cache and re-fetch fresh receipts and Monarch charges" aria-label="Force refresh scan">
+          ↻
         </button>
         <button id="cancel-scan-btn" type="button" class="btn btn-secondary" hidden>
           Cancel
         </button>
-        <button id="apply-btn" type="button" class="btn btn-accent" disabled>
+        <button id="apply-btn" type="button" class="btn btn-primary" disabled>
           Apply matches (0)
         </button>
-        <button id="export-csv-btn" type="button" class="btn btn-ghost" hidden title="Export matched records to CSV">
+        <button id="export-csv-btn" type="button" class="btn btn-ghost" hidden title="Export CPA itemized reconciliation ledger to CSV">
           Export CSV
+        </button>
+        <button id="print-ledger-btn" type="button" class="btn btn-ghost" hidden title="Print or save reconciliation ledger as PDF">
+          Print Ledger
         </button>
       </div>
     </section>

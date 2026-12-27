@@ -70,7 +70,19 @@
 
   function parseLabeledMoney(text, labelPattern) {
     if (!text) return null;
-    const re = new RegExp(`${labelPattern}[^$0-9]{0,35}-?\\$([0-9]{1,3}(?:,[0-9]{3})*\\.[0-9]{2})`, "i");
+    const re = new RegExp(`\\b${labelPattern}[^$0-9]{0,25}:?\\s*-?\\$([0-9]{1,3}(?:,[0-9]{3})*\\.[0-9]{2})`, "i");
+    const m = String(text).match(re);
+    return m ? parseFloat(m[1].replace(/,/g, "")) : null;
+  }
+
+  function parseDeductionMoney(text, labelPattern) {
+    if (!text) return null;
+    // Match explicit payment-summary deduction lines ("Gift Card Amount: -$50.00", "Gift Card: -$20.00",
+    // "Rewards Points -$5.00", "Promotional Credit: -$10.00") — never product titles like "Apple Gift Card - $50.00".
+    const re = new RegExp(
+      `\\b(?:${labelPattern})(?:\\s+(?:Amount|Applied|Balance|Credit))?\\s*(?::\\s*-?|-)\\$([0-9]{1,3}(?:,[0-9]{3})*\\.[0-9]{2})`,
+      "i"
+    );
     const m = String(text).match(re);
     return m ? parseFloat(m[1].replace(/,/g, "")) : null;
   }
@@ -257,8 +269,8 @@
 
       const orderDateStr = extractOrderDateStrFromCard(card, cardText);
       const totalAmount = extractOrderTotalFromCard(card, cardText);
-      const giftCardAmount = parseLabeledMoney(cardText, "(?:Gift Card|Gift Certificate|Rewards Points)");
-      const tipAmount = parseLabeledMoney(cardText, "(?:Delivery Tip|Driver Tip)");
+      const giftCardAmount = parseDeductionMoney(cardText, "Gift Card|Gift Certificate|Reward(?:s)? Points|Promotional Credit|Courtesy Credit");
+      const tipAmount = parseLabeledMoney(cardText, "(?:Delivery\\s+Tip|Driver\\s+Tip)");
 
       const items = [];
       const seenTitles = new Set();
@@ -429,7 +441,7 @@
         text.match(/([+-])\s*\$([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})/) ||
         text.match(/\$([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2})/);
       if (!amtMatch) continue;
-      const isRefund = amtMatch[1] === "+" || /refund/i.test(text);
+      const isRefund = amtMatch[1] === "+" || (amtMatch[1] !== "-" && /refund/i.test(text));
       const numStr = amtMatch[2] || amtMatch[1];
       const amount = parseFloat(numStr.replace(/,/g, ""));
       if (!Number.isFinite(amount)) continue;
@@ -455,10 +467,11 @@
       const last4 = cardMatch ? cardMatch[cardMatch.length - 1] : null;
       const cardBrand = cardMatch && cardMatch.length > 2 ? cardMatch[1] : null;
 
-      const dedupeKey = `${idMatch[1]}|${amount}|${isRefund}|${dateStr || ""}|${last4 || ""}`;
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
-      entries.push({ orderId: idMatch[1], amount, isRefund, dateStr, last4, cardBrand });
+      // Preserve per-page multiplicity for identical same-day split-shipment swipes
+      const baseKey = `${idMatch[1]}|${amount}|${isRefund}|${dateStr || ""}|${last4 || ""}`;
+      const occ = (seen.get?.(baseKey) || 0) + 1;
+      if (typeof seen.set === "function") seen.set(baseKey, occ);
+      entries.push({ orderId: idMatch[1], amount, isRefund, dateStr, last4, cardBrand, _occ: occ });
     }
     return entries;
   }
@@ -478,19 +491,19 @@
     const collected = new Map();
     const mergePage = (list) => {
       let added = 0;
-      let oldestMs = Infinity;
+      let newestMs = -Infinity;
       for (const item of list) {
-        const key = `${item.orderId}|${item.amount}|${item.isRefund}|${item.dateStr || ""}|${item.last4 || ""}`;
+        const key = `${item.orderId}|${item.amount}|${item.isRefund}|${item.dateStr || ""}|${item.last4 || ""}|#${item._occ || 1}`;
         if (!collected.has(key)) {
           collected.set(key, item);
           added += 1;
         }
         if (item.dateStr) {
           const ms = Date.parse(item.dateStr);
-          if (!isNaN(ms) && ms < oldestMs) oldestMs = ms;
+          if (!isNaN(ms) && ms > newestMs) newestMs = ms;
         }
       }
-      return { added, oldestMs };
+      return { added, newestMs };
     };
 
     try {
@@ -519,7 +532,7 @@
               : currentEntries.some(
                   (item) =>
                     !collected.has(
-                      `${item.orderId}|${item.amount}|${item.isRefund}|${item.dateStr || ""}|${item.last4 || ""}`
+                      `${item.orderId}|${item.amount}|${item.isRefund}|${item.dateStr || ""}|${item.last4 || ""}|#${item._occ || 1}`
                     )
                 );
           if (hasFresh) {
@@ -533,9 +546,9 @@
           }
         }
         if (pageEntries.length === 0) break;
-        const { added, oldestMs } = mergePage(pageEntries);
+        const { added, newestMs } = mergePage(pageEntries);
         if (page > 0 && added === 0) break;
-        if (cutoffMs > 0 && oldestMs < cutoffMs) break;
+        if (cutoffMs > 0 && newestMs > -Infinity && newestMs < cutoffMs) break;
 
         // Advance via Next button or infinite-scroll trigger
         let iframeDoc = null;
@@ -594,9 +607,14 @@
     "/gp/your-account/order-history",
     "/gp/your-account/order-details",
     "/gp/css/summary/print.html",
+    "/gp/css/order-details",
+    "/gp/legacy/order-details",
     "/gp/digital/",
     "/cpe/yourpayments/",
     "/gp/cpc/homepage",
+    "/fopo/",
+    "/uff/",
+    "/wholefoods/",
   ];
 
   function isAllowedAmazonTargetUrl(rawUrl) {

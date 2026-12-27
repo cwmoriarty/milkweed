@@ -29,7 +29,10 @@ export const MAP_ESRI_TILE_ORIGINS = Object.freeze(["https://server.arcgisonline
 export const ALL_MAP_ORIGINS = Object.freeze([...MAP_GEOCODE_ORIGINS, ...MAP_TILE_ORIGINS, ...MAP_ESRI_TILE_ORIGINS]);
 
 const txRangeCache = new Map();
+const inFlightTxRanges = new Map();
 const tileLruCache = new Map();
+const inFlightTiles = new Map();
+const mapClientPool = new Map();
 let activeGeocodeAbort = null;
 let lastNominatimRequestAt = 0;
 
@@ -50,9 +53,9 @@ function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
-function setTileLru(key, dataUrl) {
+function setTileLru(key, entry) {
   if (tileLruCache.has(key)) tileLruCache.delete(key);
-  tileLruCache.set(key, dataUrl);
+  tileLruCache.set(key, entry);
   while (tileLruCache.size > TILE_CACHE_MAX) {
     const oldest = tileLruCache.keys().next().value;
     tileLruCache.delete(oldest);
@@ -60,23 +63,39 @@ function setTileLru(key, dataUrl) {
 }
 
 function getCachedTransactionsRange(startDate, endDate, maxTransactions) {
+  const now = Date.now();
   const key = `${startDate}:${endDate}`;
-  const entry = txRangeCache.get(key);
-  if (!entry) return null;
-  if (Date.now() - entry.ts >= TX_RANGE_CACHE_TTL_MS) {
-    txRangeCache.delete(key);
-    return null;
+  const exact = txRangeCache.get(key);
+  if (exact) {
+    if (now - exact.ts >= TX_RANGE_CACHE_TTL_MS) {
+      txRangeCache.delete(key);
+    } else if (!exact.truncated || exact.maxTransactions >= maxTransactions) {
+      txRangeCache.delete(key);
+      txRangeCache.set(key, exact);
+      const sliced = exact.rows.length > maxTransactions ? exact.rows.slice(0, maxTransactions) : exact.rows;
+      return {
+        rows: sliced,
+        truncated: Boolean(exact.truncated || exact.rows.length > maxTransactions),
+      };
+    }
   }
-  // A non-truncated fetch covers the entire date range regardless of requested cap;
-  // a truncated fetch is reusable whenever its cap >= the requested cap.
-  if (!entry.truncated || entry.maxTransactions >= maxTransactions) {
-    txRangeCache.delete(key);
-    txRangeCache.set(key, entry);
-    const sliced = entry.rows.length > maxTransactions ? entry.rows.slice(0, maxTransactions) : entry.rows;
-    return {
-      rows: sliced,
-      truncated: Boolean(entry.truncated || entry.rows.length > maxTransactions),
-    };
+  for (const [k, entry] of txRangeCache.entries()) {
+    if (now - entry.ts >= TX_RANGE_CACHE_TTL_MS) {
+      txRangeCache.delete(k);
+      continue;
+    }
+    if (entry.truncated || !entry.startDate || !entry.endDate) continue;
+    if (entry.startDate <= startDate && entry.endDate >= endDate) {
+      const filtered = entry.rows.filter((r) => {
+        const d = String(r?.date || "").slice(0, 10);
+        return d >= startDate && d <= endDate;
+      });
+      const sliced = filtered.length > maxTransactions ? filtered.slice(0, maxTransactions) : filtered;
+      return {
+        rows: sliced,
+        truncated: filtered.length > maxTransactions,
+      };
+    }
   }
   return null;
 }
@@ -85,6 +104,8 @@ function setCachedTransactionsRange(startDate, endDate, maxTransactions, rows, t
   const key = `${startDate}:${endDate}`;
   if (txRangeCache.has(key)) txRangeCache.delete(key);
   txRangeCache.set(key, {
+    startDate,
+    endDate,
     rows,
     truncated: Boolean(truncated),
     maxTransactions,
@@ -127,12 +148,14 @@ async function readGeocodeCache(browserAPI) {
 
 async function writeGeocodeCache(browserAPI, cacheObj) {
   try {
-    const entries = Object.entries(cacheObj || {});
+    const existing = await readGeocodeCache(browserAPI);
+    let merged = { ...existing, ...(cacheObj || {}) };
+    const entries = Object.entries(merged);
     if (entries.length > GEOCODE_CACHE_MAX) {
       entries.sort((a, b) => Number(b[1]?.ts || 0) - Number(a[1]?.ts || 0));
-      cacheObj = Object.fromEntries(entries.slice(0, GEOCODE_CACHE_MAX));
+      merged = Object.fromEntries(entries.slice(0, GEOCODE_CACHE_MAX));
     }
-    await browserAPI?.storage?.local?.set?.({ [GEOCODE_CACHE_KEY]: cacheObj });
+    await browserAPI?.storage?.local?.set?.({ [GEOCODE_CACHE_KEY]: merged });
   } catch (e) {
     logDiag("transactionMapBridge.writeGeocodeCache", e);
   }
@@ -214,21 +237,37 @@ async function queryNominatimSingle(query, { biasLat = null, biasLng = null, bou
     if (bounded) params.set("bounded", "1");
   }
 
-  const resp = await fetchFn(`https://nominatim.openstreetmap.org/search?${params.toString()}`, {
-    method: "GET",
-    headers: { Accept: "application/json" },
-    signal,
-  });
+  const reqCtrl = new AbortController();
+  const onParentAbort = () => reqCtrl.abort();
+  signal?.addEventListener?.("abort", onParentAbort, { once: true });
+  const timeoutId = setTimeout(() => reqCtrl.abort(), 12_000);
+  let resp;
+  try {
+    resp = await fetchFn(`https://nominatim.openstreetmap.org/search?${params.toString()}`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: reqCtrl.signal,
+    });
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    const tErr = new Error(err?.name === "AbortError" ? "Nominatim request timed out" : (err?.message || "Nominatim fetch failed"));
+    tErr.isTransient = true;
+    throw tErr;
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener?.("abort", onParentAbort);
+  }
   if (!resp.ok) {
     const err = new Error(`Nominatim HTTP ${resp.status}`);
     err.status = resp.status;
+    err.retryAfter = resp.headers?.get?.("retry-after") || null;
     throw err;
   }
   const rows = await resp.json();
   return Array.isArray(rows) ? rows : [];
 }
 
-async function getAuthenticatedMonarchClient(browserAPI, storedToken = null) {
+async function getAuthenticatedMonarchClient(browserAPI, storedToken = null, preferredTabId = null) {
   let token = storedToken;
   if (!token) {
     try {
@@ -238,11 +277,41 @@ async function getAuthenticatedMonarchClient(browserAPI, storedToken = null) {
       logDiag("transactionMapBridge.readToken", e);
     }
   }
-  const client = new MonarchClient(token || null);
-  if (!client.token) {
+  const poolKey = `${token || "cookie"}::${preferredTabId ?? ""}`;
+  let client = mapClientPool.get(poolKey);
+  if (!client) {
+    if (mapClientPool.size >= 6) mapClientPool.clear();
+    client = new MonarchClient(token || null, { preferredTabId });
+    mapClientPool.set(poolKey, client);
+  }
+  if (!client.token && (!client._authProbedAt || Date.now() - client._authProbedAt > 30_000)) {
     await client.autoDetectToken();
+    client._authProbedAt = Date.now();
   }
   return client;
+}
+
+async function fetchTransactionsRangeDeduplicated({ browserAPI, startDate, endDate, maxTransactions, senderTabId, forceRefresh }) {
+  const cached = !forceRefresh ? getCachedTransactionsRange(startDate, endDate, maxTransactions) : null;
+  if (cached) return cached;
+  const inflightKey = `${startDate}:${endDate}:${maxTransactions}`;
+  if (!forceRefresh && inFlightTxRanges.has(inflightKey)) {
+    return inFlightTxRanges.get(inflightKey);
+  }
+  const p = (async () => {
+    const client = await getAuthenticatedMonarchClient(browserAPI, null, senderTabId);
+    const fetched = await client.fetchTransactionsInRange({ startDate, endDate, maxTransactions });
+    const rows = Array.isArray(fetched?.rows) ? fetched.rows : [];
+    const truncated = Boolean(fetched?.truncated);
+    setCachedTransactionsRange(startDate, endDate, maxTransactions, rows, truncated);
+    return { rows, truncated };
+  })();
+  inFlightTxRanges.set(inflightKey, p);
+  try {
+    return await p;
+  } finally {
+    if (inFlightTxRanges.get(inflightKey) === p) inFlightTxRanges.delete(inflightKey);
+  }
 }
 
 export async function handleMonarchMapMessage(message, deps = {}) {
@@ -286,32 +355,27 @@ export async function handleMonarchMapMessage(message, deps = {}) {
 
     let rawRows = null;
     let truncated = false;
-    const cached = !forceRefresh ? getCachedTransactionsRange(startDate, endDate, maxTransactions) : null;
-    if (cached) {
-      rawRows = cached.rows;
-      truncated = cached.truncated;
-    } else {
-      try {
-        const client = await getAuthenticatedMonarchClient(browserAPI);
-        const fetched = await client.fetchTransactionsInRange({
-          startDate,
-          endDate,
-          maxTransactions,
-        });
-        rawRows = Array.isArray(fetched?.rows) ? fetched.rows : [];
-        truncated = Boolean(fetched?.truncated);
-        setCachedTransactionsRange(startDate, endDate, maxTransactions, rawRows, truncated);
-      } catch (e) {
-        logDiag("transactionMapBridge.analyticsFetch", e);
-        const classified = classifyMonarchError(e);
-        return {
-          ok: false,
-          error: classified?.shortMessage || e?.message || "Could not load Monarch transactions",
-          kind: classified?.kind || "unknown",
-          status: e?.status ?? null,
-          retryAfterSeconds: classified?.retryAfterSeconds ?? e?.retryAfterSeconds ?? null,
-        };
-      }
+    try {
+      const res = await fetchTransactionsRangeDeduplicated({
+        browserAPI,
+        startDate,
+        endDate,
+        maxTransactions,
+        senderTabId,
+        forceRefresh,
+      });
+      rawRows = res.rows;
+      truncated = res.truncated;
+    } catch (e) {
+      logDiag("transactionMapBridge.analyticsFetch", e);
+      const classified = classifyMonarchError(e);
+      return {
+        ok: false,
+        error: classified?.shortMessage || e?.message || "Could not load Monarch transactions",
+        kind: classified?.kind || "unknown",
+        status: e?.status ?? null,
+        retryAfterSeconds: classified?.retryAfterSeconds ?? e?.retryAfterSeconds ?? null,
+      };
     }
 
     const transactions = normalizeAnalyticsTransactions(rawRows);
@@ -355,34 +419,29 @@ export async function handleMonarchMapMessage(message, deps = {}) {
 
     let rawRows = null;
     let truncated = false;
-    const cached = !forceRefresh ? getCachedTransactionsRange(startDate, endDate, maxTransactions) : null;
-    if (cached) {
-      rawRows = cached.rows;
-      truncated = cached.truncated;
-    } else {
-      try {
-        const client = await getAuthenticatedMonarchClient(browserAPI);
-        const fetched = await client.fetchTransactionsInRange({
-          startDate,
-          endDate,
-          maxTransactions,
-        });
-        rawRows = Array.isArray(fetched?.rows) ? fetched.rows : [];
-        truncated = Boolean(fetched?.truncated);
-        setCachedTransactionsRange(startDate, endDate, maxTransactions, rawRows, truncated);
-      } catch (e) {
-        logDiag("transactionMapBridge.fetchTransactions", e);
-        const classified = classifyMonarchError(e);
-        return {
-          ok: false,
-          error: classified?.shortMessage || e?.message || "Could not load Monarch transactions",
-          kind: classified?.kind || "unknown",
-          status: e?.status ?? null,
-          retryAfterSeconds: classified?.retryAfterSeconds ?? e?.retryAfterSeconds ?? null,
-          hasGeocodePermission,
-          hasTilePermission,
-        };
-      }
+    try {
+      const res = await fetchTransactionsRangeDeduplicated({
+        browserAPI,
+        startDate,
+        endDate,
+        maxTransactions,
+        senderTabId,
+        forceRefresh,
+      });
+      rawRows = res.rows;
+      truncated = res.truncated;
+    } catch (e) {
+      logDiag("transactionMapBridge.fetchTransactions", e);
+      const classified = classifyMonarchError(e);
+      return {
+        ok: false,
+        error: classified?.shortMessage || e?.message || "Could not load Monarch transactions",
+        kind: classified?.kind || "unknown",
+        status: e?.status ?? null,
+        retryAfterSeconds: classified?.retryAfterSeconds ?? e?.retryAfterSeconds ?? null,
+        hasGeocodePermission,
+        hasTilePermission,
+      };
     }
 
     const resolved = resolveTransactionLocations(rawRows, { geocodeCache, overrides });
@@ -415,11 +474,12 @@ export async function handleMonarchMapMessage(message, deps = {}) {
       return { ok: false, error: "Invalid tile coordinates" };
     }
 
-    const tileKey = `v3:${reqProvider}:${style}:${z}/${x}/${y}`;
+    const canonicalProv = reqProvider === "esri" ? "esri-street" : reqProvider;
+    const tileKey = `v4:${canonicalProv}:${z}/${x}/${y}`;
     if (tileLruCache.has(tileKey)) {
-      const cachedUrl = tileLruCache.get(tileKey);
-      setTileLru(tileKey, cachedUrl);
-      return { ok: true, dataUrl: cachedUrl, cached: true, provider: reqProvider };
+      const cachedRec = tileLruCache.get(tileKey);
+      setTileLru(tileKey, cachedRec);
+      return { ok: true, dataUrl: cachedRec.dataUrl, cached: true, provider: cachedRec.provider };
     }
 
     const esriService =
@@ -432,20 +492,33 @@ export async function handleMonarchMapMessage(message, deps = {}) {
         : `https://server.arcgisonline.com/ArcGIS/rest/services/${esriService}/MapServer/tile/${z}/${y}/${x}`;
 
     const fetchTileDataUrl = async (url) => {
-      try {
-        const resp = await fetchFn(url, { method: "GET" });
-        if (resp?.ok) {
-          const buf = await resp.arrayBuffer();
-          if (buf && buf.byteLength >= 64) {
-            const rawCt = String(resp.headers?.get?.("content-type") || "").split(";")[0].trim().toLowerCase();
-            const mime = rawCt.startsWith("image/") ? rawCt : "image/png";
-            return `data:${mime};base64,${arrayBufferToBase64(buf)}`;
+      if (inFlightTiles.has(url)) return inFlightTiles.get(url);
+      const p = (async () => {
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 10_000);
+        try {
+          const resp = await fetchFn(url, { method: "GET", signal: ctrl.signal });
+          if (resp?.ok) {
+            const buf = await resp.arrayBuffer();
+            if (buf && buf.byteLength >= 64) {
+              const rawCt = String(resp.headers?.get?.("content-type") || "").split(";")[0].trim().toLowerCase();
+              const mime = rawCt.startsWith("image/") ? rawCt : "image/png";
+              return `data:${mime};base64,${arrayBufferToBase64(buf)}`;
+            }
           }
+        } catch (e) {
+          logDiag("transactionMapBridge.fetchTile", e);
+        } finally {
+          clearTimeout(tid);
         }
-      } catch (e) {
-        logDiag("transactionMapBridge.fetchTile", e);
+        return null;
+      })();
+      inFlightTiles.set(url, p);
+      try {
+        return await p;
+      } finally {
+        if (inFlightTiles.get(url) === p) inFlightTiles.delete(url);
       }
-      return null;
     };
 
     if (reqProvider === "osm") {
@@ -455,20 +528,20 @@ export async function handleMonarchMapMessage(message, deps = {}) {
         if (!hasEsriPerm) return { ok: false, needsPermission: true };
         const fallbackDataUrl = await fetchTileDataUrl(buildTileUrl("esri"));
         if (fallbackDataUrl) {
-          setTileLru(tileKey, fallbackDataUrl);
+          setTileLru(`v4:esri-street:${z}/${x}/${y}`, { dataUrl: fallbackDataUrl, provider: "esri" });
           return { ok: true, dataUrl: fallbackDataUrl, provider: "esri" };
         }
         return { ok: false, error: "Tile unavailable" };
       }
       const osmDataUrl = await fetchTileDataUrl(buildTileUrl("osm"));
       if (osmDataUrl) {
-        setTileLru(tileKey, osmDataUrl);
+        setTileLru(tileKey, { dataUrl: osmDataUrl, provider: "osm" });
         return { ok: true, dataUrl: osmDataUrl, provider: "osm" };
       }
       if (await hasOriginsPermission(browserAPI, MAP_ESRI_TILE_ORIGINS)) {
         const esriFallbackUrl = await fetchTileDataUrl(buildTileUrl("esri"));
         if (esriFallbackUrl) {
-          setTileLru(tileKey, esriFallbackUrl);
+          setTileLru(`v4:esri-street:${z}/${x}/${y}`, { dataUrl: esriFallbackUrl, provider: "esri" });
           return { ok: true, dataUrl: esriFallbackUrl, provider: "esri" };
         }
       }
@@ -481,7 +554,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
     }
     const esriDataUrl = await fetchTileDataUrl(buildTileUrl(reqProvider));
     if (esriDataUrl) {
-      setTileLru(tileKey, esriDataUrl);
+      setTileLru(tileKey, { dataUrl: esriDataUrl, provider: reqProvider });
       return { ok: true, dataUrl: esriDataUrl, provider: reqProvider };
     }
     return { ok: false, error: "Tile unavailable" };
@@ -526,6 +599,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
         }
 
         let entry = null;
+        let hadTransientError = false;
         const attempts = [];
         if (item.merchantQuery) {
           attempts.push({ q: item.merchantQuery, bounded: false, precision: "poi" });
@@ -573,6 +647,8 @@ export async function handleMonarchMapMessage(message, deps = {}) {
             if (isAbortError(e)) throw e;
             logDiag("transactionMapBridge.geocodeItem", e);
             if (e?.status === 429) {
+              const retrySec = Number.parseFloat(e?.retryAfter || "10");
+              lastNominatimRequestAt = Date.now() + (Number.isFinite(retrySec) && retrySec > 0 ? retrySec * 1000 : 10_000);
               return {
                 ok: false,
                 rateLimited: true,
@@ -582,10 +658,11 @@ export async function handleMonarchMapMessage(message, deps = {}) {
                 total: items.length,
               };
             }
+            hadTransientError = true;
           }
         }
 
-        if (!entry && !controller.signal.aborted) {
+        if (!entry && !hadTransientError && !controller.signal.aborted) {
           entry = { found: false, notFound: true, ts: Date.now() };
         }
         if (entry) {
@@ -647,7 +724,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
         biasLng: Number.isFinite(message?.biasLng) ? Number(message.biasLng) : null,
         bounded: false,
         limit: 5,
-        minIntervalMs: Math.min(minIntervalMs, 600),
+        minIntervalMs,
         fetchFn,
       });
       const osmHits = osmRows

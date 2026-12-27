@@ -175,10 +175,18 @@ export class WalmartConnector extends BaseConnector {
     }
   }
 
-  _isLoginOrBlockedUrl(urlStr) {
-    return /\/account\/login|\/account\/signin|\/signin\b|identity\.walmart\.com|\/blocked\b|\/captcha\b|\/verify\b/i.test(
+  _isLoginUrl(urlStr) {
+    return /\/account\/login|\/account\/signin|\/signin\b|identity\.walmart\.com/i.test(
       String(urlStr || "")
     );
+  }
+
+  _isBlockedOrCaptchaUrl(urlStr) {
+    return /\/blocked\b|\/captcha\b|\/verify\b/i.test(String(urlStr || ""));
+  }
+
+  _isLoginOrBlockedUrl(urlStr) {
+    return this._isLoginUrl(urlStr) || this._isBlockedOrCaptchaUrl(urlStr);
   }
 
   async _inspectWalmartAuthCookies() {
@@ -203,6 +211,9 @@ export class WalmartConnector extends BaseConnector {
           const name = String(c?.name || "").trim();
           const val = String(c?.value || "").trim();
           if (!name || !val) continue;
+          if (typeof c?.expirationDate === "number" && c.expirationDate * 1000 < Date.now() - 30_000) {
+            continue;
+          }
 
           // Ignore anonymous client ID cookies (`ACID`, `hasACID`) set for all unauthenticated visitors
           if (name === "ACID" || name === "hasACID") continue;
@@ -376,10 +387,12 @@ export class WalmartConnector extends BaseConnector {
             { headers: { Accept: "text/html" } },
             { loginUrlSubstring: "/account/login", preferTabProxy: openTabs.length > 0 }
           );
-          if (resp && this._isLoginOrBlockedUrl(resp.url)) {
+          if (resp && this._isLoginUrl(resp.url)) {
             probeConfirmed = false;
-          } else if (resp?.status === 401 || resp?.status === 403) {
+          } else if (resp?.status === 401) {
             probeConfirmed = false;
+          } else if ((resp && this._isBlockedOrCaptchaUrl(resp.url)) || resp?.status === 403) {
+            probeIndeterminate = true;
           } else if (resp?.ok && typeof resp.text === "function") {
             const html = await resp.text();
             if (/px-captcha|Robot or human\?/i.test(html)) {
@@ -654,7 +667,7 @@ export class WalmartConnector extends BaseConnector {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - lookbackDays);
     const orderLimit =
-      lookbackDays >= 3650 ? 3500 : lookbackDays >= 1825 ? 2000 : lookbackDays >= 1095 ? 1200 : lookbackDays >= 365 ? 600 : lookbackDays >= 90 ? 200 : 50;
+      lookbackDays >= 3650 ? 3500 : lookbackDays >= 1825 ? 2000 : lookbackDays >= 1095 ? 1200 : lookbackDays >= 365 ? 600 : lookbackDays >= 90 ? 200 : 120;
     const maxPages = lookbackDays >= 3650 ? 100 : lookbackDays >= 1825 ? 60 : lookbackDays >= 365 ? 30 : 10;
     onProgress?.(`Walmart: querying purchase history (limit ${orderLimit})...`);
 
@@ -876,6 +889,7 @@ export class WalmartConnector extends BaseConnector {
         }
         const seenCursors = new Set();
         let v3Pages = 0;
+        let v3Failed = false;
         const maxV3Pages = Math.max(maxPages, Math.ceil(orderLimit / 10));
         while (nextCursor && !seenCursors.has(nextCursor) && v3Pages < maxV3Pages && rawOrders.length < orderLimit) {
           throwIfAborted(signal);
@@ -936,10 +950,20 @@ export class WalmartConnector extends BaseConnector {
             const warnMsg = `Walmart: stopped paginating at cursor page ${v3Pages} (HTTP ${v3Resp?.status ?? 0}, ${cls}); older orders may be missing.`;
             this.lastFetchWarnings.push(warnMsg);
             onProgress?.(warnMsg);
+            v3Failed = true;
             break;
           }
           const v3Data = await v3Resp.json().catch(() => null);
+          const v3Errors = Array.isArray(v3Data?.errors) ? v3Data.errors : [];
           const v3Orders = this._extractOrdersFromData(v3Data);
+          if (v3Errors.length > 0 && v3Orders.length === 0) {
+            const errMsg = redactDiagMessage(v3Errors[0]?.message || "GraphQL error");
+            const warnMsg = `Walmart: PurchaseHistoryV3 GraphQL error on page ${v3Pages} (${errMsg}); falling back to /orders?page= pagination.`;
+            this.lastFetchWarnings.push(warnMsg);
+            onProgress?.(warnMsg);
+            v3Failed = true;
+            break;
+          }
           if (v3Orders.length === 0) break;
           const added = addRawOrders(v3Orders);
           if (added === 0) break;
@@ -949,6 +973,36 @@ export class WalmartConnector extends BaseConnector {
             .filter((d) => d instanceof Date && !isNaN(d.getTime()));
           if (dated.length > 0 && dated.every((d) => d < cutoff)) break;
         }
+        if (v3Failed && rawOrders.length < orderLimit) {
+          const preferTab = Boolean(activeAutoTab?.id || (await this._queryWalmartTabs()).length > 0);
+          for (let page = 2; page <= maxPages && rawOrders.length < orderLimit; page++) {
+            throwIfAborted(signal);
+            const pageResp = await this._fetchWithTabProxy(
+              `${this.baseUrl}/orders?page=${page}`,
+              { headers: { Accept: "application/json, text/html" } },
+              {
+                loginUrlSubstring: "/account/login",
+                isBlockedUrl,
+                validateResponse: validateOrdersResp,
+                preferTabProxy: preferTab,
+                preferredTabId: activeAutoTab?.id ?? null,
+                signal,
+              }
+            );
+            if (!pageResp?.ok || this._isLoginOrBlockedUrl(pageResp.url)) break;
+            const ct = pageResp.headers?.get?.("content-type") || "";
+            const pageOrders = ct.includes("application/json")
+              ? this._extractOrdersFromData(await pageResp.json().catch(() => null))
+              : this._inspectOrdersHtml(await pageResp.text()).orders;
+            if (pageOrders.length === 0) break;
+            const added = addRawOrders(pageOrders);
+            if (added === 0) break;
+            const dated = pageOrders
+              .map((o) => parseWalmartOrderDate(o.orderDate || o.purchaseDate || o.orderedDate || o.createdDate))
+              .filter((d) => d instanceof Date && !isNaN(d.getTime()));
+            if (dated.length > 0 && dated.every((d) => d < cutoff)) break;
+          }
+        }
         if (v3Pages >= maxV3Pages && nextCursor) {
           const capWarn = `Walmart: reached ${maxV3Pages}-page pagination cap (${rawOrders.length} orders loaded); older orders may exist.`;
           this.lastFetchWarnings.push(capWarn);
@@ -956,6 +1010,12 @@ export class WalmartConnector extends BaseConnector {
         } else if (v3Pages > 0) {
           onProgress?.(`Walmart (PurchaseHistoryV3): scanned ${v3Pages} cursor page(s), total=${rawOrders.length} order(s).`);
         }
+      }
+
+      if (rawOrders.length >= orderLimit) {
+        const limitWarn = `Walmart: reached ${orderLimit}-order fetch cap; older orders may exist.`;
+        this.lastFetchWarnings.push(limitWarn);
+        onProgress?.(limitWarn);
       }
 
       for (const o of rawOrders) {
@@ -979,7 +1039,7 @@ export class WalmartConnector extends BaseConnector {
           });
         });
 
-        const totalAmount = parseMoney(
+        const signedTotal = parseMoney(
           o.totalAmount ??
             o.orderTotal ??
             o.grandTotal ??
@@ -992,7 +1052,35 @@ export class WalmartConnector extends BaseConnector {
             o.total,
           0
         );
-        const giftCardAmount = parseMoney(o.giftCardAmount, null);
+        const totalAmount = Math.abs(signedTotal);
+        const rawPayments = Array.isArray(o.paymentMethods)
+          ? o.paymentMethods
+          : Array.isArray(o.payments)
+            ? o.payments
+            : [];
+        const isGiftPm = (pm) =>
+          /gift|ebt|reward|wallet|cash/i.test(String(pm?.paymentType || pm?.cardType || pm?.type || ""));
+        const cardPm = rawPayments.find((pm) => pm && !isGiftPm(pm)) || null;
+        const pmLast4Raw = String(
+          cardPm?.lastFour || cardPm?.last4 || cardPm?.accountNumber || cardPm?.maskedAccountNumber || ""
+        ).replace(/\D/g, "");
+        const paymentMethod =
+          pmLast4Raw.length >= 4
+            ? {
+                cardBrand: String(cardPm?.cardType || cardPm?.brand || cardPm?.paymentType || "Card"),
+                last4: pmLast4Raw.slice(-4),
+              }
+            : null;
+        const giftCardPmSum = rawPayments
+          .filter((pm) => pm && isGiftPm(pm))
+          .reduce((acc, pm) => acc + Math.abs(parseMoney(pm?.amount ?? pm?.amountCharged, 0) || 0), 0);
+        const giftCardAmount = parseMoney(
+          o.giftCardAmount ??
+            o.priceDetails?.giftCard?.value ??
+            o.priceDetails?.giftCardTotal?.value ??
+            (giftCardPmSum > 0 ? giftCardPmSum : null),
+          null
+        );
         const explicitCardAmt = parseMoney(o.creditCardAmount ?? o.netChargedAmount, null);
         const netChargedAmount =
           explicitCardAmt !== null && explicitCardAmt < totalAmount - 0.01
@@ -1000,6 +1088,25 @@ export class WalmartConnector extends BaseConnector {
             : giftCardAmount && totalAmount > giftCardAmount
               ? Math.round((totalAmount - giftCardAmount) * 100) / 100
               : null;
+
+        const explicitRefund = parseMoney(
+          o.refundAmount ??
+            o.priceDetails?.refundTotal?.value ??
+            o.priceDetails?.refundedTotal?.value ??
+            o.totals?.refundAmount,
+          null
+        );
+        const isRefundStatus =
+          signedTotal < 0 || /refund|return/i.test(String(o.orderStatus || o.status || ""));
+        const refundAmount =
+          signedTotal < 0
+            ? Math.abs(signedTotal)
+            : explicitRefund !== null && explicitRefund > 0
+              ? explicitRefund
+              : isRefundStatus && totalAmount > 0
+                ? totalAmount
+                : null;
+        const isPureRefund = signedTotal < 0 || (isRefundStatus && !(signedTotal > 0));
 
         const orderDate = parseWalmartOrderDate(
           o.orderDate ||
@@ -1019,13 +1126,29 @@ export class WalmartConnector extends BaseConnector {
           merchantName: "Walmart",
           orderId,
           orderDate,
-          totalAmount,
-          tax: parseMoney(o.taxAmount, undefined),
-          shipping: parseMoney(o.shippingAmount, undefined),
-          tip: parseMoney(o.tipAmount ?? o.driverTip, null),
+          totalAmount: signedTotal < 0 ? null : totalAmount,
+          subtotal: parseMoney(
+            o.subtotal ?? o.priceDetails?.subTotal?.value ?? o.totals?.subtotal ?? o.summary?.subtotal,
+            null
+          ),
+          tax: parseMoney(
+            o.taxAmount ?? o.priceDetails?.taxTotal?.value ?? o.totals?.tax ?? o.summary?.tax,
+            undefined
+          ),
+          shipping: parseMoney(
+            o.shippingAmount ??
+              o.priceDetails?.shipping?.value ??
+              o.priceDetails?.deliveryFee?.value ??
+              o.totals?.shipping,
+            undefined
+          ),
+          tip: parseMoney(o.tipAmount ?? o.driverTip ?? o.priceDetails?.driverTip?.value, null),
           giftCardAmount,
           netChargedAmount,
+          refundAmount,
+          paymentMethod,
           lineItems: items,
+          status: isPureRefund ? "REFUND" : "COMPLETED",
           rawRef: `${this.baseUrl}/orders/${orderId}`,
         }));
       }

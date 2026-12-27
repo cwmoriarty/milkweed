@@ -54,30 +54,321 @@ function csvCell(value, { allowSignedNumber = false } = {}) {
   return `"${str.replace(/"/g, '""')}"`;
 }
 
+function formatPaymentMethodLabel(pm) {
+  if (!pm) return "";
+  if (typeof pm === "string") return pm;
+  if (typeof pm === "object") {
+    const brand = String(pm.cardBrand || pm.brand || pm.type || "").trim();
+    const last4 = String(pm.last4 || "").trim();
+    if (brand && last4) return `${brand} ••••${last4}`;
+    if (last4) return `••••${last4}`;
+    return brand;
+  }
+  return String(pm);
+}
+
+function resolveCategoryDisplay(val, availableCategories = []) {
+  if (!val) return "";
+  const str = String(val);
+  const found = (availableCategories || []).find((c) => String(c?.id) === str);
+  return found?.name || str;
+}
+
+function formatDateIso(d) {
+  if (!d) return "";
+  if (d instanceof Date) return !isNaN(d.getTime()) ? d.toISOString().split("T")[0] : "";
+  return String(d).split("T")[0];
+}
+
 /**
- * Build the audit CSV for a list of MatchResult objects.
+ * Build the CPA-grade itemized audit CSV for a list of MatchResult objects.
  */
-export function buildMatchesCsv(matches = []) {
-  const headers = ["Bank Date", "Bank Amount", "Merchant", "Order ID", "Tier", "Category", "Items", "Order URL"];
+export function buildMatchesCsv(matches = [], availableCategories = []) {
+  const headers = [
+    "Monarch Date",
+    "Monarch Amount",
+    "Receipt Date",
+    "Merchant",
+    "Order ID",
+    "Payment Method",
+    "Item",
+    "Qty",
+    "Unit Price",
+    "Subtotal",
+    "Tax",
+    "Shipping",
+    "Tip",
+    "Gift Card",
+    "Receipt Total",
+    "Tier",
+    "Category",
+    "Status",
+    "Order URL",
+  ];
   const rows = [headers.join(",")];
   for (const match of matches) {
-    const dateStr = match.transactions.map(t => (t.date ? t.date.toISOString().split("T")[0] : "")).join("; ");
-    const amtStr = match.transactions.map(t => (t.isCredit ? "+" : "-") + t.absAmount.toFixed(2)).join("; ");
-    const itemsStr = match.order.items
-      .map(i => `${i.quantity}x ${i.name || i.title || ""} ($${i.unitPrice ?? i.price ?? 0})`)
-      .join("; ");
-    rows.push([
-      csvCell(dateStr),
-      csvCell(amtStr, { allowSignedNumber: true }),
-      csvCell(match.order.merchantName || "Retail"),
-      csvCell(match.order.orderId),
-      csvCell(match.tier),
-      csvCell(match.selectedCategoryName || match.categoryId || "Shopping"),
-      csvCell(itemsStr),
-      csvCell(safeHttpUrl(match.order.orderUrl)),
-    ].join(","));
+    const order = match.order || {};
+    const txs = Array.isArray(match.transactions) ? match.transactions : [];
+    const dateStr = txs.map((t) => formatDateIso(t.date)).filter(Boolean).join("; ");
+    const amtStr =
+      txs.length === 1
+        ? (txs[0].isCredit ? "" : "-") + Number(txs[0].absAmount || 0).toFixed(2)
+        : txs.map((t) => (t.isCredit ? "+" : "-") + Number(t.absAmount || 0).toFixed(2)).join("; ");
+    const orderDateStr = formatDateIso(order.orderDate);
+    const pmStr = formatPaymentMethodLabel(order.paymentMethod);
+    const fallbackCat =
+      match.selectedCategoryName ||
+      resolveCategoryDisplay(match.selectedCategoryId || match.categoryId, availableCategories) ||
+      "Shopping";
+    const statusLabel =
+      match.syncState === "synced" || match.syncState === "split"
+        ? "Synced"
+        : match.syncState === "failed"
+          ? "Failed"
+          : match.tier === "Near Match"
+            ? "Needs Review"
+            : "Ready";
+    const items = Array.isArray(order.items) && order.items.length > 0 ? order.items : [{ name: order.merchantName || "Order", quantity: 1, unitPrice: order.totalAmount }];
+    items.forEach((item, idx) => {
+      const unitPrice = item.unitPrice ?? item.price;
+      const itemCat =
+        (Array.isArray(match.itemCategories) && match.itemCategories[idx]
+          ? resolveCategoryDisplay(match.itemCategories[idx], availableCategories)
+          : null) || fallbackCat;
+      const isFirst = idx === 0;
+      rows.push(
+        [
+          csvCell(dateStr),
+          csvCell(isFirst ? amtStr : "", { allowSignedNumber: true }),
+          csvCell(orderDateStr),
+          csvCell(order.merchantName || "Retail"),
+          csvCell(order.orderId || ""),
+          csvCell(pmStr),
+          csvCell(item.name || item.title || ""),
+          csvCell(String(item.quantity || 1), { allowSignedNumber: true }),
+          csvCell(unitPrice != null && Number.isFinite(Number(unitPrice)) ? Number(unitPrice).toFixed(2) : "", { allowSignedNumber: true }),
+          csvCell(isFirst && order.subtotal != null ? Number(order.subtotal).toFixed(2) : "", { allowSignedNumber: true }),
+          csvCell(isFirst && order.tax != null ? Number(order.tax).toFixed(2) : "", { allowSignedNumber: true }),
+          csvCell(isFirst && order.shipping != null ? Number(order.shipping).toFixed(2) : "", { allowSignedNumber: true }),
+          csvCell(isFirst && order.tip != null ? Number(order.tip).toFixed(2) : "", { allowSignedNumber: true }),
+          csvCell(isFirst && order.giftCardAmount != null ? Number(order.giftCardAmount).toFixed(2) : "", { allowSignedNumber: true }),
+          csvCell(isFirst && order.totalAmount != null ? Number(order.totalAmount).toFixed(2) : "", { allowSignedNumber: true }),
+          csvCell(match.tier || ""),
+          csvCell(itemCat),
+          csvCell(statusLabel),
+          csvCell(safeHttpUrl(order.orderUrl)),
+        ].join(",")
+      );
+    });
   }
   return rows.join("\n");
+}
+
+export function downloadMatchesCsv(matches = [], availableCategories = []) {
+  if (!Array.isArray(matches) || matches.length === 0) return;
+  const blob = new Blob([buildMatchesCsv(matches, availableCategories)], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `milkweed-cpa-ledger-${new Date().toISOString().split("T")[0]}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function printPopupReconciliationLedger(matches = [], { availableCategories = [], lookbackLabel = "60 days" } = {}) {
+  if (!Array.isArray(matches) || matches.length === 0) return;
+  const w = window.open("", "_blank", "width=960,height=740");
+  if (!w || !w.document) return;
+  const doc = w.document;
+  doc.open();
+  doc.close();
+  doc.title = "Milkweed Reconciliation Ledger";
+  const style = doc.createElement("style");
+  style.textContent = `
+    @page { margin: 14mm; }
+    * { box-sizing: border-box; }
+    body { font-family: Georgia, "Iowan Old Style", serif; color: #1f1b16; background: #fcf9f2; margin: 0; padding: 24px 28px; }
+    .head { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 2px double #855817; padding-bottom: 10px; margin-bottom: 14px; gap: 12px; }
+    .head h1 { margin: 0; font-size: 24px; font-weight: 500; }
+    .meta { font: 500 11.5px ui-monospace, Menlo, monospace; color: #5e554a; }
+    .actions { display: flex; gap: 8px; margin-bottom: 14px; }
+    .btn { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; padding: 6px 12px; border-radius: 3px; border: 1px solid #d7cebe; background: #2d6a4f; color: #fff; cursor: pointer; }
+    .btn-sec { background: #f6f0e4; color: #1f1b16; }
+    table { width: 100%; border-collapse: collapse; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12px; }
+    th, td { padding: 7px 8px; border-bottom: 1px solid #e6dfd0; text-align: left; vertical-align: top; }
+    th { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; color: #5e554a; border-bottom: 1.5px solid #c9c0b0; }
+    .num { text-align: right; font-family: ui-monospace, Menlo, monospace; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .sub { display: block; font-size: 10.5px; color: #5e554a; margin-top: 2px; }
+    tr { break-inside: avoid; }
+    .stamp { display: inline-block; padding: 1px 5px; border-radius: 2px; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; border: 1px solid; }
+    .stamp-ok { color: #23533d; border-color: #2d6a4f; background: rgba(45,106,79,0.09); }
+    .stamp-warn { color: #855817; border-color: #855817; background: rgba(133,88,23,0.09); }
+    .stamp-err { color: #b91c1c; border-color: #b91c1c; background: rgba(185,28,28,0.09); }
+    tfoot td { font-weight: 700; border-top: 2px solid #855817; background: #f6f0e4; }
+    @media print { .actions { display: none !important; } body { background: #fff; padding: 0; } }
+  `;
+  doc.head.appendChild(style);
+
+  const actions = doc.createElement("div");
+  actions.className = "actions";
+  const printBtn = doc.createElement("button");
+  printBtn.type = "button";
+  printBtn.className = "btn";
+  printBtn.textContent = "Print / Save PDF";
+  printBtn.addEventListener("click", () => w.print());
+  const closeBtn = doc.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "btn btn-sec";
+  closeBtn.textContent = "Close";
+  closeBtn.addEventListener("click", () => w.close());
+  actions.append(printBtn, closeBtn);
+  doc.body.appendChild(actions);
+
+  const head = doc.createElement("header");
+  head.className = "head";
+  const h1 = doc.createElement("h1");
+  h1.textContent = "Milkweed Reconciliation Ledger";
+  const meta = doc.createElement("span");
+  meta.className = "meta";
+  meta.textContent = `${new Date().toISOString().slice(0, 10)} · Window: ${lookbackLabel} · ${matches.length} records`;
+  head.append(h1, meta);
+  doc.body.appendChild(head);
+
+  const table = doc.createElement("table");
+  const thead = doc.createElement("thead");
+  const htr = doc.createElement("tr");
+  for (const [label, cls] of [["Monarch Charge", "num"], ["Receipt", "num"], ["Store & Items", ""], ["Category", ""], ["Status", ""]]) {
+    const th = doc.createElement("th");
+    if (cls) th.className = cls;
+    th.textContent = label;
+    htr.appendChild(th);
+  }
+  thead.appendChild(htr);
+  table.appendChild(thead);
+
+  const tbody = doc.createElement("tbody");
+  let sumMonarch = 0;
+  let sumReceipt = 0;
+  for (const m of matches) {
+    const tr = doc.createElement("tr");
+    const txs = Array.isArray(m.transactions) ? m.transactions : [];
+    const signedTxSum = txs.reduce((s, t) => s + (t.isCredit ? Math.abs(t.absAmount || 0) : -Math.abs(t.absAmount || 0)), 0);
+    sumMonarch += signedTxSum;
+    const recAmt = Number(m.order?.netChargedAmount ?? m.order?.totalAmount ?? 0);
+    sumReceipt += recAmt;
+
+    const tdM = doc.createElement("td");
+    tdM.className = "num";
+    tdM.textContent = `${signedTxSum >= 0 ? "+" : "-"}$${Math.abs(signedTxSum).toFixed(2)}`;
+    const mDate = doc.createElement("span");
+    mDate.className = "sub";
+    mDate.textContent = txs.map((t) => formatDateIso(t.date)).filter(Boolean).join(", ");
+    tdM.appendChild(mDate);
+
+    const tdR = doc.createElement("td");
+    tdR.className = "num";
+    tdR.textContent = `$${recAmt.toFixed(2)}`;
+    const rDate = doc.createElement("span");
+    rDate.className = "sub";
+    rDate.textContent = formatDateIso(m.order?.orderDate);
+    tdR.appendChild(rDate);
+
+    const tdD = doc.createElement("td");
+    const storeStrong = doc.createElement("strong");
+    storeStrong.textContent = `${m.order?.merchantName || "Retail"} #${m.order?.orderId || ""}`;
+    tdD.appendChild(storeStrong);
+    const itemsText = (m.order?.items || []).map((i) => `${i.quantity || 1}× ${i.name || i.title || ""}`).join(" · ");
+    if (itemsText) {
+      const subItems = doc.createElement("span");
+      subItems.className = "sub";
+      subItems.textContent = itemsText;
+      tdD.appendChild(subItems);
+    }
+
+    const tdC = doc.createElement("td");
+    tdC.textContent =
+      m.selectedCategoryName ||
+      resolveCategoryDisplay(m.selectedCategoryId || m.categoryId, availableCategories) ||
+      "Shopping";
+
+    const tdS = doc.createElement("td");
+    const stamp = doc.createElement("span");
+    if (m.syncState === "failed") {
+      stamp.className = "stamp stamp-err";
+      stamp.textContent = "FAILED";
+    } else if (m.tier === "Near Match") {
+      stamp.className = "stamp stamp-warn";
+      stamp.textContent = "REVIEW";
+    } else if (m.syncState === "synced" || m.syncState === "split") {
+      stamp.className = "stamp stamp-ok";
+      stamp.textContent = "SYNCED";
+    } else {
+      stamp.className = "stamp stamp-ok";
+      stamp.textContent = "READY";
+    }
+    tdS.appendChild(stamp);
+
+    tr.append(tdM, tdR, tdD, tdC, tdS);
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+
+  const tfoot = doc.createElement("tfoot");
+  const ftr = doc.createElement("tr");
+  const f1 = doc.createElement("td");
+  f1.className = "num";
+  f1.textContent = `${sumMonarch >= 0 ? "+" : "-"}$${Math.abs(sumMonarch).toFixed(2)}`;
+  const f2 = doc.createElement("td");
+  f2.className = "num";
+  f2.textContent = `$${sumReceipt.toFixed(2)}`;
+  const f3 = doc.createElement("td");
+  f3.colSpan = 3;
+  f3.textContent = `Total (${matches.length} matched records)`;
+  ftr.append(f1, f2, f3);
+  tfoot.appendChild(ftr);
+  table.appendChild(tfoot);
+  doc.body.appendChild(table);
+}
+
+export function syncFilterEmptyRow(matchesTbody, visibleCount, totalCount, onClearFilters) {
+  if (!matchesTbody) return;
+  const existing = matchesTbody.querySelector?.("tr.filter-empty-row");
+  if (visibleCount > 0 || totalCount === 0) {
+    existing?.remove?.();
+    return;
+  }
+  if (existing) return;
+  const tr = document.createElement("tr");
+  tr.className = "filter-empty-row";
+  const td = document.createElement("td");
+  td.colSpan = 7;
+  td.className = "filter-empty-cell";
+  const msg = document.createElement("span");
+  msg.textContent = "No matches fit the current filter.";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-secondary btn-xs";
+  btn.textContent = "Clear filters";
+  btn.addEventListener("click", () => onClearFilters?.());
+  td.append(msg, btn);
+  tr.appendChild(td);
+  matchesTbody.appendChild(tr);
+}
+
+export function formatLookbackOptionLabel(lookbackSelect, daysOverride = null) {
+  if (daysOverride !== null && daysOverride !== undefined && lookbackSelect) {
+    const matchOpt = Array.from(lookbackSelect.options || []).find((o) => Number(o.value) === Number(daysOverride));
+    return matchOpt ? matchOpt.text : `${daysOverride} days`;
+  }
+  return lookbackSelect?.options?.[lookbackSelect.selectedIndex]?.text || `${lookbackSelect?.value || 60} days`;
+}
+
+export function formatScanSummaryMessage(counts, total) {
+  if (!counts) return `Matched ${total} orders.`;
+  const parts = [`${counts.direct || 0} direct`, `${counts.split || 0} split`];
+  if (counts.tip) parts.push(`${counts.tip} tip`);
+  parts.push(`${counts.refund || 0} refund`);
+  return `Matched ${total} orders (${parts.join(", ")}).`;
 }
 
 const DOT_STATUS_LABELS = {

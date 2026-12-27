@@ -144,7 +144,7 @@ export class BaseConnector {
       if (res !== undefined) return res;
     } catch (firstErr) {
       if (firstErr?.name === "AbortError") throw firstErr;
-      if (!browserAPI?.scripting?.executeScript) {
+      if (firstErr?.name === "TimeoutError" || !browserAPI?.scripting?.executeScript) {
         logDiag("baseConnector:sendMessage", firstErr);
         return null;
       }
@@ -206,6 +206,7 @@ export class BaseConnector {
         } catch (e) { logDiag("baseConnector:141", e); }
       }
 
+      let lastTransientProxyResp = null;
       for (const tab of candidateTabs) {
         if (!tab?.id || isBlocked(tab.url)) continue;
         try {
@@ -222,6 +223,26 @@ export class BaseConnector {
             "src/content/retailerProxy.js",
             { signal, timeoutMs: Math.max(timeoutMs, 25_000) }
           );
+          if (proxyRes && (proxyRes.status === 429 || (proxyRes.status >= 500 && proxyRes.status < 600))) {
+            lastTransientProxyResp = {
+              ok: false,
+              status: proxyRes.status,
+              url: proxyRes.url || url,
+              viaTabProxy: true,
+              retryAfter: proxyRes.retryAfter || null,
+              headers: {
+                get: (h) => {
+                  const low = String(h || "").toLowerCase();
+                  if (low === "content-type") return proxyRes.contentType || "";
+                  if (low === "retry-after") return proxyRes.retryAfter || null;
+                  return null;
+                },
+              },
+              text: async () => proxyRes.text || "",
+              json: async () => JSON.parse(proxyRes.text || "{}"),
+            };
+            continue;
+          }
           if (proxyRes?.ok && !isBlocked(proxyRes.url) && typeof proxyRes.text === "string") {
             const wrapped = {
               ok: true,
@@ -229,7 +250,12 @@ export class BaseConnector {
               url: proxyRes.url || url,
               viaTabProxy: true,
               headers: {
-                get: (h) => (String(h || "").toLowerCase() === "content-type" ? (proxyRes.contentType || "") : null),
+                get: (h) => {
+                  const low = String(h || "").toLowerCase();
+                  if (low === "content-type") return proxyRes.contentType || "";
+                  if (low === "retry-after") return proxyRes.retryAfter || null;
+                  return null;
+                },
               },
               text: async () => proxyRes.text,
               json: async () => JSON.parse(proxyRes.text),
@@ -243,12 +269,14 @@ export class BaseConnector {
           logDiag("baseConnector:139", e);
         }
       }
-      return null;
+      return lastTransientProxyResp;
     };
 
+    let lastTransientProxy = null;
     if (preferTabProxy) {
       const proxiedFirst = await tryTabProxy();
-      if (proxiedFirst) return proxiedFirst;
+      if (proxiedFirst?.ok) return proxiedFirst;
+      if (proxiedFirst) lastTransientProxy = proxiedFirst;
     }
 
     let lastDirectResp = null;
@@ -290,7 +318,13 @@ export class BaseConnector {
 
     if (!preferTabProxy) {
       const proxied = await tryTabProxy();
-      if (proxied) return proxied;
+      if (proxied?.ok) return proxied;
+      if (proxied) lastTransientProxy = proxied;
+    }
+
+    // Preserve retryable 429 / 5xx proxy responses instead of masking them behind a direct 401/0
+    if (lastTransientProxy && (!lastDirectResp || lastDirectResp.status === 0 || lastDirectResp.status === 401 || lastDirectResp.status === 403)) {
+      return lastTransientProxy;
     }
 
     return (

@@ -256,7 +256,9 @@ export function enrichMatchForRetailSyncPage(
   if (matchedCat) {
     match.selectedCategoryId = matchedCat.id;
     match.selectedCategoryName = matchedCat.name;
-  } else if (categories.length > 0 && match.selectedCategoryId === undefined) {
+  } else if (match.selectedCategoryId === "") {
+    match.selectedCategoryName = "";
+  } else if (categories.length > 0 && match.selectedCategoryId === null) {
     match.selectedCategoryId = null;
     match.selectedCategoryName = "";
   }
@@ -449,8 +451,14 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
 
     let scanState = null;
     const rawCache = stored.last_scan_state;
+    const cacheParamsMatch =
+      rawCache &&
+      (rawCache.lookbackDays == null || Number(rawCache.lookbackDays) === Number(settings.lookbackDays)) &&
+      (rawCache.tolerance == null || Math.abs(Number(rawCache.tolerance) - Number(settings.tolerance)) < 0.001) &&
+      (rawCache.toleranceDays == null || Number(rawCache.toleranceDays) === Number(settings.toleranceDays));
     if (
       rawCache &&
+      cacheParamsMatch &&
       !rawCache.inProgress &&
       !rawCache.cacheTruncated &&
       rawCache.timestamp &&
@@ -501,14 +509,39 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
           }
         }
         const permitted = [];
+        const missing = [];
         for (const c of all) {
           if (c.id === "amazon" || (await c.hasPermissions().catch(() => false))) {
             permitted.push(c.id);
+          } else {
+            missing.push({ id: c.id, displayName: c.displayName });
           }
         }
         await registry.setEnabledConnectorIds(permitted);
+        await browserAPI?.storage?.local?.remove?.("last_scan_state")?.catch?.(() => {});
+        if (typeof refreshBadge === "function") {
+          refreshBadge().catch((e) => logDiag("retailSyncBridge.toggleAll.badge", e));
+        }
+        const [allConnectors, retailers] = await Promise.all([
+          listAllConnectorsSnapshot(browserAPI),
+          checkRetailersSnapshot(browserAPI, { runLiveAuthCheck: true }),
+        ]);
+        if (missing.length > 0) {
+          return {
+            ok: false,
+            needsPermissionGrant: true,
+            connectorId: missing[0].id,
+            displayName: missing.map((m) => m.displayName).join(", "),
+            missingConnectors: missing,
+            allConnectors,
+            retailers,
+            error: `Browser permission is required for ${missing.map((m) => m.displayName).join(", ")}.`,
+          };
+        }
+        return { ok: true, allConnectors, retailers };
       } else {
         await registry.setEnabledConnectorIds([]);
+        await browserAPI?.storage?.local?.remove?.("last_scan_state")?.catch?.(() => {});
       }
       if (typeof refreshBadge === "function") {
         refreshBadge().catch((e) => logDiag("retailSyncBridge.toggleAll.badge", e));
@@ -560,6 +593,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
     else nextSet.delete(connectorId);
     const nextIds = Array.from(nextSet);
     await registry.setEnabledConnectorIds(nextIds);
+    await browserAPI?.storage?.local?.remove?.("last_scan_state")?.catch?.(() => {});
 
     if (typeof refreshBadge === "function") {
       refreshBadge().catch((e) => logDiag("retailSyncBridge.toggleConnector.badge", e));
@@ -646,6 +680,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
         tolerance,
         toleranceDays,
         forceRefresh: Boolean(message.forceRefresh),
+        preferredTabId: senderTabId,
       });
       if (rawState?.cancelled) {
         return { ok: true, cancelled: true };
@@ -891,15 +926,29 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
       const match = MatchResult.fromJSON(rawEntry);
       const matchKey = rawEntry?.matchKey || makeMatchKey(match);
 
+      const splitAppliedTxIds = [];
+      const completedTxIds = [];
+      const priorCompleted = new Set(Array.isArray(rawEntry?.completedTxIds) ? rawEntry.completedTxIds.map(String) : []);
+      const priorSplit = new Set(Array.isArray(rawEntry?.splitAppliedTxIds) ? rawEntry.splitAppliedTxIds.map(String) : []);
+      const userExplicitCategoryOverride =
+        match.updates.length === 1 ||
+        match.selectedCategoryId === "" ||
+        (Boolean(match.selectedCategoryName) &&
+          String(match.selectedCategoryName).toLowerCase() !== String(match.categoryId || "").toLowerCase());
+
       try {
         let rowSplitApplied = false;
 
         for (const update of match.updates) {
+          if (priorCompleted.has(String(update.transactionId))) continue;
           const tx = match.transactions.find((t) => t.id === update.transactionId);
+          if (tx && priorSplit.has(String(tx.id))) tx.hasSplitTransactions = true;
           const categoryIdToApply =
             match.selectedCategoryId === ""
               ? null
-              : match.selectedCategoryId || update.categoryId;
+              : userExplicitCategoryOverride
+                ? (match.selectedCategoryId || update.categoryId)
+                : update.categoryId;
 
           const canSplit =
             shouldSplit &&
@@ -940,6 +989,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
             });
             tx.hasSplitTransactions = true;
             rowSplitApplied = true;
+            splitAppliedTxIds.push(String(tx.id));
             recordBackupOnce(tx, true);
             await monarchClient.updateTransaction({
               transactionId: tx.id,
@@ -950,6 +1000,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
               customTag,
               existingTags: tx.tags,
             });
+            completedTxIds.push(String(tx.id));
           } else {
             try {
               await monarchClient.updateTransaction({
@@ -958,7 +1009,9 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
                 categoryName:
                   match.selectedCategoryId === ""
                     ? null
-                    : match.selectedCategoryName || update.categoryId,
+                    : userExplicitCategoryOverride
+                      ? (match.selectedCategoryName || update.categoryId)
+                      : update.categoryId,
                 notes: notesToSend,
                 existingNotes: tx ? tx.notes || "" : "",
                 preserveExistingNotes: preserveExisting,
@@ -967,6 +1020,7 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
                 existingTags: tx ? tx.tags : [],
               });
               recordBackupOnce(tx, false);
+              completedTxIds.push(String(update.transactionId));
             } catch (updateErr) {
               if (updateErr?.partialMutation) {
                 recordBackupOnce(tx, false);
@@ -1001,6 +1055,8 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
           orderId: match.order.orderId,
           ok: false,
           error: detailedReason,
+          splitAppliedTxIds,
+          completedTxIds,
         });
         if (classifyMonarchError(e).kind) {
           monarchRecoveryError = e;
@@ -1097,12 +1153,13 @@ export async function handleMonarchRetailSyncMessage(message, deps = {}) {
       } catch (e) {
         logDiag("retailSyncBridge.undoItem", e);
         if (!firstUndoError) firstUndoError = e?.message || String(e);
+        const retryItem = e?.unsplitCompleted ? { ...item, wasSplit: false } : item;
         if (classifyMonarchError(e).kind) {
           monarchRecoveryError = e;
-          failedItems.push(...backup.items.slice(i));
+          failedItems.push(retryItem, ...backup.items.slice(i + 1));
           break;
         }
-        failedItems.push(item);
+        failedItems.push(retryItem);
       }
     }
 

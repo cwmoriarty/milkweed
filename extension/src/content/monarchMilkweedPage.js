@@ -16,7 +16,7 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-analytics-page-style";
-  const STYLE_VERSION = "5";
+  const STYLE_VERSION = "6";
   const SIDEBAR_HUB_NAV_ID = "milkweed-sidebar-hub-nav";
   const PAGE_ID = "milkweed-analytics-page";
   const HIDDEN_NATIVE_ATTR = "data-milkweed-hidden-hub-native";
@@ -92,6 +92,25 @@
       if (v !== undefined && v !== null) el.setAttribute(k, String(v));
     }
     return el;
+  }
+
+  function createAnalyticsNavIconSvg(size = 18) {
+    const svg = createSvgEl("svg", {
+      width: String(size),
+      height: String(size),
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.85",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    });
+    svg.appendChild(createSvgEl("path", { d: "M4 19.5h16" }));
+    svg.appendChild(createSvgEl("path", { d: "M7 16v-4" }));
+    svg.appendChild(createSvgEl("path", { d: "M12 16V7" }));
+    svg.appendChild(createSvgEl("path", { d: "M17 16v-6.5" }));
+    return svg;
   }
 
   function createMilkweedNavIconSvg(size = 18) {
@@ -905,7 +924,15 @@
         font-variant-numeric: tabular-nums;
       }
       #${PAGE_ID} .mw-ven-pill[aria-pressed="false"] {
-        opacity: 0.42;
+        color: var(--mw-muted);
+        background: transparent;
+        border-style: dashed;
+        text-decoration: line-through;
+      }
+      #${PAGE_ID} .mw-ven-pill[aria-pressed="false"] .mw-ven-dot {
+        background: transparent !important;
+        border: 1.5px solid var(--mw-muted);
+        box-sizing: border-box;
       }
 
       /* Animated Merchant Leaderboard Race */
@@ -936,7 +963,7 @@
       #${PAGE_ID} input[type="range"].mw-lb-slider {
         --slider-track-size: 6px;
         --slider-thumb-size: 16px;
-        --slider-track-color: #5d5d58;
+        --slider-track-color: #736b60;
         --slider-fill-color: var(--mw-accent);
         --slider-thumb-color: var(--mw-accent);
         --slider-direction: to right;
@@ -1018,7 +1045,7 @@
         inset-block-start: 0;
         block-size: ${ROW_HEIGHT_PX}px;
         display: grid;
-        grid-template-columns: 28px minmax(120px, 190px) minmax(0, 1fr) 92px;
+        grid-template-columns: 28px minmax(120px, 190px) minmax(0, 1fr) minmax(92px, auto);
         align-items: center;
         gap: 10px;
         will-change: transform, opacity;
@@ -1108,6 +1135,13 @@
         font-size: 12px;
         font-weight: 600;
         color: var(--mw-muted);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #${PAGE_ID} *, #${PAGE_ID} *::before, #${PAGE_ID} *::after {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+        }
       }
     `;
     if (isNew) {
@@ -1242,11 +1276,44 @@
     };
   }
 
+  function fitCanvasText(ctx, text, maxWidth) {
+    const raw = String(text ?? "");
+    if (!raw || ctx.measureText(raw).width <= maxWidth) return raw;
+    let lo = 0;
+    let hi = raw.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (ctx.measureText(`${raw.slice(0, mid)}…`).width <= maxWidth) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo > 0 ? `${raw.slice(0, lo)}…` : "…";
+  }
+
   function exportVendorsSharePng(data, visibleVendors) {
     if (!data || !data.buckets?.length || !visibleVendors?.length) return;
     const W = 1200;
-    const H = 680;
     const dpr = 2;
+
+    // Pre-measure wrapped legend rows for all visible vendors so nothing overflows the bottom rule
+    const measureCanvas = document.createElement("canvas");
+    const mctx = measureCanvas.getContext?.("2d");
+    let legendRows = 1;
+    if (mctx) {
+      mctx.font = '500 12.5px system-ui, -apple-system, sans-serif';
+      let testX = 60;
+      for (const v of visibleVendors) {
+        const lbl = `${v.name} (${v.totalCount} · ${formatMoney(v.totalSpend)})`;
+        const tw = mctx.measureText(lbl).width + 26;
+        if (testX > 60 && testX + tw > W - 60) {
+          testX = 60;
+          legendRows += 1;
+        }
+        testX += tw + 10;
+      }
+    }
+    const legendHeight = Math.max(48, legendRows * 22 + 34);
+    const H = 588 + legendHeight;
+
     const canvas = document.createElement("canvas");
     canvas.width = W * dpr;
     canvas.height = H * dpr;
@@ -1280,8 +1347,9 @@
 
     ctx.fillStyle = muted;
     ctx.font = '500 13px ui-monospace, Menlo, monospace';
-    const rangeTxt = `${data.startDate || ""} — ${data.endDate || ""}  ·  ${data.totalTransactions.toLocaleString("en-US")} transactions  ·  ${state.cumulativeVendors ? "Cumulative" : `Per ${data.granularity}`}${isLog ? "  ·  Log scale" : ""}`;
-    ctx.fillText(rangeTxt, 60, 98);
+    const catMeta = state.categoryFilter ? `  ·  ${state.categoryFilter}` : "";
+    const rangeTxt = `${data.startDate || ""} — ${data.endDate || ""}${catMeta}  ·  ${data.totalTransactions.toLocaleString("en-US")} transactions  ·  ${state.cumulativeVendors ? "Cumulative" : `Per ${data.granularity}`}${isLog ? "  ·  Log scale" : ""}`;
+    ctx.fillText(rangeTxt, 60, 98, W - 120);
 
     ctx.strokeStyle = brass;
     ctx.lineWidth = 1.25;
@@ -1292,24 +1360,25 @@
     ctx.lineTo(W - 60, 118);
     ctx.stroke();
 
-    const padL = 104;
-    const padR = 70;
-    const padT = 148;
-    const padB = 132;
-    const plotW = W - padL - padR;
-    const plotH = H - padT - padB;
-
     let maxY = 1;
     for (const v of visibleVendors) {
       const arr = getVendorSeriesValues(v);
       for (const val of arr) if (val > maxY) maxY = val;
     }
     const axis = computeVendorAxisScale(maxY, { isSpend, isLog });
+    ctx.font = '500 12px ui-monospace, Menlo, monospace';
+    const maxTickPx = Math.max(...axis.ticks.map((t) => ctx.measureText(formatAxisTick(t, isSpend)).width), 32);
+    const padL = Math.max(96, Math.ceil(maxTickPx + 66));
+    const padR = 70;
+    const padT = 148;
+    const padB = legendHeight + 48;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
     const nBuckets = data.buckets.length;
     const xAt = (i) => (nBuckets <= 1 ? padL + plotW / 2 : padL + (i / (nBuckets - 1)) * plotW);
     const yAt = (val) => padT + plotH - axis.normalize(val) * plotH;
 
-    ctx.font = '500 12px ui-monospace, Menlo, monospace';
     for (const tick of axis.ticks) {
       const y = yAt(tick);
       ctx.strokeStyle = grid;
@@ -1324,10 +1393,17 @@
     }
 
     const xStep = Math.max(1, Math.ceil(nBuckets / 8));
+    let lastDrawnX = -Infinity;
     for (let i = 0; i < nBuckets; i += xStep) {
       ctx.fillStyle = muted;
-      ctx.textAlign = i === 0 ? "left" : i + xStep >= nBuckets ? "right" : "center";
+      ctx.textAlign = i === 0 ? "left" : i === nBuckets - 1 ? "right" : "center";
       ctx.fillText(data.buckets[i].label, xAt(i), padT + plotH + 26);
+      lastDrawnX = xAt(i);
+    }
+    if (nBuckets > 1 && xAt(nBuckets - 1) - lastDrawnX >= 68) {
+      ctx.fillStyle = muted;
+      ctx.textAlign = "right";
+      ctx.fillText(data.buckets[nBuckets - 1].label, xAt(nBuckets - 1), padT + plotH + 26);
     }
     ctx.textAlign = "left";
 
@@ -1348,12 +1424,12 @@
     }
 
     let lx = 60;
-    let ly = H - 72;
+    let ly = padT + plotH + 62;
     ctx.font = '500 12.5px system-ui, -apple-system, sans-serif';
-    for (const v of visibleVendors.slice(0, 10)) {
+    for (const v of visibleVendors) {
       const lbl = `${v.name} (${v.totalCount} · ${formatMoney(v.totalSpend)})`;
       const tw = ctx.measureText(lbl).width + 26;
-      if (lx + tw > W - 60) {
+      if (lx > 60 && lx + tw > W - 60) {
         lx = 60;
         ly += 22;
       }
@@ -1402,10 +1478,13 @@
 
     ctx.fillStyle = muted;
     ctx.font = '500 13px ui-monospace, Menlo, monospace';
+    const catMeta = state.categoryFilter ? `  ·  ${state.categoryFilter}` : "";
+    const winMeta = state.lbWindowMode === "rolling" ? "  ·  Rolling" : "  ·  Cumulative";
     ctx.fillText(
-      `As of ${snap.date || snap.label}  ·  Ranked by ${state.lbMetric === "count" ? "# Transactions" : "$ Spend"}  ·  ${formatMoney(snap.totalSpend)} across ${formatCount(snap.totalCount)}`,
+      `As of ${snap.date || snap.label}${catMeta}${winMeta}  ·  Ranked by ${state.lbMetric === "count" ? "# Transactions" : "$ Spend"}  ·  ${formatMoney(snap.totalSpend)} across ${formatCount(snap.totalCount)}`,
       60,
-      98
+      98,
+      W - 120
     );
 
     ctx.fillStyle = accent;
@@ -1431,49 +1510,50 @@
     }
     const barX = 330;
     const barW = W - barX - 180;
-    const rowStep = Math.floor((H - 196) / 10);
-
-    // Date watermark in lower right
-    ctx.save();
-    ctx.fillStyle = dark ? "rgba(242,236,224,0.14)" : "rgba(31,27,22,0.11)";
-    ctx.font = '500 46px Georgia, "Iowan Old Style", serif';
-    ctx.textAlign = "right";
-    ctx.fillText(snap.label || snap.date || "", W - 62, H - 62);
-    ctx.restore();
+    // Reserve dedicated footer band below row #10 so the date watermark never overlaps the 10th bar
+    const rowStep = Math.floor((H - 238) / 10);
 
     for (let idx = 0; idx < rows.length; idx++) {
       const r = rows[idx];
       const rankPos = visualRank?.has(r.key) ? visualRank.get(r.key) : idx;
       const valNow = visualVal?.has(r.key) ? visualVal.get(r.key) : r.value;
-      const y = 144 + rankPos * rowStep;
+      const y = 138 + rankPos * rowStep;
 
       ctx.fillStyle = muted;
       ctx.font = '600 13px ui-monospace, Menlo, monospace';
       ctx.textAlign = "right";
-      ctx.fillText(String(idx + 1), 86, y + 22);
+      ctx.fillText(String(idx + 1), 86, y + 21);
 
       ctx.fillStyle = ink;
       ctx.font = '600 14px system-ui, -apple-system, sans-serif';
       ctx.textAlign = "left";
-      ctx.fillText(String(r.name || "").slice(0, 26), 104, y + 22);
+      ctx.fillText(fitCanvasText(ctx, r.name || "", barX - 116), 104, y + 21);
 
       ctx.fillStyle = track;
-      ctx.fillRect(barX, y + 5, barW, 24);
+      ctx.fillRect(barX, y + 5, barW, 22);
       ctx.fillStyle = r.color;
-      ctx.fillRect(barX, y + 5, Math.max(8, (valNow / maxV) * barW), 24);
+      ctx.fillRect(barX, y + 5, Math.max(8, (valNow / maxV) * barW), 22);
 
       ctx.fillStyle = ink;
       ctx.font = '600 13px ui-monospace, Menlo, monospace';
       ctx.textAlign = "right";
-      ctx.fillText(state.lbMetric === "count" ? formatCount(valNow) : formatMoney(valNow), W - 60, y + 22);
+      ctx.fillText(state.lbMetric === "count" ? formatCount(valNow) : formatMoney(valNow), W - 60, y + 21);
     }
+
+    // Date watermark placed cleanly in reserved lower-right footer band below bar #10
+    ctx.save();
+    ctx.fillStyle = dark ? "rgba(242,236,224,0.28)" : "rgba(31,27,22,0.22)";
+    ctx.font = '500 32px Georgia, "Iowan Old Style", serif';
+    ctx.textAlign = "right";
+    ctx.fillText(snap.label || snap.date || "", W - 60, H - 54);
+    ctx.restore();
 
     if (typeof progress === "number") {
       const pW = W - 120;
       ctx.fillStyle = track;
-      ctx.fillRect(60, H - 42, pW, 4);
+      ctx.fillRect(60, H - 38, pW, 4);
       ctx.fillStyle = accent;
-      ctx.fillRect(60, H - 42, Math.max(0, Math.min(1, progress)) * pW, 4);
+      ctx.fillRect(60, H - 38, Math.max(0, Math.min(1, progress)) * pW, 4);
     }
   }
 
@@ -1527,7 +1607,13 @@
     const ctx = canvas.getContext?.("2d");
     if (!ctx) return;
 
-    const mimeCandidates = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
+    const mimeCandidates = [
+      "video/webm;codecs=vp9",
+      "video/webm;codecs=vp8",
+      "video/webm",
+      "video/mp4;codecs=avc1.42E01E",
+      "video/mp4",
+    ];
     const mimeType =
       typeof MediaRecorder.isTypeSupported === "function"
         ? mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || ""
@@ -1593,8 +1679,10 @@
       state.lbRecordPct = 0;
       updateRecordButtonLabel();
       if (!wasAborted && chunks.length > 0) {
-        const blob = new Blob(chunks, { type: mimeType || "video/webm" });
-        triggerBlobDownload(blob, `milkweed-leaderboard-race-${state.startDate || "range"}.webm`);
+        const resolvedMime = mimeType || recorder.mimeType || "video/webm";
+        const ext = resolvedMime.includes("mp4") ? "mp4" : "webm";
+        const blob = new Blob(chunks, { type: resolvedMime });
+        triggerBlobDownload(blob, `milkweed-leaderboard-race-${state.startDate || "range"}.${ext}`);
       }
     }
   }
@@ -1771,13 +1859,6 @@
     const svgWidth = Math.max(540, Math.min(1100, Math.round(measuredW || 860)));
     lastChartWidth = svgWidth;
     const svgHeight = 360;
-    const padL = 54;
-    const padR = 18;
-    const padT = 16;
-    const padB = 38;
-    const plotW = svgWidth - padL - padR;
-    const plotH = svgHeight - padT - padB;
-
     const isSpend = state.vendorMetric === "spend";
     const isLog = state.vendorScale === "log";
     let maxY = 1;
@@ -1786,6 +1867,14 @@
       for (const val of arr) if (val > maxY) maxY = val;
     }
     const axis = computeVendorAxisScale(maxY, { isSpend, isLog });
+    const maxTickChars = Math.max(...axis.ticks.map((t) => formatAxisTick(t, isSpend).length), 2);
+    const padL = Math.max(58, Math.ceil(maxTickChars * 7.2 + 30));
+    const padR = 18;
+    const padT = 16;
+    const padB = 38;
+    const plotW = svgWidth - padL - padR;
+    const plotH = svgHeight - padT - padB;
+
     const nBuckets = data.buckets.length;
     const xAt = (i) => (nBuckets <= 1 ? padL + plotW / 2 : padL + (i / (nBuckets - 1)) * plotW);
     const yAt = (val) => padT + plotH - axis.normalize(val) * plotH;
@@ -1837,18 +1926,32 @@
     yTitle.textContent = isLog ? `${baseAxisLabel} (log)` : baseAxisLabel;
     svg.appendChild(yTitle);
 
-    // X axis labels (~7 evenly spaced)
+    // X axis labels (~7 evenly spaced, plus the final bucket when clear)
     const xLabelStep = Math.max(1, Math.ceil(nBuckets / 7));
+    let lastSvgLabelX = -Infinity;
     for (let i = 0; i < nBuckets; i += xLabelStep) {
+      const lx = xAt(i);
       const t = createSvgEl("text", {
-        x: xAt(i),
+        x: lx,
         y: svgHeight - 10,
-        "text-anchor": i === 0 ? "start" : i + xLabelStep >= nBuckets ? "end" : "middle",
+        "text-anchor": i === 0 ? "start" : i === nBuckets - 1 ? "end" : "middle",
         fill: labelColor,
         "font-size": "11",
       });
       t.textContent = data.buckets[i].label;
       svg.appendChild(t);
+      lastSvgLabelX = lx;
+    }
+    if (nBuckets > 1 && xAt(nBuckets - 1) - lastSvgLabelX >= 58) {
+      const endT = createSvgEl("text", {
+        x: xAt(nBuckets - 1),
+        y: svgHeight - 10,
+        "text-anchor": "end",
+        fill: labelColor,
+        "font-size": "11",
+      });
+      endT.textContent = data.buckets[nBuckets - 1].label;
+      svg.appendChild(endT);
     }
 
     // Vendor polylines
@@ -2271,13 +2374,20 @@
     lbPngBtn.disabled = frames.length === 0;
     lbPngBtn.addEventListener("click", () => exportLeaderboardSharePng());
 
+    const canRecordVideo =
+      typeof MediaRecorder === "function" &&
+      typeof HTMLCanvasElement !== "undefined" &&
+      typeof HTMLCanvasElement.prototype?.captureStream === "function";
+
     const lbVideoBtn = document.createElement("button");
     lbVideoBtn.type = "button";
     lbVideoBtn.id = "mw-lb-record-video";
     lbVideoBtn.className = "mw-hub-btn";
     lbVideoBtn.textContent = state.lbRecording ? `Stop (${state.lbRecordPct}%)` : "Record Video";
-    lbVideoBtn.title = "Record the animated merchant leaderboard race as a 1280×720 WebM video";
-    lbVideoBtn.disabled = frames.length <= 1;
+    lbVideoBtn.title = canRecordVideo
+      ? "Record the animated merchant leaderboard race as a 1280×720 video"
+      : "Video recording is not supported in this browser";
+    lbVideoBtn.disabled = !canRecordVideo || frames.length <= 1;
     lbVideoBtn.addEventListener("click", () => recordLeaderboardVideo());
 
     topControls.append(playBtn, replayBtn, speedSel, lbPngBtn, lbVideoBtn);
@@ -2486,7 +2596,9 @@
       tb.id = `mw-hub-tab-${t.k}`;
       tb.className = "mw-hub-tab";
       tb.setAttribute("role", "tab");
-      tb.setAttribute("aria-selected", state.activeTab === t.k ? "true" : "false");
+      const isSelectedTab = state.activeTab === t.k;
+      tb.setAttribute("aria-selected", isSelectedTab ? "true" : "false");
+      tb.tabIndex = isSelectedTab ? 0 : -1;
       tb.setAttribute("aria-controls", t.panel);
       tb.textContent = t.l;
       tb.addEventListener("click", () => {
@@ -2496,9 +2608,13 @@
         renderPageContents();
       });
       tb.addEventListener("keydown", (e) => {
-        if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+        let nextIdx = -1;
+        if (e.key === "ArrowRight") nextIdx = (ti + 1) % tabDefs.length;
+        else if (e.key === "ArrowLeft") nextIdx = (ti + tabDefs.length - 1) % tabDefs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = tabDefs.length - 1;
+        if (nextIdx < 0) return;
         e.preventDefault();
-        const nextIdx = (ti + (e.key === "ArrowRight" ? 1 : tabDefs.length - 1)) % tabDefs.length;
         stopLeaderboardLoop();
         state.activeTab = tabDefs[nextIdx].k;
         renderPageContents();
@@ -2664,10 +2780,11 @@
       const link = document.createElement("a");
       link.className = "mw-hub-nav-link";
       link.setAttribute("href", HUB_ROUTE_URL);
+      link.setAttribute("title", "Milkweed — Analytics");
 
       const iconSpan = document.createElement("span");
       iconSpan.className = "mw-hub-nav-icon";
-      iconSpan.appendChild(createMilkweedNavIconSvg(18));
+      iconSpan.appendChild(createAnalyticsNavIconSvg(18));
 
       const labelSpan = document.createElement("span");
       labelSpan.className = "mw-hub-nav-label";

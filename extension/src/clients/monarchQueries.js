@@ -26,6 +26,9 @@ export const ALL_TRANSACTIONS_QUERY = `
         category {
           id
           name
+          group {
+            type
+          }
         }
         account {
           id

@@ -3753,7 +3753,7 @@ test("Milkweed icon mounts right next to Monarch butterfly logo and replaces 'In
   await new Promise((r) => setTimeout(r, 20));
   assert.ok(getStateCount > countBeforeLeave, "Revisiting /settings/referrals must re-hydrate fresh state");
   const reopenedPage = ctx.document.getElementById("milkweed-monarch-config-page");
-  assert.match(reopenedPage.textContent, /Ignored retail charges: 0/);
+  assert.doesNotMatch(reopenedPage.textContent, /Ignored charges/);
   const reopenedTagSel = ctx.document.getElementById("mw-cfg-custom-tag");
   assert.equal(reopenedTagSel.value, "CustomOfflineTag", "Saved custom_tag must remain selected even if absent from Monarch tags list");
 });

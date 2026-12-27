@@ -4,6 +4,7 @@
  */
 
 import { logDiag } from "./diag.js";
+import { deleteScanCacheByPrefix } from "./scanCache.js";
 
 const STORAGE_KEY = "retailer_account_emails";
 const LABEL_STORAGE_KEY = "retailer_account_labels";
@@ -64,7 +65,12 @@ export function normalizeAccountEmail(raw) {
   for (const blocked of IGNORED_EMAIL_DOMAINS) {
     if (domain.endsWith(`.${blocked}`)) return null;
   }
-  if (lower.startsWith("noreply@") || lower.startsWith("no-reply@") || lower.startsWith("donotreply@")) {
+  const localPart = lower.split("@")[0] || "";
+  if (
+    /^(?:no-?reply|do-?not-?reply|donotreply|support|help|helpdesk|info|privacy|legal|notifications?|mailer-daemon|postmaster|orders?|service|customerservice|customer-service|billing|security|abuse|unsubscribe)$/.test(
+      localPart
+    )
+  ) {
     return null;
   }
   return lower;
@@ -101,10 +107,15 @@ export function extractEmailFromJwt(token) {
           : "";
     if (!jsonStr) return null;
     const payload = JSON.parse(jsonStr);
+    const signInEmails = Array.isArray(payload?.signInNames)
+      ? payload.signInNames
+          .filter((entry) => entry && typeof entry === "object" && /email/i.test(String(entry.type || "")))
+          .map((entry) => entry.value)
+      : [payload?.signInNames?.emailAddress];
     const candidates = [
       payload?.email,
       Array.isArray(payload?.emails) ? payload.emails[0] : null,
-      payload?.signInNames?.emailAddress,
+      ...signInEmails,
       payload?.preferred_username,
       payload?.upn,
       payload?.logonId,
@@ -135,9 +146,15 @@ export function cacheConnectorEmail(connectorId, email) {
     try {
       const data = await browserAPI.storage.local.get(STORAGE_KEY);
       const map = { ...(data?.[STORAGE_KEY] || {}) };
+      const prevEmail = map[connectorId] || null;
       if (normalized) {
-        if (map[connectorId] === normalized) return;
+        if (prevEmail === normalized) return;
         map[connectorId] = normalized;
+        if (prevEmail && prevEmail !== normalized) {
+          // Account switched: purge cached receipts for this connector so accounts never mix
+          deleteScanCacheByPrefix(`receipts:${connectorId}`).catch(() => {});
+          if (connectorId === "amazon") deleteScanCacheByPrefix("amz_inv_v3:").catch(() => {});
+        }
       } else {
         if (!(connectorId in map)) return;
         delete map[connectorId];

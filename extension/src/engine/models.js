@@ -98,9 +98,11 @@ export class NormalizedReceipt {
     tax = null,
     shipping = null,
     tip = null,
+    tipIncludedInTotal = false,
     giftCardAmount = null,
     netChargedAmount = null,
     refundAmount = null,
+    refunds = [],
     paymentMethod = null, // e.g. { cardBrand: "Visa", last4: "4242" }
     lineItems = [],
     items = [],
@@ -119,6 +121,7 @@ export class NormalizedReceipt {
     this.tax = tax !== null && tax !== undefined ? Number(tax) : null;
     this.shipping = shipping !== null && shipping !== undefined ? Number(shipping) : null;
     this.tip = tip !== null && tip !== undefined ? Number(tip) : null;
+    this.tipIncludedInTotal = Boolean(tipIncludedInTotal);
     this.giftCardAmount =
       giftCardAmount !== null && giftCardAmount !== undefined ? Number(giftCardAmount) : null;
 
@@ -139,6 +142,15 @@ export class NormalizedReceipt {
     }
 
     this.refundAmount = refundAmount !== null && refundAmount !== undefined ? Number(refundAmount) : null;
+    this.refunds = Array.isArray(refunds)
+      ? refunds
+          .map(r => ({
+            ...r,
+            amount: r?.amount !== undefined && r?.amount !== null ? Math.abs(Number(r.amount)) : null,
+            date: r?.date ? parseValidDate(r.date) : null,
+          }))
+          .filter(r => r.amount !== null && Number.isFinite(r.amount) && r.amount > 0)
+      : [];
     this.paymentMethod = paymentMethod || null;
 
     const rawItems = lineItems.length > 0 ? lineItems : items;
@@ -241,8 +253,8 @@ export class MatchResult {
     this.customNotes = customNotes !== null && customNotes !== undefined ? String(customNotes) : null;
     this.syncState = syncState || null;
     this.checked = typeof checked === "boolean" ? checked : null;
-    this.selectedCategoryId = selectedCategoryId || null;
-    this.selectedCategoryName = selectedCategoryName || null;
+    this.selectedCategoryId = selectedCategoryId === "" ? "" : (selectedCategoryId || null);
+    this.selectedCategoryName = selectedCategoryName === "" ? "" : (selectedCategoryName || null);
     this.updates = (updates || []).map(u => (u instanceof TransactionUpdate ? u : new TransactionUpdate(u)));
   }
 

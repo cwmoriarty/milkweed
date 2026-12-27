@@ -58,7 +58,6 @@ export function abortableSleep(ms, signal = null) {
       finish(reject, err);
     };
     const timer = setTimeout(() => finish(resolve), wait);
-    timer?.unref?.();
     signal?.addEventListener?.("abort", onAbort, { once: true });
   });
 }
