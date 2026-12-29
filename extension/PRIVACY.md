@@ -1,6 +1,6 @@
 # Privacy Policy — Milkweed
 
-> Last Updated: December 25, 2026
+> Last Updated: December 29, 2026
 
 Milkweed ("the Extension") reconciles retail purchase receipts with your own Monarch Money transactions using a local-first architecture.
 
@@ -15,8 +15,8 @@ Milkweed ("the Extension") reconciles retail purchase receipts with your own Mon
     - Walmart: `https://www.walmart.com/*`
     - Costco: `https://www.costco.com/*`, `https://ecom-api.costco.com/*`, `https://signin.costco.com/*`
   - Optional Transaction Map tiles and place lookup stay off by default in Chrome and Firefox until you grant permission. In Safari, you manage them in Safari's per-site extension settings:
-    - OpenStreetMap Nominatim (`https://nominatim.openstreetmap.org/*`) — sends only deduplicated merchant/city search terms when you run Location Search on the Map tab. It never sends account numbers, amounts, dates, or tokens. Milkweed caches results locally on your device.
-    - Map tiles (`https://server.arcgisonline.com/*` and `https://tile.openstreetmap.org/*`) — loads ArcGIS World Imagery, ArcGIS World Street Map, or OpenStreetMap tiles through the background worker after you grant Map permission.
+    - OpenStreetMap Nominatim (`https://nominatim.openstreetmap.org/*`) — sends only deduplicated merchant/city search terms and an approximate geographic bounding box (`viewbox`) when you click Locate or search for a place on the Map tab. It never sends account numbers, amounts, dates, or tokens. Milkweed caches results locally on your device.
+    - Map tiles (`https://server.arcgisonline.com/*` and `https://tile.openstreetmap.org/*`) — loads ArcGIS World Imagery, ArcGIS World Street Map, or OpenStreetMap tiles through the background worker after you grant Map permission and caches tiles locally in IndexedDB.
 - **No External Servers or Relays**: Your financial records, purchase history, and session tokens never pass through any developer-operated server, proxy, or external AI service.
 
 ## 2. Local Storage and Authentication

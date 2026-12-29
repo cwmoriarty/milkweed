@@ -19,6 +19,8 @@ export const RETAIL_DELTA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const RETAIL_DELTA_LOOKBACK_DAYS = 45;
 export const MONARCH_TX_CACHE_TTL_MS = 10 * 60 * 1000;
 export const AMAZON_INVOICE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+export const MAP_TILE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const MAX_SCAN_CACHE_ENTRIES = 2500;
 
 let dbPromise = null;
 
@@ -359,4 +361,178 @@ export function formatCacheAge(ageMs) {
   if (min < 60) return `${min}m ago`;
   const hr = Math.round(min / 60);
   return `${hr}h ago`;
+}
+
+/**
+ * List cached entries matching a prefix (within maxAgeMs) for wider-window slicing.
+ */
+export async function listScanCacheEntriesByPrefix(prefix, { maxAgeMs = Infinity, cache = null } = {}) {
+  const out = [];
+  const now = Date.now();
+  try {
+    if (cache && cache._map instanceof Map) {
+      for (const [k, rec] of cache._map.entries()) {
+        if (prefix && !String(k).startsWith(prefix)) continue;
+        if (!rec || typeof rec !== "object") continue;
+        const savedAt = Number(rec.savedAt || 0);
+        const ageMs = Math.max(0, now - savedAt);
+        if (savedAt && ageMs <= maxAgeMs) out.push({ key: String(k), data: rec.data, savedAt, ageMs });
+      }
+      return out;
+    }
+    const db = await openCacheDb();
+    if (!db) return out;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const store = tx.objectStore(STORE_NAME);
+        let range = null;
+        if (prefix && typeof globalThis.IDBKeyRange !== "undefined") {
+          const last = prefix.charCodeAt(prefix.length - 1);
+          const upper = last < 0xffff ? prefix.slice(0, -1) + String.fromCharCode(last + 1) : null;
+          range = upper
+            ? globalThis.IDBKeyRange.bound(prefix, upper, false, true)
+            : globalThis.IDBKeyRange.lowerBound(prefix, false);
+        }
+        const req = store.openCursor(range);
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) return;
+          const k = String(cursor.key);
+          const rec = cursor.value;
+          if ((!prefix || k.startsWith(prefix)) && rec && typeof rec === "object") {
+            const savedAt = Number(rec.savedAt || 0);
+            const ageMs = Math.max(0, now - savedAt);
+            if (savedAt && ageMs <= maxAgeMs) out.push({ key: k, data: rec.data, savedAt, ageMs });
+          }
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  } catch (e) {
+    logDiag("scanCache.listByPrefix", e);
+  }
+  return out;
+}
+
+/**
+ * Evict oldest entries when total IndexedDB entry count exceeds `maxEntries`.
+ */
+export async function pruneExcessScanCacheEntries({ prefix = "", maxEntries = MAX_SCAN_CACHE_ENTRIES, cache = null } = {}) {
+  try {
+    if (cache && cache._map instanceof Map) {
+      const matched = Array.from(cache._map.entries()).filter(([k]) => !prefix || String(k).startsWith(prefix));
+      if (matched.length <= maxEntries) return;
+      matched.sort((a, b) => Number(a[1]?.savedAt || 0) - Number(b[1]?.savedAt || 0));
+      const toDrop = matched.length - maxEntries;
+      for (let i = 0; i < toDrop; i++) cache._map.delete(matched[i][0]);
+      return;
+    }
+    const db = await openCacheDb();
+    if (!db) return;
+    const keysWithAge = [];
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const store = tx.objectStore(STORE_NAME);
+        let range = null;
+        if (prefix && typeof globalThis.IDBKeyRange !== "undefined") {
+          const last = prefix.charCodeAt(prefix.length - 1);
+          const upper = last < 0xffff ? prefix.slice(0, -1) + String.fromCharCode(last + 1) : null;
+          range = upper
+            ? globalThis.IDBKeyRange.bound(prefix, upper, false, true)
+            : globalThis.IDBKeyRange.lowerBound(prefix, false);
+        }
+        const req = store.openCursor(range);
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) return;
+          const k = String(cursor.key);
+          if (!prefix || k.startsWith(prefix)) {
+            keysWithAge.push({ key: cursor.key, savedAt: Number(cursor.value?.savedAt || 0) });
+          }
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+    if (keysWithAge.length <= maxEntries) return;
+    keysWithAge.sort((a, b) => a.savedAt - b.savedAt);
+    const dropList = keysWithAge.slice(0, keysWithAge.length - maxEntries);
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        for (const item of dropList) store.delete(item.key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  } catch (e) {
+    logDiag("scanCache.pruneExcess", e);
+  }
+}
+
+/**
+ * Return a PII-free metadata summary of cached IndexedDB buckets for diagnostics.
+ */
+export async function summarizeScanCache({ cache = null } = {}) {
+  const buckets = Object.create(null);
+  let totalEntries = 0;
+  const now = Date.now();
+  const recordKey = (k, rec) => {
+    totalEntries += 1;
+    const prefix = String(k).includes(":") ? String(k).split(":")[0] : "other";
+    if (!buckets[prefix]) {
+      buckets[prefix] = { count: 0, newestAgeSec: null, oldestAgeSec: null };
+    }
+    const b = buckets[prefix];
+    b.count += 1;
+    const savedAt = Number(rec?.savedAt || 0);
+    if (savedAt > 0) {
+      const ageSec = Math.max(0, Math.round((now - savedAt) / 1000));
+      if (b.newestAgeSec === null || ageSec < b.newestAgeSec) b.newestAgeSec = ageSec;
+      if (b.oldestAgeSec === null || ageSec > b.oldestAgeSec) b.oldestAgeSec = ageSec;
+    }
+  };
+  try {
+    if (cache && cache._map instanceof Map) {
+      for (const [k, rec] of cache._map.entries()) recordKey(k, rec);
+      return { totalEntries, buckets };
+    }
+    const db = await openCacheDb();
+    if (!db) return { totalEntries: 0, buckets: {} };
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const req = tx.objectStore(STORE_NAME).openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) return;
+          recordKey(cursor.key, cursor.value);
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  } catch (e) {
+    logDiag("scanCache.summarize", e);
+  }
+  return { totalEntries, buckets };
 }

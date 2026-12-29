@@ -7,8 +7,22 @@
 
 const STACK_KEY = "sync_backup_stack";
 const LEGACY_KEY = "last_sync_backup";
-const MAX_ENTRIES = 5;
+const MAX_ENTRIES = 10;
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const MAX_STACK_BYTES = 1_500_000;
+
+function fitStackWithinBudget(stack) {
+  const trimmed = stack.filter(isFresh).slice(-MAX_ENTRIES);
+  while (trimmed.length > 1) {
+    try {
+      if (JSON.stringify(trimmed).length <= MAX_STACK_BYTES) break;
+    } catch (_) {
+      break;
+    }
+    trimmed.shift();
+  }
+  return trimmed;
+}
 
 function storage() {
   const api = globalThis.browser || globalThis.chrome;
@@ -36,20 +50,26 @@ function ensureEntryId(entry) {
   return entry.id ? entry : { id: makeEntryId(), ...entry };
 }
 
-/**
- * Read the undo stack (oldest first), migrating the legacy single `last_sync_backup` entry.
- */
-export async function readUndoStack() {
+async function readUndoStackUnsafe() {
   const store = storage();
   if (!store) return [];
   const data = await store.get([STACK_KEY, LEGACY_KEY]);
   let stack = Array.isArray(data?.[STACK_KEY]) ? data[STACK_KEY].map(ensureEntryId) : [];
   if (data?.[LEGACY_KEY]) {
     stack = [...stack, ensureEntryId({ source: "manual", ...data[LEGACY_KEY] })];
-    await store.set({ [STACK_KEY]: stack.filter(isFresh).slice(-MAX_ENTRIES) });
+    const fitted = fitStackWithinBudget(stack);
+    await store.set({ [STACK_KEY]: fitted });
     await store.remove?.(LEGACY_KEY);
+    return fitted;
   }
   return stack.filter(isFresh);
+}
+
+/**
+ * Read the undo stack (oldest first), migrating the legacy single `last_sync_backup` entry.
+ */
+export function readUndoStack() {
+  return enqueueWrite(() => readUndoStackUnsafe());
 }
 
 /**
@@ -60,10 +80,41 @@ export function pushUndoEntry({ source = "manual", items = [] } = {}) {
   return enqueueWrite(async () => {
     const store = storage();
     if (!store || !Array.isArray(items) || items.length === 0) return null;
-    const stack = await readUndoStack();
+    const stack = await readUndoStackUnsafe();
     const entry = { id: makeEntryId(), source, timestamp: Date.now(), items };
     stack.push(entry);
-    await store.set({ [STACK_KEY]: stack.slice(-MAX_ENTRIES) });
+    await store.set({ [STACK_KEY]: fitStackWithinBudget(stack) });
+    return entry;
+  });
+}
+
+/**
+ * Incrementally append/merge an item into an existing undo batch (or create one)
+ * so an MV3 service worker kill mid-batch never loses undo snapshots.
+ */
+export function upsertUndoBatchItem({ entryId = null, source = "manual", item } = {}) {
+  return enqueueWrite(async () => {
+    const store = storage();
+    if (!store || !item || !item.transactionId) return null;
+    const stack = await readUndoStackUnsafe();
+    let idx = entryId ? stack.findIndex(e => e.id === entryId) : -1;
+    let entry;
+    if (idx >= 0) {
+      entry = stack[idx];
+      const existingIdx = entry.items.findIndex(it => it?.transactionId === item.transactionId);
+      const nextItems = [...entry.items];
+      if (existingIdx >= 0) {
+        nextItems[existingIdx] = { ...nextItems[existingIdx], ...item };
+      } else {
+        nextItems.push(item);
+      }
+      entry = { ...entry, timestamp: Date.now(), items: nextItems };
+      stack[idx] = entry;
+    } else {
+      entry = { id: entryId || makeEntryId(), source, timestamp: Date.now(), items: [item] };
+      stack.push(entry);
+    }
+    await store.set({ [STACK_KEY]: fitStackWithinBudget(stack) });
     return entry;
   });
 }
@@ -83,7 +134,7 @@ export function popUndoEntry(entryId = null) {
   return enqueueWrite(async () => {
     const store = storage();
     if (!store) return null;
-    const stack = await readUndoStack();
+    const stack = await readUndoStackUnsafe();
     if (stack.length === 0) return null;
     let idx = stack.length - 1;
     if (entryId) {
@@ -104,7 +155,7 @@ export function replaceTopUndoEntry(items = [], entryId = null) {
   return enqueueWrite(async () => {
     const store = storage();
     if (!store) return;
-    const stack = await readUndoStack();
+    const stack = await readUndoStackUnsafe();
     if (stack.length === 0) return;
     let idx = stack.length - 1;
     if (entryId) {
@@ -116,6 +167,6 @@ export function replaceTopUndoEntry(items = [], entryId = null) {
     } else {
       stack[idx] = { ...stack[idx], items };
     }
-    await store.set({ [STACK_KEY]: stack });
+    await store.set({ [STACK_KEY]: fitStackWithinBudget(stack) });
   });
 }

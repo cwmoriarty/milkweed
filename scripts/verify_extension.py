@@ -8,8 +8,10 @@ and ES module integrity prior to local loading or store submission.
 
 import json
 import os
+import subprocess
 import sys
 import struct
+from urllib.parse import urlparse
 
 EXTENSION_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "extension"))
 
@@ -201,6 +203,49 @@ def verify():
             errors.append(f"Store screenshot invalid dimensions: {w}x{h}")
     else:
         errors.append("Missing store screenshot: assets/screenshot-popup-1280x800.png")
+
+    # 9. Verify docs/privacy.html discloses all declared manifest hosts
+    privacy_html_path = os.path.abspath(os.path.join(EXTENSION_DIR, "..", "docs", "privacy.html"))
+    if os.path.isfile(privacy_html_path):
+        with open(privacy_html_path, "r", encoding="utf-8") as pf:
+            privacy_text = pf.read()
+        missing_hosts = []
+        for pattern in host_perms + opt_perms:
+            host = urlparse(pattern.replace("/*", "/")).hostname or ""
+            if host and host not in privacy_text:
+                missing_hosts.append(host)
+        if missing_hosts:
+            errors.append(f"docs/privacy.html is missing declared manifest host(s): {', '.join(missing_hosts)}")
+        else:
+            print(f"✓ Privacy Policy: docs/privacy.html covers all {len(host_perms) + len(opt_perms)} manifest origins")
+
+    # 10. Verify Firefox data_collection_permissions declaration
+    gecko_dcp = manifest.get("browser_specific_settings", {}).get("gecko", {}).get("data_collection_permissions", {})
+    if not isinstance(gecko_dcp.get("required"), list) or not gecko_dcp.get("required"):
+        errors.append("manifest.json missing browser_specific_settings.gecko.data_collection_permissions.required")
+    else:
+        print(f"✓ Firefox AMO data_collection_permissions: required={gecko_dcp.get('required')}")
+
+    # 11. Syntax-check every JS source file with node --check (if node is installed)
+    js_files = []
+    for root_dir, _, files in os.walk(os.path.join(EXTENSION_DIR, "src")):
+        for fn in sorted(files):
+            if fn.endswith(".js"):
+                js_files.append(os.path.join(root_dir, fn))
+    node_checked = 0
+    for js_file in js_files:
+        try:
+            proc = subprocess.run(["node", "--check", js_file], capture_output=True, text=True, timeout=10)
+            if proc.returncode != 0:
+                rel_js = os.path.relpath(js_file, EXTENSION_DIR)
+                errors.append(f"JS syntax error in {rel_js}: {proc.stderr.strip()}")
+            else:
+                node_checked += 1
+        except FileNotFoundError:
+            warnings.append("node not found; skipped JS syntax checks")
+            break
+    if node_checked:
+        print(f"✓ JS Syntax: node --check passed on all {node_checked} source file(s)")
 
     print("-" * 60)
     if errors:

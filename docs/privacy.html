@@ -86,7 +86,7 @@
   <main class="container">
     <p><a href="./">&larr; Back to Milkweed.app</a></p>
     <h1>Milkweed Privacy Policy</h1>
-    <p class="meta">Effective date: November 28, 2026</p>
+    <p class="meta">Effective date: December 29, 2026</p>
 
     <h2>Summary</h2>
     <p>
@@ -95,10 +95,11 @@
 
     <h2>How Milkweed Processes Your Data</h2>
     <ol>
-      <li><strong>Direct Browser-to-Account Requests Only:</strong> When you scan receipts or apply updates, your browser communicates directly with the retail websites you have enabled (Amazon, and optionally Target, Shop Pay, Walmart, or Costco) and your Monarch Money account (<code>app.monarchmoney.com</code> / <code>api.monarchmoney.com</code>) using your active browser sessions.</li>
+      <li><strong>Direct Browser-to-Account Requests Only:</strong> When you scan receipts or apply updates, your browser communicates directly with your Monarch Money account (<code>app.monarch.com</code>, <code>api.monarch.com</code>, <code>app.monarchmoney.com</code>, <code>api.monarchmoney.com</code>) and Amazon (<code>www.amazon.com</code>) using your active browser sessions.</li>
+      <li><strong>Optional Per-Store Permissions:</strong> In Chrome and Firefox, access to Target (<code>www.target.com</code>, <code>api.target.com</code>, <code>gsp.target.com</code>), Shop Pay (<code>shop.com</code>, <code>www.shop.com</code>, <code>shop.app</code>, <code>pay.shop.app</code>), Walmart (<code>www.walmart.com</code>), and Costco (<code>www.costco.com</code>, <code>ecom-api.costco.com</code>, <code>signin.costco.com</code>) stays off by default until you turn those stores on and approve the browser permission prompt. In Safari, you manage site access in Safari's per-site extension settings.</li>
+      <li><strong>Optional Map Tiles &amp; Place Lookup:</strong> Street map tiles (<code>tile.openstreetmap.org</code>, <code>server.arcgisonline.com</code>) and optional OpenStreetMap Nominatim place search (<code>nominatim.openstreetmap.org</code>) stay off until you grant Map access. Place search sends only deduplicated merchant/city search terms and an approximate geographic bounding box (<code>viewbox</code>) when you click Locate or search for a place—never transaction amounts, dates, account numbers, or tokens.</li>
       <li><strong>No Credentials Collected:</strong> Milkweed never asks for, reads, or stores your passwords, two-factor authentication codes, bank account numbers, or full payment card numbers.</li>
-      <li><strong>Local Browser Storage Only:</strong> Settings, learned category overrides, and your most recent undo snapshot are saved strictly in <code>storage.local</code> on your own device so <strong>Undo last sync</strong> can restore your transactions.</li>
-      <li><strong>Optional Per-Store Permissions:</strong> Access to Target, Shop Pay, Walmart, and Costco is disabled by default and requested via your browser's permission prompt only if you turn those stores on.</li>
+      <li><strong>Local Browser Storage Only:</strong> Settings, learned category rules, redacted error logs (tokens, JWTs, query secrets, and email addresses scrubbed), temporary scan previews, and pre-sync undo snapshots are stored locally in <code>storage.local</code>. Normalized retailer receipts, Amazon order invoices, cached Monarch transaction windows, and map tiles are cached locally in <code>IndexedDB</code> (<code>milkweed_scan_cache_v1</code>), and optional multi-year dashboard chart totals are cached in Monarch page <code>localStorage</code> and cleared on sign-out or account switch.</li>
     </ol>
 
     <h2>Data Sharing &amp; Limited Use Disclosure</h2>

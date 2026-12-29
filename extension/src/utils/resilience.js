@@ -20,7 +20,7 @@ export function classifyHttpStatus(status) {
 
 export function isTransientRetailerStatus(status) {
   const s = Number(status);
-  return s === 0 || s === 429 || s === 500 || s === 502 || s === 503 || s === 504;
+  return s === 429 || s === 500 || s === 502 || s === 503 || s === 504;
 }
 
 export function parseRetryAfterMs(retryAfterHeader, fallbackMs = 1000, maxMs = 15_000) {
@@ -109,16 +109,23 @@ export async function retryWithBackoff(
       if (!retryable) {
         return res;
       }
+      const retryAfterRaw = readRetryAfterHeader(res);
+      const rawServerMs = retryAfterRaw ? parseRetryAfterMs(retryAfterRaw, 0, 120_000) : 0;
+      if (rawServerMs > maxDelayMs) {
+        onProgress?.(`${label}: HTTP ${status} requested ${(rawServerMs / 1000).toFixed(0)}s cooldown — stopping retries.`);
+        return res;
+      }
       const expMs = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt));
       const jitterMs = Math.floor(Math.random() * Math.min(250, Math.max(50, expMs * 0.2)));
-      const headerMs = parseRetryAfterMs(readRetryAfterHeader(res), expMs + jitterMs, maxDelayMs);
-      const delayMs = readRetryAfterHeader(res) ? headerMs : Math.min(maxDelayMs, expMs + jitterMs);
+      const delayMs = retryAfterRaw ? rawServerMs : Math.min(maxDelayMs, expMs + jitterMs);
       onProgress?.(
         `${label}: HTTP ${status} (${classifyHttpStatus(status)}) — retrying in ${(delayMs / 1000).toFixed(1)}s (attempt ${attempt + 2}/${attempts})...`
       );
       await abortableSleep(delayMs, signal);
     } catch (err) {
-      if (signal?.aborted || err?.name === "AbortError") throw err;
+      if (signal?.aborted || err?.name === "AbortError" || err instanceof SyntaxError || err instanceof TypeError) {
+        throw err;
+      }
       lastError = err;
       if (attempt >= attempts - 1) throw err;
       const expMs = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt));

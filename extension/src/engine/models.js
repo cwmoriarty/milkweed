@@ -15,12 +15,27 @@ export const MatchTier = Object.freeze({
 
 export function parseValidDate(value) {
   if (!value) return null;
-  const d = value instanceof Date ? value : new Date(value);
+  if (value instanceof Date) return isNaN(value.getTime()) ? null : value;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  // Normalize "Sept" -> "Sep" and strip dots after 3-letter month abbreviations for Safari/Chrome parity
+  const normalized = raw.replace(/\bSept\.?\b/gi, "Sep").replace(/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\./gi, "$1");
+  // Date-only ISO strings ("YYYY-MM-DD") parse as UTC midnight in JS, shifting 1 day earlier in US timezones.
+  // Anchor date-only strings to UTC noon so calendar day matches in every timezone (-11 to +12).
+  const isoDay = /^(\d{4})-(\d{2})-(\d{2})$/.exec(normalized);
+  if (isoDay) {
+    const y = Number(isoDay[1]);
+    const m = Number(isoDay[2]);
+    const d = Number(isoDay[3]);
+    const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? dt : null;
+  }
+  const d = new Date(normalized);
   return isNaN(d.getTime()) ? null : d;
 }
 
 export class Transaction {
-  constructor({ id, date, amount, merchant, description, accountName, categoryId, notes = "", tags = [], hasSplitTransactions = false }) {
+  constructor({ id, date, amount, merchant, description, accountName, categoryId, notes = "", tags = [], tagObjects = null, hasSplitTransactions = false }) {
     this.id = id;
     this.date = parseValidDate(date);
     this.amount = Number(amount);
@@ -30,6 +45,7 @@ export class Transaction {
     this.categoryId = categoryId || "";
     this.notes = notes || "";
     this.tags = Array.isArray(tags) ? [...tags] : [];
+    this.tagObjects = Array.isArray(tagObjects) ? tagObjects.map(t => ({ id: t?.id || null, name: t?.name || "" })).filter(t => t.id || t.name) : null;
     this.hasSplitTransactions = Boolean(hasSplitTransactions);
   }
 
@@ -42,8 +58,15 @@ export class Transaction {
   }
 
   get isDelayedCard() {
-    const desc = (this.accountName + " " + this.description).toLowerCase();
-    return desc.includes("discover") || desc.includes("amex") || desc.includes("american express");
+    const acct = String(this.accountName || "").toLowerCase();
+    const desc = String(this.description || "").toLowerCase();
+    const hasDiscover =
+      /\bdiscover\b/.test(acct) ||
+      /\bdiscover(?:\s+(?:card|it|bank|credit|financial))\b/.test(desc);
+    const hasAmex =
+      /\b(?:amex|american express)\b/.test(acct) ||
+      /\b(?:amex|american express)\b/.test(desc);
+    return hasDiscover || hasAmex;
   }
 
   static fromJSON(raw) {
@@ -59,7 +82,8 @@ export class NormalizedItem {
     const p = price !== null && price !== undefined ? price : unitPrice;
     this.unitPrice = p !== null && p !== undefined ? Number(p) : null;
     this.price = this.unitPrice;
-    this.quantity = Number(quantity) || 1;
+    const rawQty = quantity === null || quantity === undefined || quantity === "" ? 1 : Number(quantity);
+    this.quantity = Number.isFinite(rawQty) && rawQty >= 0 ? rawQty : 1;
     this.sku = sku || asin || null;
     this.asin = this.sku;
     this.itemUrl = itemUrl;

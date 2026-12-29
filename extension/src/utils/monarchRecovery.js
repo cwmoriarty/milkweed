@@ -343,15 +343,24 @@ export async function reconnectMonarchSession({ browserAPI, monarchClient, timeo
 
     if (created?.id != null) {
       const loadedTab = await waitForTabComplete(api, created.id, timeoutMs);
-      if (!isMonarchLoginUrl(loadedTab?.url)) {
+      let shouldFocusLogin = isMonarchLoginUrl(loadedTab?.url);
+      if (!shouldFocusLogin) {
         await injectMonarchSyncScript(api, created.id);
         await sleepMs(150);
         try {
           if (await verifyMonarchLiveSession(monarchClient)) {
             return { reconnected: true, focusedLoginTab: false, tempTabId: created.id };
           }
+          shouldFocusLogin = true;
         } catch (e) {
           logDiag("monarchRecovery.bgTabVerify", e);
+          if (e?.status === 401 || e?.status === 403 || e?.code === "MONARCH_AUTH_FAILED") {
+            shouldFocusLogin = true;
+          } else {
+            // Do not steal window/tab focus on transient 5xx / offline / rate-limit errors
+            try { await api.tabs?.remove?.(created.id); } catch (_) {}
+            return { reconnected: false, focusedLoginTab: false, tempTabId: null, transientError: true };
+          }
         }
       }
 

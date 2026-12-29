@@ -156,7 +156,8 @@ export class ConnectorRegistry {
 
   /**
    * Get list of enabled connector IDs from browser storage.
-   * Default: all registered retail connectors enabled.
+   * Default: connectors whose host permissions are already granted (Amazon on fresh
+   * Chrome/Firefox installs; all granted stores on Safari).
    */
   async getEnabledConnectorIds() {
     try {
@@ -168,7 +169,22 @@ export class ConnectorRegistry {
     } catch (e) {
       logDiag("registry.getEnabledConnectorIds", e);
     }
-    return this.getAll().map(c => c.id);
+    const all = this.getAll();
+    const permitted = [];
+    for (const c of all) {
+      if (c.id === "amazon") {
+        permitted.push(c.id);
+        continue;
+      }
+      try {
+        if (typeof c.hasPermissions !== "function" || (await c.hasPermissions())) {
+          permitted.push(c.id);
+        }
+      } catch (e) {
+        logDiag("registry.defaultPermCheck", e);
+      }
+    }
+    return permitted.length > 0 ? permitted : ["amazon"];
   }
 
   /**
@@ -215,11 +231,19 @@ export class ConnectorRegistry {
           ? 180_000
           : 90_000;
     const cutoff = new Date();
+    cutoff.setHours(0, 0, 0, 0);
     cutoff.setDate(cutoff.getDate() - lookbackDays);
 
     const results = await Promise.allSettled(
       active.map(async c => {
         const startedAt = Date.now();
+        const hasPerm = typeof c.hasPermissions === "function" ? await c.hasPermissions() : true;
+        if (!hasPerm) {
+          const warnMsg = `${c.displayName}: browser access is not granted yet. Open Settings to allow access.`;
+          c.lastFetchWarnings = [warnMsg];
+          onProgress?.(warnMsg);
+          return [];
+        }
         const cacheKey = `receipts:${c.id}`;
         const cached = !forceRefresh
           ? await getScanCacheEntry(cacheKey, { maxAgeMs: RETAIL_DELTA_MAX_AGE_MS, cache })
@@ -242,7 +266,6 @@ export class ConnectorRegistry {
           return inWindow;
         }
 
-        const hasPerm = typeof c.hasPermissions === "function" ? await c.hasPermissions() : true;
         // Only run 45d delta sync over COMPLETE cached scans — never trap partial scans in delta mode
         const useDelta =
           cachedCoversWindow &&

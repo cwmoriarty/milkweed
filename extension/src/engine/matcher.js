@@ -8,6 +8,7 @@
  */
 
 import { MatchTier, MatchResult, TransactionUpdate } from "./models.js";
+import { CATEGORY_ALIAS_MAP } from "../clients/monarchUtils.js";
 import { mapItemToCategory } from "./categoryMapper.js";
 
 const PLATFORM_KEYWORDS = {
@@ -154,6 +155,21 @@ export function isMerchantCompatible(tx, order) {
     }
   }
 
+  // Preserve sub-brand separation: do not cross-match specialized sub-brands
+  // (e.g. Whole Foods vs Amazon.com, AWS vs Kindle, Shipt vs Target) via broad platform keywords.
+  const EXCLUSIVE_SUBBRANDS = ["whole foods", "audible", "kindle", "aws", "shipt", "prime video"];
+  const orderSubbrand = EXCLUSIVE_SUBBRANDS.find((sb) => merchantName.includes(sb));
+  const txSubbrand = EXCLUSIVE_SUBBRANDS.find((sb) => matchesKeywordToken(txText, sb));
+  if (orderSubbrand && txSubbrand && orderSubbrand !== txSubbrand) return false;
+  if (orderSubbrand && !matchesKeywordToken(txText, orderSubbrand)) {
+    // Allow Whole Foods receipts to match "WFM" or "Amazon Fresh" descriptors, not plain "Amazon.com"
+    if (orderSubbrand === "whole foods") {
+      if (!matchesKeywordToken(txText, "wfm") && !matchesKeywordToken(txText, "wholefoods")) return false;
+    } else if (orderSubbrand !== "prime video") {
+      return false;
+    }
+  }
+
   const platformKeywords = platform && PLATFORM_KEYWORDS[platform] ? PLATFORM_KEYWORDS[platform] : [];
   if (brandKeywords.size === 0 && platformKeywords.length === 0) return true;
   for (const kw of platformKeywords) {
@@ -204,43 +220,38 @@ function pickPrimaryOrderItem(order) {
   return best;
 }
 
-const MATCHER_CATEGORY_ALIASES = Object.freeze({
-  "pet food & supplies": ["pets", "pet care", "pet supplies", "pet food"],
-  "healthcare & medical": ["medical", "health", "healthcare", "pharmacy", "doctor"],
-  "kids & baby": ["child care", "baby", "kids", "children", "family"],
-  "auto maintenance": ["auto & transport", "auto", "car maintenance", "automotive"],
-  "gas": ["gas & fuel", "gas", "fuel", "auto & transport"],
-  "home supplies": ["home", "household", "home improvement"],
-  "personal care": ["personal", "beauty", "health & wellness"],
-  "books": ["books & media", "education", "entertainment"],
-  "subscriptions": ["streaming", "entertainment", "software"],
-  "office supplies": ["office", "business", "electronics & software"],
-  "electronics & software": ["electronics", "technology", "software"],
-  "clothing": ["clothing & accessories", "apparel"],
-});
+const MATCHER_CATEGORY_ALIASES = CATEGORY_ALIAS_MAP;
 
 /**
- * Find the best matching category object from Monarch's categories list by exact, alias, or word-boundary prefix match.
+ * Find the best matching active category object from Monarch's categories list by exact, alias, or word-boundary prefix match.
+ * Prefers non-disabled expense categories over income/transfer categories when names collide.
  */
 export function findMatchingCategory(availableCategories = [], preferredNameOrId = "", fallbackCategoryId = null) {
   if (!Array.isArray(availableCategories) || availableCategories.length === 0) {
     return null;
   }
+  const active = availableCategories.filter(c => c && !c.isDisabled);
+  const pool = active.length > 0 ? active : availableCategories;
+  const expenseFirst = [
+    ...pool.filter(c => !c?.group?.type || String(c.group.type).toLowerCase() === "expense"),
+    ...pool.filter(c => c?.group?.type && String(c.group.type).toLowerCase() !== "expense"),
+  ];
   const target = String(preferredNameOrId || "").trim().toLowerCase();
   if (target) {
-    const byExact = availableCategories.find(
-      c => (c.name && c.name.toLowerCase() === target) || (c.id && String(c.id).toLowerCase() === target)
-    );
+    const byId = availableCategories.find(c => c?.id && String(c.id).toLowerCase() === target);
+    if (byId && !byId.isDisabled) return byId;
+
+    const byExact = expenseFirst.find(c => c?.name && c.name.toLowerCase() === target);
     if (byExact) return byExact;
 
     const aliases = MATCHER_CATEGORY_ALIASES[target] || [];
     for (const alias of aliases) {
-      const byAlias = availableCategories.find(c => c.name && c.name.toLowerCase() === alias);
+      const byAlias = expenseFirst.find(c => c?.name && c.name.toLowerCase() === alias);
       if (byAlias) return byAlias;
     }
 
-    const byPrefix = availableCategories.find(c => {
-      const name = (c.name || "").toLowerCase();
+    const byPrefix = expenseFirst.find(c => {
+      const name = (c?.name || "").toLowerCase();
       const minLen = Math.min(name.length, target.length);
       if (minLen < 4) return false;
       return (
@@ -252,7 +263,7 @@ export function findMatchingCategory(availableCategories = [], preferredNameOrId
   }
 
   if (fallbackCategoryId) {
-    const byFallback = availableCategories.find(c => c.id === fallbackCategoryId);
+    const byFallback = availableCategories.find(c => c?.id === fallbackCategoryId);
     if (byFallback) return byFallback;
   }
 
@@ -261,7 +272,8 @@ export function findMatchingCategory(availableCategories = [], preferredNameOrId
 
 /**
  * Build penny-balanced Monarch transaction splits for a multi-item order.
- * Uses integer-cent arithmetic to prevent floating-point drift or negative remainder splits.
+ * Uses Hamilton (largest-remainder) integer-cent allocation to prevent floating-point drift,
+ * negative remainder splits, or tail-item skew.
  */
 export function buildSplitsForOrder(
   order,
@@ -275,21 +287,26 @@ export function buildSplitsForOrder(
   if (items.length === 0) return [];
 
   const totalCents = Math.round(tx.absAmount * 100);
-  if (totalCents <= 0) return [];
+  if (!Number.isFinite(totalCents) || totalCents <= 0) return [];
 
   const sign = tx.isCredit ? 1 : -1;
   const resolvedFallbackId = fallbackCategoryId || tx.categoryId || null;
   const knownCategoryIds = new Set(
     (Array.isArray(availableCategories) ? availableCategories : [])
+      .filter(c => c && !c.isDisabled)
       .map(c => c?.id)
       .filter(Boolean)
   );
 
-  // Compute clamped item weights, distinguishing explicitly zero-priced items from unpriced (null) items
+  // Compute clamped item weights, skipping canceled/zero-quantity items (qty === 0)
+  // and distinguishing explicitly zero-priced items from unpriced (null) items.
   const rawTotals = items.map(item => {
+    const rawQty = item.quantity === null || item.quantity === undefined ? 1 : Number(item.quantity);
+    if (Number.isFinite(rawQty) && rawQty <= 0) return 0;
+    const qty = Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 1;
     const p = item.unitPrice !== null && item.unitPrice !== undefined ? item.unitPrice : item.price;
     if (p === null || p === undefined || !Number.isFinite(Number(p))) return null;
-    return Math.max(0, Number(p) * (Number(item.quantity) || 1));
+    return Math.max(0, Number(p) * qty);
   });
 
   const pricedSum = rawTotals.reduce((acc, v) => acc + (v !== null ? v : 0), 0);
@@ -297,8 +314,6 @@ export function buildSplitsForOrder(
 
   let weights;
   if (pricedSum > 0 && unpricedCount > 0) {
-    // Distribute residual across unpriced items; if coupon/discount made pricedSum >= tx.absAmount,
-    // assign average priced share instead of silently dropping unpriced items.
     const pricedCount = items.length - unpricedCount;
     const residual = Math.max(0, tx.absAmount - pricedSum);
     const perUnpriced = residual > 0.005 ? residual / unpricedCount : (pricedCount > 0 ? pricedSum / pricedCount : 1);
@@ -306,40 +321,38 @@ export function buildSplitsForOrder(
   } else if (pricedSum > 0) {
     weights = rawTotals.map(v => (v !== null ? v : 0));
   } else {
-    // All items unpriced or $0: distribute evenly across all items
-    weights = items.map(() => 1);
+    weights = items.map((item) => {
+      const rawQty = item.quantity === null || item.quantity === undefined ? 1 : Number(item.quantity);
+      return Number.isFinite(rawQty) && rawQty <= 0 ? 0 : 1;
+    });
   }
 
   const totalWeight = weights.reduce((acc, w) => acc + w, 0);
-  let lastPositiveIdx = -1;
-  for (let i = weights.length - 1; i >= 0; i--) {
-    if (weights[i] > 0) {
-      lastPositiveIdx = i;
-      break;
+  if (totalWeight <= 0) return [];
+
+  // Hamilton (largest-remainder) cent allocation: exact sum, max rounding error <= 1 cent per item
+  const exactShares = weights.map((w, idx) => {
+    if (w <= 0) return { idx, floor: 0, rem: 0, weight: 0 };
+    const exact = (totalCents * w) / totalWeight;
+    const floor = Math.floor(exact);
+    return { idx, floor, rem: exact - floor, weight: w };
+  });
+  let remainderCents = totalCents - exactShares.reduce((s, x) => s + x.floor, 0);
+  const allocatedByIdx = exactShares.map(x => x.floor);
+  if (remainderCents > 0) {
+    const ranked = exactShares
+      .filter(x => x.weight > 0)
+      .sort((a, b) => b.rem - a.rem || b.weight - a.weight || a.idx - b.idx);
+    for (let i = 0; i < ranked.length && remainderCents > 0; i++) {
+      allocatedByIdx[ranked[i].idx] += 1;
+      remainderCents -= 1;
     }
   }
-  if (lastPositiveIdx === -1) lastPositiveIdx = items.length - 1;
 
-  let allocatedCents = 0;
   const splits = [];
-
   for (let idx = 0; idx < items.length; idx++) {
     const item = items[idx];
-    const weight = weights[idx];
-
-    let itemCents = 0;
-    if (weight > 0) {
-      if (idx === lastPositiveIdx) {
-        itemCents = Math.max(0, totalCents - allocatedCents);
-      } else {
-        const ratio = totalWeight > 0 ? weight / totalWeight : 0;
-        const rawCents = Math.round(totalCents * ratio);
-        const maxAllowable = Math.max(0, totalCents - allocatedCents);
-        itemCents = Math.min(rawCents, maxAllowable);
-        allocatedCents += itemCents;
-      }
-    }
-
+    const itemCents = allocatedByIdx[idx];
     if (itemCents <= 0) continue;
 
     const title = item.name || item.title || "Item";
@@ -347,7 +360,7 @@ export function buildSplitsForOrder(
       Array.isArray(itemCategoryOverrides) && itemCategoryOverrides[idx]
         ? itemCategoryOverrides[idx]
         : null;
-    const catNameOrId = overrideCat || inferItemCategory(item, learnedRules);
+    const catNameOrId = overrideCat || inferItemCategory(item, learnedRules, order.merchantName || "");
     const matchedCat = findMatchingCategory(availableCategories, catNameOrId, resolvedFallbackId);
     const safeOverride =
       overrideCat && (knownCategoryIds.size === 0 || knownCategoryIds.has(overrideCat))
@@ -361,7 +374,6 @@ export function buildSplitsForOrder(
       categoryId: catId,
       notes: `${item.quantity || 1}× ${title}`,
     };
-    // Preserve source item index for UI split-pill rendering without altering Object.keys / GraphQL JSON payload
     Object.defineProperty(splitObj, "_itemIndex", {
       value: idx,
       enumerable: false,
@@ -518,8 +530,16 @@ export function matchDirect(orders, transactions, tolerance = 0.01, windowDays =
       matchedTxIds.add(tx.id);
       if (tgt.includesTip) {
         tipConsumedOrderIds.add(key);
-        tipConsumedOrderIds.add(order.orderId);
       }
+
+      // Detect duplicate identical-amount ambiguity: if multiple distinct transactions tie closely
+      // on amount/card/date, flag for review instead of silently auto-applying to an arbitrary charge.
+      const distinctTxCandidates = new Set(
+        candidates
+          .filter(c => Math.abs(c.delta - delta) <= 0.01 && Math.abs(c.dayDiff - dayDiff) <= 2 && c.exactCardMatch === candidates[0].exactCardMatch)
+          .map(c => c.tx.id)
+      );
+      const isAmbiguousDuplicate = distinctTxCandidates.size > 1;
 
       const merchantLower = (order.merchantName || "").toLowerCase();
       const primaryItem = pickPrimaryOrderItem(order);
@@ -535,10 +555,12 @@ export function matchDirect(orders, transactions, tolerance = 0.01, windowDays =
       const hasCentDiff = delta >= 0.005;
       const diffSign = signedDelta >= 0 ? "+" : "-";
       const dayLabel = dayDiff === 0 ? "same day" : `${dayDiff}d apart`;
-      const varianceReason = hasCentDiff
-        ? `Bank charged $${tx.absAmount.toFixed(2)} vs receipt $${tgt.amount.toFixed(2)} (${diffSign}$${Math.abs(signedDelta).toFixed(2)}, ${dayLabel}). Matched within your tolerance — cents can differ from tax/FX rounding or promo adjustments, or if two separate small purchases happened to be close in price. Check item before applying.`
-        : "";
-      const autoCheckRisky = delta >= 0.02 || (hasCentDiff && dayDiff > 7);
+      const varianceReason = isAmbiguousDuplicate
+        ? `Multiple untagged charges (${distinctTxCandidates.size}) match $${tgt.amount.toFixed(2)} within ${dayLabel}. Confirm this is the right charge before applying.`
+        : hasCentDiff
+          ? `Bank charged $${tx.absAmount.toFixed(2)} vs receipt $${tgt.amount.toFixed(2)} (${diffSign}$${Math.abs(signedDelta).toFixed(2)}, ${dayLabel}). Matched within your tolerance — cents can differ from tax/FX rounding or promo adjustments, or if two separate small purchases happened to be close in price. Check item before applying.`
+          : "";
+      const autoCheckRisky = isAmbiguousDuplicate || delta >= 0.02 || (hasCentDiff && dayDiff > 7);
 
       matches.push(
         new MatchResult({

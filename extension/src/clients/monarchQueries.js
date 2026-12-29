@@ -147,6 +147,22 @@ export const GET_CATEGORIES_QUERY = `
     categories {
       id
       name
+      isDisabled
+      isSystemCategory
+      group {
+        id
+        name
+        type
+      }
+    }
+  }
+`;
+
+export const GET_CATEGORIES_MINIMAL_QUERY = `
+  query GetCategories {
+    categories {
+      id
+      name
       group {
         name
       }

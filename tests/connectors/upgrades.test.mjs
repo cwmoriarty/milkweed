@@ -86,7 +86,7 @@ test("v2.2.0 upgrades: multi-year Monarch search roots, note preservation, ignor
     "Birthday gift for Sam\n---\n1 x Lego Set - $49.99"
   );
   assert.equal(
-    mergeReceiptNoteWithExisting("Birthday gift for Sam\n---\n1 x Old Note", "1 x Lego Set - $49.99"),
+    mergeReceiptNoteWithExisting("Birthday gift for Sam\n---\n1 x Old Note - $12.34", "1 x Lego Set - $49.99"),
     "Birthday gift for Sam\n---\n1 x Lego Set - $49.99"
   );
   assert.equal(

@@ -265,7 +265,9 @@ async function renderPermissionsList(groups) {
     name.textContent = group.label;
     const hosts = document.createElement("span");
     hosts.className = "mw-perm-hosts";
-    hosts.textContent = group.origins.map(formatHostLabel).join(" · ");
+    const hostsText = group.origins.map(formatHostLabel).join(" · ");
+    hosts.textContent = hostsText;
+    hosts.title = hostsText;
     info.append(name, hosts);
 
     const right = document.createElement("div");
@@ -279,6 +281,7 @@ async function renderPermissionsList(groups) {
     btn.type = "button";
     btn.className = granted ? "mw-btn mw-btn-sm" : "mw-btn mw-btn-primary mw-btn-sm";
     btn.textContent = granted ? "Revoke" : "Allow";
+    btn.setAttribute("aria-label", `${granted ? "Revoke" : "Allow"} ${group.label}`);
     btn.addEventListener("click", () => {
       showStatus(statusEl, "");
       if (granted) {
@@ -290,6 +293,8 @@ async function renderPermissionsList(groups) {
             if (group.kind === "connector") await disableRevokedConnector(group.id);
             else await markPermissionsUpdated([]);
             await renderPermissionsList(groups);
+          } else {
+            showStatus(statusEl, `Could not revoke permission for ${group.label}.`, true);
           }
         });
       } else {
@@ -330,6 +335,13 @@ async function initManualTokenSection() {
   } catch (e) {
     logDiag("popup.readManualToken", e);
   }
+
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !saveBtn.disabled) {
+      event.preventDefault();
+      saveBtn.click();
+    }
+  });
 
   saveBtn.addEventListener("click", async () => {
     const token = String(input.value || "").trim();

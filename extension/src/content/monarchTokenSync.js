@@ -217,10 +217,13 @@
         await browserAPI.storage.local.set({ monarch_sync_diag: diag });
       }
       if (!token) {
-        // Only clear a saved token when explicitly on Monarch's signed-out login/welcome gate;
+        // Only clear a saved token / cached profile scope when explicitly on Monarch's signed-out login/welcome gate;
         // cookie-authenticated Monarch tabs (/dashboard, /transactions) omit localStorage tokens.
-        if (stored?.monarch_token && isLoginOrAuthGateRoute()) {
-          await browserAPI.storage.local.remove?.("monarch_token");
+        if (isLoginOrAuthGateRoute()) {
+          try { window.localStorage?.removeItem?.("milkweed_monarch_profile_id"); } catch (_) {}
+          if (stored?.monarch_token) {
+            await browserAPI.storage.local.remove?.("monarch_token");
+          }
         }
         return null;
       }
@@ -247,14 +250,20 @@
 
   function isTrustedExtensionSender(sender) {
     if (!sender || typeof sender !== "object") return false;
-    if (sender.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
+    const runtimeId = browserAPI.runtime?.id;
+    if (runtimeId && sender.id && sender.id !== runtimeId) return false;
     const rawUrl = String(sender.url || sender.origin || sender.tab?.url || "");
     if (rawUrl) {
       if (/^(?:https?|file|about|data|blob|ftp):/i.test(rawUrl)) return false;
-      const extBase = String(browserAPI.runtime?.getURL?.("") || "");
-      if (extBase && !rawUrl.toLowerCase().startsWith(extBase.toLowerCase())) return false;
+      const extBase = String(browserAPI.runtime?.getURL?.("") || "").replace(/\/+$/, "");
+      if (extBase) {
+        const lowerRaw = rawUrl.toLowerCase();
+        const lowerBase = extBase.toLowerCase();
+        if (lowerRaw !== lowerBase && !lowerRaw.startsWith(`${lowerBase}/`)) return false;
+      }
       return true;
     }
+    if (!runtimeId || sender.id !== runtimeId) return false;
     if (sender.tab) return false;
     return true;
   }

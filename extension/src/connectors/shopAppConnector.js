@@ -94,7 +94,7 @@ function isAllowedShopHost(urlOrHost) {
 const GUEST_SHOP_COOKIE_RE =
   /^(_shop_app_(analytics|essential)|_shopify_(s|y|sa_t|sa_p|fs|tw|ev)|__cf_bm|_cfuvid|cf_clearance|_ga.*|_gid|_fbp|_gcl_.*|localization|cart.*|csrf_token|xsrf_token|device_token|visitor_session|guest_session|anon_.*)$/i;
 const AUTH_SHOP_COOKIE_RE =
-  /^(_shop_session|_shop_app_session|shop_session|_pay_session|shopify_pay_session|secure_customer_sig|logged_in|auth_token|id_token|access_token|identity_token|user_session|account_session|customer_session|.*(?:auth|login|jwt|customer|account|identity).*)$/i;
+  /^(_shop_session|_shop_app_session|shop_session|_pay_session|shopify_pay_session|secure_customer_sig|logged_in|auth_token|id_token|access_token|identity_token|user_session|account_session|customer_session)$/i;
 
 export class ShopAppConnector extends BaseConnector {
   constructor() {
@@ -152,19 +152,13 @@ export class ShopAppConnector extends BaseConnector {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.permissions?.contains) return true;
     try {
-      const checkOrigins = async (origins) => {
-        if (globalThis.browser?.permissions?.contains) {
-          return Boolean(await globalThis.browser.permissions.contains({ origins }));
-        }
-        return await new Promise(resolve => {
-          browserAPI.permissions.contains({ origins }, res => resolve(Boolean(res)));
-        });
-      };
-      const [hasShopCom, hasShopApp] = await Promise.all([
-        checkOrigins(["https://shop.com/*"]),
-        checkOrigins(["https://shop.app/*"]),
-      ]);
-      return hasShopCom || hasShopApp;
+      const origins = this.requiredOrigins;
+      if (globalThis.browser?.permissions?.contains) {
+        return Boolean(await globalThis.browser.permissions.contains({ origins }));
+      }
+      return await new Promise(resolve => {
+        browserAPI.permissions.contains({ origins }, res => resolve(Boolean(res)));
+      });
     } catch (e) {
       logDiag("shopAppConnector.hasPermissions", e);
       return false;
@@ -922,6 +916,7 @@ export class ShopAppConnector extends BaseConnector {
     const paginateShopStream = async (endpointPath, buildPayload, labelSuffix = "") => {
       let cursor = null;
       const seenCursors = new Set();
+      const seenPageSigs = new Set();
       let streamSucceeded = false;
       let reachedCutoff = false;
       let rawNodeCount = 0;
@@ -972,6 +967,12 @@ export class ShopAppConnector extends BaseConnector {
 
         const pageOrders = this._extractOrdersFromPayload(webResp.data);
         if (pageOrders.length === 0) break;
+        const pageSig = pageOrders
+          .map((o) => String(o.id || o.order_id || o.orderId || o.name || ""))
+          .filter(Boolean)
+          .join("|");
+        if (pageSig && seenPageSigs.has(pageSig)) break;
+        if (pageSig) seenPageSigs.add(pageSig);
         this._mergeOrdersIntoMap(ordersById, pageOrders);
 
         if ((page + 1) % 5 === 0) {
@@ -1004,10 +1005,14 @@ export class ShopAppConnector extends BaseConnector {
       // 1. Primary live Shop web endpoints:
       //    - POST /web/api/orders (active + recent overview; server-capped at ~100 nodes / 99 orders)
       //    - POST /web/api/order-history (full Account Order History feed; paginates unbounded past 100 orders)
-      const [hasPerm, shopTabs] = await Promise.all([
-        this.hasPermissions(),
-        this._queryShopTabs(),
-      ]);
+      const hasPerm = await this.hasPermissions();
+      if (!hasPerm) {
+        const msg = "Shop Pay: browser access is not granted yet. Open Settings to allow access.";
+        this.lastFetchWarnings.push(msg);
+        onProgress?.(msg);
+        return [];
+      }
+      const shopTabs = await this._queryShopTabs();
       onProgress?.(
         `Shop Pay: querying /web/api/orders feed (up to ${orderLimit} orders, permission=${hasPerm}, openTabs=${shopTabs.length})...`
       );
@@ -1079,7 +1084,7 @@ export class ShopAppConnector extends BaseConnector {
         rawOrders = Array.from(ordersById.values());
         if (rawOrders.length > 0) {
           onProgress?.(`Shop Pay: loaded ${rawOrders.length} total order(s) via ${resolvedOrigin}${allRes?.lastVia ? ` (${allRes.lastVia})` : ""}.`);
-          if (hitOverviewCeiling && rawOrders.length <= 105 && !histRes?.reachedCutoff) {
+          if (hitOverviewCeiling && allRes.rawNodeCount >= 95 && rawOrders.length <= 105 && !histRes?.reachedCutoff) {
             const oldestIso = rawOrders
               .map((o) => String(o.created_at || o.createdAt || o.order_date || "").slice(0, 10))
               .filter(Boolean)

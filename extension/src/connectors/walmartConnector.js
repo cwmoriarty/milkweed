@@ -282,12 +282,24 @@ export class WalmartConnector extends BaseConnector {
     if (!data || typeof data !== "object" || data.error || (Array.isArray(data.errors) && data.errors.length > 0)) {
       return false;
     }
-    return Boolean(
-      Array.isArray(data.orders) ||
-        Array.isArray(data.orderList) ||
-        Array.isArray(data.data?.orderHistoryV2?.orders) ||
-        Array.isArray(data.data?.orderHistory?.orders) ||
-        Array.isArray(data.data?.purchaseHistory?.orders)
+    if (this._extractOrdersFromData(data).length > 0) return true;
+    const roots = [
+      data,
+      data.data,
+      data.pageProps?.phRedesignInitialData?.data,
+      data.pageProps?.phRedesignInitialData,
+      data.pageProps?.initialData?.data,
+      data.pageProps?.initialData,
+    ].filter((r) => r && typeof r === "object");
+    return roots.some((r) =>
+      Boolean(
+        Array.isArray(r.orders) ||
+          Array.isArray(r.orderList) ||
+          Array.isArray(r.orderHistoryV2?.orders) ||
+          Array.isArray(r.orderHistory?.orders) ||
+          Array.isArray(r.purchaseHistoryV2?.orders) ||
+          Array.isArray(r.purchaseHistory?.orders)
+      )
     );
   }
 
@@ -682,7 +694,9 @@ export class WalmartConnector extends BaseConnector {
         `Walmart: auth check — permission=${hasPerm}, registeredCookie=${Boolean(cookieState.hasRegisteredCookie)}, loggedOutCookie=${Boolean(cookieState.isExplicitLoggedOut)}, openTabs=${openTabs.length}.`
       );
       if (!hasPerm) {
-        onProgress?.("Walmart: host permission denied for www.walmart.com — enable in Retailers settings.");
+        const msg = "Walmart: browser access is not granted yet. Open Settings to allow access.";
+        this.lastFetchWarnings.push(msg);
+        onProgress?.(msg);
         return [];
       }
 
@@ -824,7 +838,9 @@ export class WalmartConnector extends BaseConnector {
         }
 
         if (rawOrders.length === 0 && sawBlockedOrSignin) {
-          onProgress?.("Walmart: redirected to sign-in or challenge (open walmart.com/orders in a tab and verify).");
+          const blockMsg = "Walmart: sign-in or bot verification required (open walmart.com/orders in a tab and verify).";
+          this.lastFetchWarnings.push(blockMsg);
+          onProgress?.(blockMsg);
         } else if (rawOrders.length === 0 && sawEmptySignedInShell) {
           onProgress?.("Walmart: SSR /orders returned an empty shell; trying live tab DOM scrape...");
         }
@@ -975,6 +991,7 @@ export class WalmartConnector extends BaseConnector {
         }
         if (v3Failed && rawOrders.length < orderLimit) {
           const preferTab = Boolean(activeAutoTab?.id || (await this._queryWalmartTabs()).length > 0);
+          let consecutiveEmptyOrDup = 0;
           for (let page = 2; page <= maxPages && rawOrders.length < orderLimit; page++) {
             throwIfAborted(signal);
             const pageResp = await this._fetchWithTabProxy(
@@ -996,7 +1013,12 @@ export class WalmartConnector extends BaseConnector {
               : this._inspectOrdersHtml(await pageResp.text()).orders;
             if (pageOrders.length === 0) break;
             const added = addRawOrders(pageOrders);
-            if (added === 0) break;
+            if (added === 0) {
+              consecutiveEmptyOrDup += 1;
+              if (consecutiveEmptyOrDup >= 2) break;
+            } else {
+              consecutiveEmptyOrDup = 0;
+            }
             const dated = pageOrders
               .map((o) => parseWalmartOrderDate(o.orderDate || o.purchaseDate || o.orderedDate || o.createdDate))
               .filter((d) => d instanceof Date && !isNaN(d.getTime()));

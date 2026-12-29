@@ -126,6 +126,17 @@ export class AmazonClient {
     );
   }
 
+  _isCaptchaHtml(url, html) {
+    const rawUrl = String(url || "").toLowerCase();
+    if (rawUrl.includes("/errors/validatecaptcha")) return true;
+    const text = String(html || "");
+    return (
+      text.includes("captchacharacters") ||
+      /Enter the characters you see below/i.test(text) ||
+      /Robot Check/i.test(text)
+    );
+  }
+
   async _hasAuthenticatedCookies() {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.cookies?.getAll) return false;
@@ -720,6 +731,7 @@ export class AmazonClient {
 
         const batchSize = firstPage.orders.length >= 8 ? 3 : 1;
         let nextPage = 1;
+        let hitYearCap = false;
         while (nextPage < maxPagesPerYear) {
           throwIfAborted(signal);
           const pageNums = [];
@@ -729,10 +741,9 @@ export class AmazonClient {
           const batchResults = await Promise.all(
             pageNums.map(async (p) => {
               const pUrl = `${this.baseUrl}/your-orders/orders?timeFilter=year-${year}&startIndex=${p * 10}&language=en_US`;
-              // Skip 9.5s iframe hydration on trailing pages if earlier pages fetched directly without iframe hydration
-              const allowIframe = Boolean(diag.hydratedViaIframe);
+              // Allow iframe hydration on retry if page 2+ returns an unhydrated CSA shell even when page 0 SSR-rendered
               let pageRes = await this._fetchOrdersPageWithMeta(pUrl, diag, {
-                allowIframeHydration: allowIframe,
+                allowIframeHydration: Boolean(diag.hydratedViaIframe),
                 signal,
               });
               if (
@@ -742,7 +753,7 @@ export class AmazonClient {
                 !signal?.aborted
               ) {
                 pageRes = await this._fetchOrdersPageWithMeta(pUrl, diag, {
-                  allowIframeHydration: allowIframe,
+                  allowIframeHydration: true,
                   signal,
                 });
               }
@@ -759,7 +770,12 @@ export class AmazonClient {
           let stopYear = false;
           for (let i = 0; i <= lastNonEmptyIdx; i++) {
             const pOrders = batchResults[i].orders;
-            if (pOrders.length === 0) continue;
+            if (pOrders.length === 0) {
+              const missMsg = `Amazon ${year}: page ${pageNums[i] + 1} returned empty unexpectedly; retrying next scan.`;
+              this.lastFetchWarnings.push(missMsg);
+              onProgress?.(missMsg);
+              continue;
+            }
             const status = ingestPageOrders(pOrders, pageNums[i], year, yearState);
             if (status.reachedCutoff || status.loopedDuplicates) {
               stopYear = true;
@@ -767,8 +783,9 @@ export class AmazonClient {
             }
           }
           if (stopYear || lastNonEmptyIdx < batchResults.length - 1) break;
+          if (nextPage >= maxPagesPerYear) hitYearCap = true;
         }
-        if (nextPage >= maxPagesPerYear) {
+        if (hitYearCap) {
           const warnMsg = `Amazon ${year}: reached ${maxPagesPerYear}-page cap (${maxPagesPerYear * 10} order cards); older ${year} orders may be missing.`;
           this.lastFetchWarnings.push(warnMsg);
           onProgress?.(warnMsg);

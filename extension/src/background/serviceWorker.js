@@ -9,8 +9,17 @@ import { MonarchClient, bumpSharedMonarchMutationEpoch } from "../clients/monarc
 import { matchDirect, buildSplitsForOrder } from "../engine/matcher.js";
 import { runReconciliationScan, getRecentAuthedPlatforms } from "../engine/scanPipeline.js";
 import { isReceiptAlreadyReconciled, readReconciledOrdersLedger, recordReconciledMatches } from "../engine/officialRetailSync.js";
-import { MONARCH_TX_CACHE_TTL_MS, AMAZON_INVOICE_TTL_MS, pruneExpiredScanCacheEntries } from "../utils/scanCache.js";
-import { pushUndoEntry } from "../utils/undoStack.js";
+import {
+  MONARCH_TX_CACHE_TTL_MS,
+  AMAZON_INVOICE_TTL_MS,
+  RETAIL_DELTA_MAX_AGE_MS,
+  MAP_TILE_CACHE_TTL_MS,
+  pruneExpiredScanCacheEntries,
+  pruneExcessScanCacheEntries,
+  deleteScanCacheByPrefix,
+} from "../utils/scanCache.js";
+import { upsertUndoBatchItem } from "../utils/undoStack.js";
+import { withMonarchMutationLock, isMonarchMutationActive } from "../utils/mutationLock.js";
 import { logDiag, isAbortError } from "../utils/diag.js";
 import { handleMonarchRetailSyncMessage } from "./retailSyncBridge.js";
 import { handleMonarchMapMessage } from "./transactionMapBridge.js";
@@ -34,9 +43,16 @@ browserAPI?.storage?.onChanged?.addListener?.((changes, areaName) => {
   if (areaName !== "local" || !changes) return;
   if (changes.milkweed_reconciled_orders || changes.sync_backup_stack) {
     bumpSharedMonarchMutationEpoch();
+    deleteScanCacheByPrefix("monarch:range:").catch(() => {});
   }
   if (changes.monarch_token) {
     cachedScanMonarchClient = null;
+    const prevTok = changes.monarch_token.oldValue;
+    const nextTok = changes.monarch_token.newValue;
+    if (prevTok && prevTok !== nextTok) {
+      bumpSharedMonarchMutationEpoch();
+      deleteScanCacheByPrefix("monarch:").catch(() => {});
+    }
   }
 });
 
@@ -290,16 +306,22 @@ let autoSyncInFlight = false;
 browserAPI?.runtime?.onInstalled?.addListener(async (details) => {
   ensureMonarchMainWorldScript({ force: true });
   if (details.reason === "install") {
+    const reg = new ConnectorRegistry();
+    const initialConnectors = await reg.getEnabledConnectorIds().catch(() => ["amazon"]);
     await browserAPI.storage.local.set({
       lookback_days: 60,
       tolerance: 0.01,
       tolerance_days: 14,
-      enabled_connectors: ["amazon", "target", "shop_app", "walmart", "costco"],
+      enabled_connectors: initialConnectors.length > 0 ? initialConnectors : ["amazon"],
       auto_sync_tier1: false,
     });
   }
   if (browserAPI.alarms) {
-    browserAPI.alarms.create("check_untagged_retail", { periodInMinutes: 60 });
+    const jitterMinutes = 1 + Math.floor(Math.random() * 55);
+    browserAPI.alarms.create("check_untagged_retail", {
+      delayInMinutes: jitterMinutes,
+      periodInMinutes: 60,
+    });
   }
   updateBadgeAndMaybeAutoSync();
 });
@@ -318,7 +340,8 @@ if (browserAPI?.alarms) {
 
 function isTrustedExtensionPageSender(sender) {
   if (!sender || typeof sender !== "object") return false;
-  if (sender.id && browserAPI?.runtime?.id && sender.id !== browserAPI.runtime.id) {
+  const runtimeId = browserAPI?.runtime?.id;
+  if (runtimeId && sender.id && sender.id !== runtimeId) {
     return false;
   }
   const rawUrl = String(sender.url || sender.origin || sender.tab?.url || "");
@@ -330,13 +353,18 @@ function isTrustedExtensionPageSender(sender) {
     }
     return true;
   }
+  if (!runtimeId || sender.id !== runtimeId) return false;
   if (sender.tab) return false;
   return true;
 }
 
 function isTrustedMonarchContentSender(sender) {
   if (!sender || typeof sender !== "object") return false;
-  if (sender.id && browserAPI?.runtime?.id && sender.id !== browserAPI.runtime.id) {
+  const runtimeId = browserAPI?.runtime?.id;
+  if (runtimeId && sender.id && sender.id !== runtimeId) {
+    return false;
+  }
+  if (typeof sender.frameId === "number" && sender.frameId !== 0) {
     return false;
   }
   const rawUrl = String(sender.url || sender.tab?.url || "");
@@ -763,7 +791,10 @@ export async function runBackgroundScan({ lookbackDays = 60, tolerance = 0.01, t
       const finalState = { ...state, verboseLog: activeScanLog.slice() };
       await saveScanStateSafely(finalState, myGen);
       pruneExpiredScanCacheEntries({ prefix: "monarch:", maxAgeMs: MONARCH_TX_CACHE_TTL_MS * 6 }).catch(() => {});
+      pruneExpiredScanCacheEntries({ prefix: "receipts:", maxAgeMs: RETAIL_DELTA_MAX_AGE_MS }).catch(() => {});
+      pruneExpiredScanCacheEntries({ prefix: "tile:", maxAgeMs: MAP_TILE_CACHE_TTL_MS }).catch(() => {});
       pruneExpiredScanCacheEntries({ prefix: "amz_inv_v3:", maxAgeMs: AMAZON_INVOICE_TTL_MS }).catch(() => {});
+      pruneExcessScanCacheEntries({ prefix: "", maxEntries: 2500 }).catch(() => {});
       return finalState;
     } catch (err) {
       if (myGen !== activeScanGeneration || isAbortError(err)) return { cancelled: true };
@@ -821,12 +852,14 @@ async function restoreBadgeFromStorage() {
 
 async function updateBadgeAndMaybeAutoSync() {
   await restoreBadgeFromStorage();
-  if (autoSyncInFlight || activeScanPromise) return;
+  if (autoSyncInFlight || activeScanPromise || isMonarchMutationActive()) return;
   autoSyncInFlight = true;
   try {
     const data = await browserAPI?.storage?.local?.get([
       "auto_sync_tier1",
       "last_auto_sync_at",
+      "auto_sync_backoff_until",
+      "auto_sync_failures",
       "lookback_days",
       "tolerance",
       "tolerance_days",
@@ -838,155 +871,165 @@ async function updateBadgeAndMaybeAutoSync() {
     // is browsing Monarch unless background Tier-1 Auto-Sync is explicitly enabled.
     if (!data?.auto_sync_tier1) return;
 
+    const now = Date.now();
     const lastRun = Number(data.last_auto_sync_at || 0);
-    if (Date.now() - lastRun < AUTO_SYNC_INTERVAL_MS) return;
+    const backoffUntil = Number(data.auto_sync_backoff_until || 0);
+    if (now - lastRun < AUTO_SYNC_INTERVAL_MS || now < backoffUntil) return;
 
-    const monarchClient = new MonarchClient();
-    await monarchClient.autoDetectToken();
+    await withMonarchMutationLock(async () => {
+      if (activeScanPromise) return;
+      const monarchClient = new MonarchClient();
+      await monarchClient.autoDetectToken();
 
-    try {
-      const registry = new ConnectorRegistry();
-      const lookback = Math.max(1, Math.min(3650, Number(data.lookback_days || 60)));
-      const rawDays = Number(data.tolerance_days);
-      const autoWindowDays = Number.isFinite(rawDays) ? Math.max(0, Math.min(14, Math.round(rawDays))) : 14;
-      const receiptLookback = Math.min(3680, lookback + Math.max(28, autoWindowDays + 14));
-      const learnedRules = data.learned_category_rules || {};
+      try {
+        const registry = new ConnectorRegistry();
+        const lookback = Math.max(1, Math.min(3650, Number(data.lookback_days || 60)));
+        const rawDays = Number(data.tolerance_days);
+        const autoWindowDays = Number.isFinite(rawDays) ? Math.max(0, Math.min(14, Math.round(rawDays))) : 14;
+        const receiptLookback = Math.min(3680, lookback + Math.max(28, autoWindowDays + 14));
+        const learnedRules = data.learned_category_rules || {};
 
-      const allReceipts = await registry.fetchAllReceipts({ lookbackDays: receiptLookback });
-      if (allReceipts.length === 0) {
-        await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
-        return;
-      }
+        const allReceipts = await registry.fetchAllReceipts({ lookbackDays: receiptLookback });
+        if (allReceipts.length === 0) {
+          await browserAPI.storage.local.set({ last_auto_sync_at: Date.now(), auto_sync_failures: 0, auto_sync_backoff_until: 0 });
+          return;
+        }
 
-      const basePatterns = await registry.getActiveMerchantPatterns();
-      const discoveredMerchants = Array.from(
-        new Set(
-          allReceipts
-            .map(r => (r?.merchantName || "").trim().toLowerCase())
-            .filter(name => name.length >= 4 && !["retail", "shop pay", "shopify", "store", "online"].includes(name))
-        )
-      );
-      const patterns = Array.from(new Set([...basePatterns, ...discoveredMerchants]));
+        const basePatterns = await registry.getActiveMerchantPatterns();
+        const discoveredMerchants = Array.from(
+          new Set(
+            allReceipts
+              .map(r => (r?.merchantName || "").trim().toLowerCase())
+              .filter(name => name.length >= 4 && !["retail", "shop pay", "shopify", "store", "online"].includes(name))
+          )
+        );
+        const patterns = Array.from(new Set([...basePatterns, ...discoveredMerchants]));
 
-      const transactions = await monarchClient.fetchUntaggedRetailTransactions({
-        daysBack: lookback,
-        merchantPatterns: patterns,
-      });
-      if (transactions.length === 0) {
-        await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
-        return;
-      }
+        const transactions = await monarchClient.fetchUntaggedRetailTransactions({
+          daysBack: lookback,
+          merchantPatterns: patterns,
+        });
+        if (transactions.length === 0) {
+          await browserAPI.storage.local.set({ last_auto_sync_at: Date.now(), auto_sync_failures: 0, auto_sync_backoff_until: 0 });
+          return;
+        }
 
-      // Filter already-reconciled receipts so duplicate-amount orders never cross-apply
-      const reconciledLedger = monarchClient.lastReconciledOrders || (await readReconciledOrdersLedger(browserAPI));
-      const pendingReceipts = allReceipts.filter(r => !isReceiptAlreadyReconciled(r, reconciledLedger));
+        // Filter already-reconciled receipts so duplicate-amount orders never cross-apply
+        const reconciledLedger = monarchClient.lastReconciledOrders || (await readReconciledOrdersLedger(browserAPI));
+        const pendingReceipts = allReceipts.filter(r => !isReceiptAlreadyReconciled(r, reconciledLedger));
 
-      // Only auto-apply exact penny (delta < 0.005) Tier 1 matches in unattended background sync
-      const tier1 = matchDirect(pendingReceipts, transactions, 0.0, autoWindowDays, learnedRules);
-      const highConfidence = tier1.matches.filter(m => m.delta < 0.005 && m.checked !== false);
-      if (highConfidence.length === 0) {
-        await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
-        return;
-      }
+        // Only auto-apply exact penny (delta < 0.005) Tier 1 matches in unattended background sync
+        const tier1 = matchDirect(pendingReceipts, transactions, 0.0, autoWindowDays, learnedRules);
+        const highConfidence = tier1.matches.filter(m => m.delta < 0.005 && m.checked !== false);
+        if (highConfidence.length === 0) {
+          await browserAPI.storage.local.set({ last_auto_sync_at: Date.now(), auto_sync_failures: 0, auto_sync_backoff_until: 0 });
+          return;
+        }
 
-      const categories = await monarchClient.loadCategoriesList();
-      const shouldSplit = (data.split_mode || "split") === "split";
-      const backupItems = [];
-      const reconciledAuto = [];
-      let anyFatalError = false;
+        const categories = await monarchClient.loadCategoriesList();
+        const shouldSplit = (data.split_mode || "split") === "split";
+        const autoUndoEntryId = `auto-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        let mutatedCount = 0;
+        let anyFatalError = false;
+        let lastRetryAfterSec = 0;
 
-      for (const match of highConfidence) {
-        const update = match.updates[0];
-        const tx = match.transactions[0];
-        if (!update || !tx) continue;
+        for (const match of highConfidence) {
+          const update = match.updates[0];
+          const tx = match.transactions[0];
+          if (!update || !tx) continue;
 
-        try {
-          let wasSplit = false;
-          if (shouldSplit && match.order.items.length > 1 && !tx.isCredit && !tx.hasSplitTransactions) {
-            const fallbackCatId =
-              (await monarchClient.resolveCategoryId(update.categoryId)) || tx.categoryId || null;
-            const splits = buildSplitsForOrder(match.order, tx, categories, fallbackCatId, learnedRules);
-            if (splits.length > 1) {
-              await monarchClient.splitTransaction({ transactionId: tx.id, splits });
-              tx.hasSplitTransactions = true;
-              wasSplit = true;
-              backupItems.push({
-                transactionId: tx.id,
-                previousNotes: tx.notes || "",
-                previousCategoryId: tx.categoryId || null,
-                previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
-                wasSplit: true,
-              });
-              await monarchClient.updateTransaction({
-                transactionId: tx.id,
-                notes: update.notes,
-                existingNotes: tx.notes || "",
-                syncTag: match.tier,
-                customTag: data.custom_tag || null,
-                existingTags: tx.tags,
-              });
-            }
-          }
-          if (!wasSplit) {
-            try {
-              await monarchClient.updateTransaction({
-                transactionId: tx.id,
-                categoryId: update.categoryId,
-                notes: update.notes,
-                existingNotes: tx.notes || "",
-                syncTag: match.tier,
-                customTag: data.custom_tag || null,
-                existingTags: tx.tags,
-              });
-              backupItems.push({
-                transactionId: tx.id,
-                previousNotes: tx.notes || "",
-                previousCategoryId: tx.categoryId || null,
-                previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
-                wasSplit: false,
-              });
-            } catch (updateErr) {
-              if (updateErr?.partialMutation) {
-                backupItems.push({
+          try {
+            let wasSplit = false;
+            const backupBase = {
+              transactionId: tx.id,
+              previousNotes: tx.notes || "",
+              previousCategoryId: tx.categoryId || null,
+              previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
+              previousTagObjects: Array.isArray(tx.tagObjects) ? [...tx.tagObjects] : null,
+            };
+            if (shouldSplit && match.order.items.length > 1 && !tx.isCredit && !tx.hasSplitTransactions) {
+              const fallbackCatId =
+                (await monarchClient.resolveCategoryId(update.categoryId)) || tx.categoryId || null;
+              const splits = buildSplitsForOrder(match.order, tx, categories, fallbackCatId, learnedRules);
+              if (splits.length > 1) {
+                await monarchClient.splitTransaction({ transactionId: tx.id, splits });
+                tx.hasSplitTransactions = true;
+                wasSplit = true;
+                await upsertUndoBatchItem({ entryId: autoUndoEntryId, source: "auto", item: { ...backupBase, wasSplit: true } });
+                mutatedCount += 1;
+                await monarchClient.updateTransaction({
                   transactionId: tx.id,
-                  previousNotes: tx.notes || "",
-                  previousCategoryId: tx.categoryId || null,
-                  previousTags: Array.isArray(tx.tags) ? [...tx.tags] : [],
-                  wasSplit: false,
+                  notes: update.notes,
+                  existingNotes: tx.notes || "",
+                  syncTag: match.tier,
+                  customTag: data.custom_tag || null,
+                  existingTags: tx.tags,
                 });
               }
-              throw updateErr;
+            }
+            if (!wasSplit) {
+              try {
+                await monarchClient.updateTransaction({
+                  transactionId: tx.id,
+                  categoryId: update.categoryId,
+                  notes: update.notes,
+                  existingNotes: tx.notes || "",
+                  syncTag: match.tier,
+                  customTag: data.custom_tag || null,
+                  existingTags: tx.tags,
+                });
+                await upsertUndoBatchItem({ entryId: autoUndoEntryId, source: "auto", item: { ...backupBase, wasSplit: false } });
+                mutatedCount += 1;
+              } catch (updateErr) {
+                if (updateErr?.partialMutation) {
+                  await upsertUndoBatchItem({ entryId: autoUndoEntryId, source: "auto", item: { ...backupBase, wasSplit: false } });
+                  mutatedCount += 1;
+                }
+                throw updateErr;
+              }
+            }
+            const nextLedger = await recordReconciledMatches(browserAPI, [{
+              order: match.order,
+              transactions: match.transactions,
+              tier: match.tier,
+              syncState: wasSplit ? "split" : "synced",
+            }]).catch(e => { logDiag("serviceWorker.autoSync.ledger", e); return null; });
+            if (nextLedger && browserAPI?.tabs?.query && browserAPI?.tabs?.sendMessage) {
+              const tabs = await browserAPI.tabs.query({ url: MONARCH_ORIGIN_PATTERNS }).catch(() => []);
+              for (const tab of tabs || []) {
+                if (tab?.id) browserAPI.tabs.sendMessage(tab.id, { type: "SYNC_RECONCILED_ORDERS", reconciledOrders: nextLedger }).catch(() => {});
+              }
+            }
+          } catch (e) {
+            logDiag("serviceWorker.autoSyncItem", e);
+            if (e?.status === 401 || e?.status === 403 || e?.status === 429) {
+              anyFatalError = true;
+              lastRetryAfterSec = Number(e?.retryAfterSeconds || 0);
+              break;
             }
           }
-          reconciledAuto.push({
-            order: match.order,
-            transactions: match.transactions,
-            tier: match.tier,
-            syncState: wasSplit ? "split" : "synced",
-          });
-        } catch (e) {
-          logDiag("serviceWorker.autoSyncItem", e);
-          if (e?.status === 401 || e?.status === 403 || e?.status === 429) {
-            anyFatalError = true;
-            break;
-          }
         }
-      }
 
-      if (reconciledAuto.length > 0) {
-        await recordReconciledMatches(browserAPI, reconciledAuto).catch(e => logDiag("serviceWorker.autoSync.ledger", e));
+        if (mutatedCount > 0) {
+          await browserAPI.storage.local.remove?.("last_scan_state")?.catch?.(e => logDiag("serviceWorker.autoSync.clearState", e));
+          await updateBadge();
+        }
+        if (!anyFatalError) {
+          await browserAPI.storage.local.set({ last_auto_sync_at: Date.now(), auto_sync_failures: 0, auto_sync_backoff_until: 0 });
+        } else {
+          const prevFails = Number(data.auto_sync_failures || 0) + 1;
+          const baseHours = Math.min(24, Math.pow(2, prevFails - 1));
+          const jitterMs = Math.floor(Math.random() * 15 * 60 * 1000);
+          const minRetryMs = lastRetryAfterSec > 0 ? lastRetryAfterSec * 1000 : 0;
+          await browserAPI.storage.local.set({
+            auto_sync_failures: prevFails,
+            auto_sync_backoff_until: Date.now() + Math.max(minRetryMs, baseHours * 60 * 60 * 1000 + jitterMs),
+          });
+        }
+      } finally {
+        await monarchClient.cleanupAutoProxyTab?.();
       }
-      if (backupItems.length > 0) {
-        await browserAPI.storage.local.remove?.("last_scan_state")?.catch?.(e => logDiag("serviceWorker.autoSync.clearState", e));
-        await pushUndoEntry({ source: "auto", items: backupItems });
-        await updateBadge();
-      }
-      if (!anyFatalError) {
-        await browserAPI.storage.local.set({ last_auto_sync_at: Date.now() });
-      }
-    } finally {
-      await monarchClient.cleanupAutoProxyTab?.();
-    }
+    });
   } catch (e) {
     logDiag("serviceWorker.autoSync", e);
   } finally {

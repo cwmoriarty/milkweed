@@ -1125,6 +1125,18 @@
         padding-top: 10px;
         border-top: 1px solid var(--mw-divider);
       }
+      @container (width < 700px) {
+        #${PAGE_ID} .mw-lb-row {
+          grid-template-columns: 110px minmax(0, 1fr) 72px;
+          gap: 6px;
+        }
+        #${PAGE_ID} .mw-lb-wm-date {
+          font-size: 22px;
+        }
+        #${PAGE_ID} .mw-lb-watermark {
+          inset-inline-end: 12px;
+        }
+      }
       #${PAGE_ID} .mw-lb-footer-group {
         display: inline-flex;
         align-items: center;
@@ -1667,11 +1679,16 @@
         }
         await new Promise((r) => setTimeout(r, Math.round(1000 / fps)));
       }
+    } catch (err) {
+      state.error = `Could not record video: ${err?.message || "MediaRecorder error"}`;
+      renderPageContents();
     } finally {
       try {
         if (recorder.state !== "inactive") recorder.stop();
       } catch (_) {}
       stream.getTracks?.().forEach((t) => t.stop?.());
+      canvas.width = 0;
+      canvas.height = 0;
       await donePromise;
       const wasAborted = ctrl.signal.aborted;
       if (lbRecordAbortCtrl === ctrl) lbRecordAbortCtrl = null;
@@ -1846,10 +1863,24 @@
     chartWrap.className = "mw-ven-chart-wrap";
 
     if (data.buckets.length === 0 || data.vendors.length === 0) {
+      const emptyWrap = document.createElement("div");
+      emptyWrap.style.cssText = "display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--mw-muted);";
       const empty = document.createElement("p");
-      empty.style.color = "var(--mw-muted)";
+      empty.style.margin = "0";
       empty.textContent = state.loading ? "Loading transactions…" : "No spending transactions in this range.";
-      chartWrap.appendChild(empty);
+      emptyWrap.appendChild(empty);
+      if (!state.loading && state.daysBack !== "all") {
+        const showAllBtn = document.createElement("button");
+        showAllBtn.type = "button";
+        showAllBtn.className = "mw-hub-btn";
+        showAllBtn.textContent = "Show all time";
+        showAllBtn.addEventListener("click", () => {
+          state.daysBack = "all";
+          loadTransactions({ forceRefresh: false });
+        });
+        emptyWrap.appendChild(showAllBtn);
+      }
+      chartWrap.appendChild(emptyWrap);
       card.appendChild(chartWrap);
       return card;
     }
@@ -2395,10 +2426,24 @@
     card.appendChild(head);
 
     if (frames.length === 0) {
+      const emptyWrap = document.createElement("div");
+      emptyWrap.style.cssText = "display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--mw-muted);";
       const empty = document.createElement("p");
-      empty.style.color = "var(--mw-muted)";
+      empty.style.margin = "0";
       empty.textContent = state.loading ? "Loading transactions…" : "No spending transactions in this range.";
-      card.appendChild(empty);
+      emptyWrap.appendChild(empty);
+      if (!state.loading && state.daysBack !== "all") {
+        const showAllBtn = document.createElement("button");
+        showAllBtn.type = "button";
+        showAllBtn.className = "mw-hub-btn";
+        showAllBtn.textContent = "Show all time";
+        showAllBtn.addEventListener("click", () => {
+          state.daysBack = "all";
+          loadTransactions({ forceRefresh: false });
+        });
+        emptyWrap.appendChild(showAllBtn);
+      }
+      card.appendChild(emptyWrap);
       return card;
     }
 
@@ -2444,6 +2489,7 @@
 
     const watermark = document.createElement("div");
     watermark.className = "mw-lb-watermark";
+    watermark.setAttribute("aria-hidden", "true");
     const wmDate = document.createElement("div");
     wmDate.id = "mw-lb-wm-date";
     wmDate.className = "mw-lb-wm-date";
@@ -2599,11 +2645,11 @@
       const isSelectedTab = state.activeTab === t.k;
       tb.setAttribute("aria-selected", isSelectedTab ? "true" : "false");
       tb.tabIndex = isSelectedTab ? 0 : -1;
-      tb.setAttribute("aria-controls", t.panel);
       tb.textContent = t.l;
       tb.addEventListener("click", () => {
         if (state.activeTab === t.k) return;
         stopLeaderboardLoop();
+        stopVideoRecording();
         state.activeTab = t.k;
         renderPageContents();
       });
@@ -2616,6 +2662,7 @@
         if (nextIdx < 0) return;
         e.preventDefault();
         stopLeaderboardLoop();
+        stopVideoRecording();
         state.activeTab = tabDefs[nextIdx].k;
         renderPageContents();
         document.getElementById(`mw-hub-tab-${tabDefs[nextIdx].k}`)?.focus?.();
@@ -2883,14 +2930,17 @@
     return document.body;
   }
 
+  const MILKWEED_TITLES = new Set(["Milkweed | Monarch", "Map | Monarch"]);
+  const SAVED_TITLE_ATTR = "data-milkweed-saved-title";
+
   function teardownHubPage() {
     stopLeaderboardLoop();
     stopVideoRecording();
     document.documentElement?.removeAttribute?.("data-milkweed-hub-route");
     document.querySelectorAll?.(`[${HIDDEN_NATIVE_ATTR}="1"]`)?.forEach((el) => {
       el.removeAttribute?.(HIDDEN_NATIVE_ATTR);
-      const prev = el.getAttribute?.("data-milkweed-prev-display");
-      el.removeAttribute?.("data-milkweed-prev-display");
+      const prev = el.getAttribute?.("data-milkweed-hub-prev-display");
+      el.removeAttribute?.("data-milkweed-hub-prev-display");
       if (prev) el.style?.setProperty?.("display", prev);
       else el.style?.removeProperty?.("display");
     });
@@ -2907,9 +2957,14 @@
         chartResizeObserver = null;
       }
     }
-    if (state.savedDocTitle && typeof document.title === "string") {
-      if (document.title === "Milkweed | Monarch") {
-        document.title = state.savedDocTitle;
+    const savedTitle = document.documentElement?.getAttribute?.(SAVED_TITLE_ATTR) || state.savedDocTitle;
+    if (savedTitle && typeof document.title === "string") {
+      if (MILKWEED_TITLES.has(document.title)) {
+        document.title = savedTitle;
+      }
+      if (!document.documentElement?.getAttribute?.("data-milkweed-map-route") &&
+          !document.documentElement?.getAttribute?.("data-milkweed-config-route")) {
+        document.documentElement?.removeAttribute?.(SAVED_TITLE_ATTR);
       }
       state.savedDocTitle = "";
     }
@@ -2925,10 +2980,12 @@
     document.documentElement?.setAttribute?.("data-milkweed-hub-route", "1");
 
     if (typeof document.title === "string" && document.title !== "Milkweed | Monarch") {
-      if (document.title !== "Map | Monarch") {
+      if (!MILKWEED_TITLES.has(document.title)) {
         state.savedDocTitle = document.title;
-      } else if (!state.savedDocTitle) {
+        document.documentElement?.setAttribute?.(SAVED_TITLE_ATTR, document.title);
+      } else if (!document.documentElement?.getAttribute?.(SAVED_TITLE_ATTR)) {
         state.savedDocTitle = "Transactions | Monarch";
+        document.documentElement?.setAttribute?.(SAVED_TITLE_ATTR, "Transactions | Monarch");
       }
       document.title = "Milkweed | Monarch";
     }
@@ -2941,10 +2998,10 @@
         host.setAttribute?.(HUB_HOST_ATTR, "1");
       }
       for (const child of host.children || []) {
-        if (!child || child.id === PAGE_ID || child.id === "milkweed-transaction-map-page") continue;
+        if (!child || child.id === PAGE_ID || child.id === "milkweed-transaction-map-page" || child.id === "milkweed-monarch-config-page") continue;
         if (child.getAttribute?.(HIDDEN_NATIVE_ATTR) !== "1") {
           const prevDisp = child.style?.getPropertyValue?.("display") || "";
-          if (prevDisp) child.setAttribute?.("data-milkweed-prev-display", prevDisp);
+          if (prevDisp) child.setAttribute?.("data-milkweed-hub-prev-display", prevDisp);
           child.setAttribute(HIDDEN_NATIVE_ATTR, "1");
           child.style?.setProperty?.("display", "none", "important");
         }

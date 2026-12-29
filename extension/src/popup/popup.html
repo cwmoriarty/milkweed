@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
-  <main id="app" class="mw-shell" aria-live="polite">
+  <main id="app" class="mw-shell">
     <header class="mw-header">
       <div class="mw-brand">
         <img src="../../icons/icon-48.png" alt="" class="mw-logo" width="32" height="32" />
@@ -30,7 +30,7 @@
         <button type="button" id="grant-allow-btn" class="mw-btn mw-btn-primary">Allow access</button>
         <button type="button" id="grant-cancel-btn" class="mw-btn">Return to Monarch</button>
       </div>
-      <p id="grant-status" class="mw-status" hidden></p>
+      <p id="grant-status" class="mw-status" role="status" aria-live="polite" hidden></p>
     </section>
 
     <div id="launcher-body">
@@ -44,7 +44,7 @@
       <section class="mw-card" aria-label="Browser Access">
         <h2 class="mw-card-title">Browser Access</h2>
         <div id="permissions-list" class="mw-perm-list"></div>
-        <p id="launcher-status" class="mw-status" hidden></p>
+        <p id="launcher-status" class="mw-status" role="status" aria-live="polite" hidden></p>
       </section>
 
       <details class="mw-card mw-details" id="token-details">
@@ -61,7 +61,7 @@
           <button type="button" id="save-token-btn" class="mw-btn mw-btn-primary mw-btn-sm">Save</button>
           <button type="button" id="clear-token-btn" class="mw-btn mw-btn-sm" hidden>Clear</button>
         </div>
-        <p id="token-status" class="mw-status" hidden></p>
+        <p id="token-status" class="mw-status" role="status" aria-live="polite" hidden></p>
       </details>
     </div>
   </main>

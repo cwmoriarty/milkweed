@@ -1119,6 +1119,12 @@ export class TargetConnector extends BaseConnector {
 
     try {
       const hasPerm = await this.hasPermissions();
+      if (!hasPerm) {
+        const msg = "Target: browser access is not granted yet. Open Settings to allow access.";
+        this.lastFetchWarnings.push(msg);
+        onProgress?.(msg);
+        return [];
+      }
       const [cookieAuth, openTabs] = await Promise.all([
         this._inspectTargetAuthCookies(),
         this._queryTargetTabs(),

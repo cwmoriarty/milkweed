@@ -26,7 +26,7 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-retail-sync-page-style";
-  const STYLE_VERSION = "4";
+  const STYLE_VERSION = "5";
   const RECONCILED_ORDERS_KEY = "milkweed_reconciled_orders";
   const RETAIL_SYNC_BAR_ID = "milkweed-retail-sync-bar";
   const RETAIL_SYNC_ROW_ATTR = "data-milkweed-retail-row";
@@ -70,6 +70,7 @@
     hydrating: false,
     collapsed: false,
     scanning: false,
+    scanGen: 0,
     applying: false,
     undoing: false,
     logOpen: false,
@@ -1198,7 +1199,7 @@
         justify-content: center;
       }
 
-      @container (width < 600px) {
+      @container (width < 840px) {
         .mw-rs-table,
         .mw-rs-table tbody,
         .mw-rs-table tr,
@@ -1482,7 +1483,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function triggerLedgerDownload(blob, filename) {
@@ -1696,7 +1698,7 @@
 </head>
 <body>
   <div class="sheet">
-    <div class="actions"><button class="btn" onclick="window.print()">Print / Save PDF</button></div>
+    <div class="actions"><span class="muted">Press Cmd/Ctrl+P to print or save PDF</span></div>
     <header>
       <div><h1>Reconciliation Ledger</h1></div>
       <div class="colophon">Milkweed Ledger · milkweed.app</div>
@@ -1925,6 +1927,10 @@
     state.expandedDrawers.clear();
     state.renderedLimit = INITIAL_ROW_BATCH;
 
+    const warningSuffix =
+      Array.isArray(scanState.warnings) && scanState.warnings.length > 0
+        ? ` Warning: ${scanState.warnings[0]}${scanState.warnings.length > 1 ? ` (+${scanState.warnings.length - 1} more)` : ""}`
+        : "";
     if (exact.length > 0) {
       const c = scanState.counts || {};
       const parts = [];
@@ -1932,14 +1938,14 @@
       if (c.split) parts.push(`${c.split} split`);
       if (c.tip) parts.push(`${c.tip} tip`);
       if (c.refund) parts.push(`${c.refund} refund`);
-      state.statusText = `Matched ${exact.length} ${exact.length === 1 ? "order" : "orders"}${parts.length ? ` (${parts.join(", ")})` : ""}${near.length ? ` · ${near.length} near-match to review` : ""}.`;
-      state.statusIsAlert = false;
+      state.statusText = `Matched ${exact.length} ${exact.length === 1 ? "order" : "orders"}${parts.length ? ` (${parts.join(", ")})` : ""}${near.length ? ` · ${near.length} near-match to review` : ""}.${warningSuffix}`;
+      state.statusIsAlert = Boolean(warningSuffix);
     } else if (near.length > 0) {
-      state.statusText = `0 exact matches within tolerance across ${scanState.receiptCount || 0} receipts — review ${near.length} near-match ${near.length === 1 ? "candidate" : "candidates"} below.`;
-      state.statusIsAlert = false;
+      state.statusText = `0 exact matches within tolerance across ${scanState.receiptCount || 0} receipts — review ${near.length} near-match ${near.length === 1 ? "candidate" : "candidates"} below.${warningSuffix}`;
+      state.statusIsAlert = Boolean(warningSuffix);
     } else if (typeof scanState.receiptCount === "number") {
-      state.statusText = `Scanned ${scanState.receiptCount} receipts and ${scanState.untaggedTxCount || 0} untagged Monarch charges — 0 new matches.`;
-      state.statusIsAlert = false;
+      state.statusText = `Scanned ${scanState.receiptCount} receipts and ${scanState.untaggedTxCount || 0} untagged Monarch charges — 0 new matches.${warningSuffix}`;
+      state.statusIsAlert = Boolean(warningSuffix);
     }
   }
 
@@ -1997,7 +2003,9 @@
       try {
         const res = await sendRuntimeMessage({ type: "MONARCH_RS_GET_STATE" });
         if (!res || !res.ok) {
-          state.hydrated = true;
+          state.statusIsAlert = true;
+          state.statusText = res?.error || "Could not reach Milkweed background worker. Reload the extension and try again.";
+          renderAll();
           return;
         }
         state.hydrated = true;
@@ -2041,6 +2049,7 @@
     }
     state.collapsed = false;
     state.scanning = true;
+    const myScanGen = (state.scanGen += 1);
     state.statusIsAlert = false;
     state.recoveryAction = null;
     state.statusText = "Starting receipt scan across connected retailers…";
@@ -2057,6 +2066,7 @@
       forceRefresh: Boolean(forceRefresh),
     });
 
+    if (myScanGen !== state.scanGen) return;
     state.scanning = false;
     if (!res) {
       // Fallback if background bridge is unreachable
@@ -2097,6 +2107,7 @@
   }
 
   async function cancelInPageScan() {
+    state.scanGen += 1;
     await sendRuntimeMessage({ type: "MONARCH_RS_CANCEL_SCAN" });
     state.scanning = false;
     state.statusText = "Scan cancelled.";
@@ -2155,6 +2166,16 @@
       } else {
         m.syncState = "failed";
         m.syncError = outcome.error || "Update failed";
+        if (Array.isArray(outcome.splitAppliedTxIds)) {
+          m.splitAppliedTxIds = Array.from(
+            new Set([...(Array.isArray(m.splitAppliedTxIds) ? m.splitAppliedTxIds : []), ...outcome.splitAppliedTxIds])
+          );
+        }
+        if (Array.isArray(outcome.completedTxIds)) {
+          m.completedTxIds = Array.from(
+            new Set([...(Array.isArray(m.completedTxIds) ? m.completedTxIds : []), ...outcome.completedTxIds])
+          );
+        }
       }
     }
 
@@ -2261,7 +2282,9 @@
       const hit = (m.transactions || []).some((t) => revertedSet.has(String(t?.id || "")));
       if (hit) {
         m.syncState = null;
-        m.checked = m.tier !== "Near Match";
+        m.checked =
+          m.tier !== "Near Match" &&
+          !(m.tier === "Direct Match" && Number(m.delta || 0) >= 0.02);
       }
     }
 
@@ -2569,6 +2592,7 @@
     applyThemeVars(bar, dark);
     lastMountedThemeDark = dark;
 
+    const prevTableScrollTop = bar.querySelector?.(".mw-rs-table-wrapper")?.scrollTop || 0;
     const activeEl = document.activeElement;
     const focusRestoreId = activeEl && bar.contains?.(activeEl) && activeEl.id ? activeEl.id : null;
     const focusRestoreKey =
@@ -2633,10 +2657,17 @@
 
     for (const r of state.retailers) {
       const shortLabel = SHORT_STORE_NAMES[r.id] || r.displayName || r.id;
-      const openHref = !r.authenticated ? safeHttpUrl(r.signinUrl) : "";
-      const pill = document.createElement(openHref ? "a" : "span");
+      const needsPerm = Boolean(r.needsPermission);
+      const openHref = !needsPerm && !r.authenticated ? safeHttpUrl(r.signinUrl) : "";
+      const pill = document.createElement(needsPerm ? "button" : openHref ? "a" : "span");
       pill.className = "mw-rs-store-pill";
-      if (openHref) {
+      if (needsPerm) {
+        pill.type = "button";
+        pill.title = `${shortLabel}: browser access needed — click to allow`;
+        pill.addEventListener("click", () => {
+          sendRuntimeMessage({ type: "OPEN_PERMISSIONS_HELPER", grant: r.id });
+        });
+      } else if (openHref) {
         pill.setAttribute("href", openHref);
         pill.setAttribute("target", "_blank");
         pill.setAttribute("rel", "noopener noreferrer");
@@ -2653,7 +2684,12 @@
       nameNode.textContent = shortLabel;
       pill.append(dot, nameNode);
 
-      if (!r.authenticated && openHref) {
+      if (needsPerm) {
+        const permSpan = document.createElement("span");
+        permSpan.className = "mw-rs-store-count";
+        permSpan.textContent = "Allow access ↗";
+        pill.appendChild(permSpan);
+      } else if (!r.authenticated && openHref) {
         const sign = document.createElement("span");
         sign.className = "mw-rs-store-count";
         sign.textContent = "Sign in ↗";
@@ -2954,9 +2990,6 @@
 
       const logHead = document.createElement("div");
       logHead.className = "mw-rs-log-head";
-      logHead.setAttribute("role", "toolbar");
-      logHead.setAttribute("focusgroup", "toolbar wrap");
-      logHead.setAttribute("aria-label", "Scan output controls");
 
       const meta = document.createElement("div");
       meta.className = "mw-rs-log-meta";
@@ -3018,7 +3051,13 @@
       statusSpan.setAttribute("role", "status");
 
       actionsWrap.append(copyBtn, copyAllBtn, statusSpan);
-      controls.append(logSearch, chipGroup, actionsWrap);
+      const logToolbar = document.createElement("div");
+      logToolbar.setAttribute("role", "toolbar");
+      logToolbar.setAttribute("focusgroup", "toolbar wrap");
+      logToolbar.setAttribute("aria-label", "Scan output controls");
+      logToolbar.style.cssText = "display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;";
+      logToolbar.append(chipGroup, actionsWrap);
+      controls.append(logSearch, logToolbar);
       logHead.append(meta, controls);
 
       const pre = document.createElement("pre");
@@ -3078,13 +3117,11 @@
           state.logFilter = b.dataset.logFilter || "all";
           for (const other of chipBtns) other.setAttribute("aria-pressed", String(other === b));
           updateLogView();
-      liveUpdateLogView = updateLogView;
         });
       }
       logSearch.addEventListener("input", () => {
         state.logQuery = logSearch.value || "";
         updateLogView();
-      liveUpdateLogView = updateLogView;
       });
       logSearch.addEventListener("keydown", (e) => {
         if (e.key === "Escape" && logSearch.value) {
@@ -3092,7 +3129,6 @@
           logSearch.value = "";
           state.logQuery = "";
           updateLogView();
-      liveUpdateLogView = updateLogView;
         }
       });
       copyBtn.addEventListener("click", () => writeClipboard(copyBtn, computeVisibleLog().join("\n"), "Copy text"));
@@ -3133,6 +3169,7 @@
 
       const filterInput = document.createElement("input");
       filterInput.type = "search";
+      filterInput.id = "mw-rs-filter-input";
       filterInput.className = "mw-rs-filter-input";
       filterInput.placeholder = "Filter matches by merchant, item, amount, or order #";
       filterInput.setAttribute("aria-label", "Filter receipt matches");
@@ -3917,11 +3954,19 @@
           ignoreBtn.className = "mw-rs-btn mw-rs-btn-xs";
           ignoreBtn.textContent = "Ignore";
           ignoreBtn.addEventListener("click", async () => {
-            await sendRuntimeMessage({
+            ignoreBtn.disabled = true;
+            const res = await sendRuntimeMessage({
               type: "MONARCH_RS_IGNORE_CHARGE",
               transactionId: ch.id,
               label: `${formatMoney(amtVal)} · ${ch.merchant || "Retail"}`,
             });
+            ignoreBtn.disabled = false;
+            if (res && res.ok === false) {
+              state.statusIsAlert = true;
+              state.statusText = res.error || "Could not ignore charge.";
+              renderAll();
+              return;
+            }
             state.orphanCharges = state.orphanCharges.filter((c) => String(c.id) !== String(ch.id));
             renderWorkspaceBar(domReconciledRows, domUnmatchedRows);
           });
@@ -3962,6 +4007,10 @@
 
     replaceChildrenCompat(bar, children);
     barRefs = { bar, subSpan, msgSpan: liveMsgSpan, updateLogView: liveUpdateLogView };
+    if (prevTableScrollTop > 0) {
+      const nextWrap = bar.querySelector?.(".mw-rs-table-wrapper");
+      if (nextWrap) nextWrap.scrollTop = prevTableScrollTop;
+    }
     if (focusRestoreId) {
       document.getElementById(focusRestoreId)?.focus?.({ preventScroll: true });
     } else if (focusRestoreKey) {

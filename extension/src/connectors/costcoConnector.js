@@ -318,7 +318,7 @@ export class CostcoConnector extends BaseConnector {
     const browserAPI = globalThis.browser || globalThis.chrome;
     if (!browserAPI?.permissions?.contains) return true;
     try {
-      const origins = ["https://www.costco.com/*"];
+      const origins = this.requiredOrigins;
       if (globalThis.browser?.permissions?.contains) {
         return Boolean(await globalThis.browser.permissions.contains({ origins }));
       }

@@ -18,7 +18,7 @@
   const browserAPI = globalThis.browser || globalThis.chrome;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "milkweed-monarch-enhancements-style";
-  const STYLE_VERSION = "16";
+  const STYLE_VERSION = "17";
   const KILL_GOLDI_DIRECT_KEY = "milkweed_kill_goldi";
   const RECONCILED_ORDERS_KEY = "milkweed_reconciled_orders";
   const ACCOUNTS_AVG_ATTR = "data-milkweed-accounts-avg";
@@ -660,8 +660,6 @@
         }
         if (
           (changes?.enabled_connectors !== undefined ||
-            changes?.ignored_tx_ids !== undefined ||
-            changes?.retailer_account_emails !== undefined ||
             changes?.retailer_last_scan_counts !== undefined ||
             changes?.milkweed_permissions_updated_at !== undefined) &&
           isOnMilkweedConfigRoute()
@@ -1802,14 +1800,15 @@
         if (resp.status === 429) {
           const retryRaw = resp.headers?.get?.("retry-after");
           const retryAfterSec = Number(retryRaw);
-          let pauseMs = 2400;
+          let cooldownMs = 2400;
           if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
-            pauseMs = Math.min(retryAfterSec * 1000, 10_000);
+            cooldownMs = Math.min(retryAfterSec * 1000, 60_000);
           } else if (retryRaw) {
             const dt = Date.parse(String(retryRaw));
-            if (!Number.isNaN(dt) && dt > Date.now()) pauseMs = Math.min(dt - Date.now(), 10_000);
+            if (!Number.isNaN(dt) && dt > Date.now()) cooldownMs = Math.min(dt - Date.now(), 60_000);
           }
-          recordSharedCooldownMs(pauseMs);
+          const pauseMs = Math.min(cooldownMs, 10_000);
+          recordSharedCooldownMs(cooldownMs);
           if (attempt < backoffs.length - 1) {
             await new Promise((r) => setTimeout(r, pauseMs));
             continue;
@@ -2980,17 +2979,10 @@
       #${CONFIG_PAGE_ID} .mw-cfg-ext-link:hover {
         text-decoration: underline;
       }
-      #${CONFIG_PAGE_ID} .mw-cfg-logout-link::after {
-        content: " · Sign out ↗";
-        opacity: 0;
-        font-size: 11px;
+      #${CONFIG_PAGE_ID} .mw-cfg-logout-link {
+        font-size: 12px;
         font-weight: 500;
-        color: var(--mw-cfg-muted, #a1a19d);
-        transition: opacity 120ms ease;
-      }
-      #${CONFIG_PAGE_ID} .mw-cfg-logout-link:hover::after,
-      #${CONFIG_PAGE_ID} .mw-cfg-logout-link:focus-visible::after {
-        opacity: 1;
+        white-space: nowrap;
       }
       @media (prefers-reduced-motion: reduce) {
         #${CONFIG_PAGE_ID} *, #${CONFIG_PAGE_ID} *::before, #${CONFIG_PAGE_ID} *::after,
@@ -3059,7 +3051,7 @@
         color: var(--mw-cfg-accent-text, #74c69d);
       }
       #${CONFIG_PAGE_ID} .mw-cfg-token-status.is-err {
-        color: #f87171;
+        color: var(--mw-cfg-err, #f87171);
       }
       #${CONFIG_PAGE_ID} :is(button, select, input, summary, a):focus-visible {
         outline: 2px solid var(--mw-cfg-accent, #74c69d);
@@ -3469,6 +3461,10 @@
       } catch (_) {
         dlg.removeAttribute("open");
       }
+    }
+    if (widget.expandedResizeObserver) {
+      widget.expandedResizeObserver.disconnect();
+      widget.expandedResizeObserver = null;
     }
     widget.isExpanded = false;
     const cardExpandBtn = document
@@ -4120,7 +4116,11 @@
     });
 
     dialog.addEventListener("close", () => {
-      widget.isExpanded = false;
+      if (widget.expandedResizeObserver) {
+      widget.expandedResizeObserver.disconnect();
+      widget.expandedResizeObserver = null;
+    }
+    widget.isExpanded = false;
       if (widget.openMenuHost === dialog) {
         closeMenus();
       }
@@ -6497,6 +6497,7 @@
       const res = await sendBackgroundBridgeMessage({
         type: "MONARCH_RS_GET_STATE",
         checkRetailers: true,
+        forceRetailerCheck: Boolean(forceLiveCheck),
         includeTags: true,
       });
       configPageState.hydrated = true;
@@ -6696,6 +6697,7 @@
     page.style.setProperty("--mw-cfg-input-bg", palette.dark ? "#151412" : "#efe9df");
     page.style.setProperty("--mw-cfg-text", palette.dark ? "#efe9de" : "#1f1b16");
     page.style.setProperty("--mw-cfg-muted", palette.dark ? "#a69e92" : "#5e554a");
+    page.style.setProperty("--mw-cfg-err", palette.dark ? "#f87171" : "#b91c1c");
     page.style.setProperty(
       "--mw-cfg-switch-off",
       palette.dark ? "rgba(239, 233, 222, 0.24)" : "rgba(31, 27, 22, 0.22)"
@@ -6774,7 +6776,7 @@
     const retailSyncBtn = document.createElement("button");
     retailSyncBtn.type = "button";
     retailSyncBtn.className = "mw-cfg-btn mw-cfg-btn-primary";
-    retailSyncBtn.textContent = "Open Retail Sync →";
+    retailSyncBtn.textContent = "Open Reconcile →";
     retailSyncBtn.addEventListener("click", () => {
       navigateSpa("/transactions/retail-sync");
     });
@@ -6782,6 +6784,20 @@
     headActions.append(retailSyncBtn);
     header.append(titleGroup, headActions);
     sections.push(header);
+
+    if (configPageState.monarchRateLimited) {
+      const rateNotice = document.createElement("div");
+      rateNotice.className = "mw-cfg-notice";
+      rateNotice.setAttribute("role", "status");
+      rateNotice.textContent = "Monarch is rate-limiting requests. Try again in a moment.";
+      sections.push(rateNotice);
+    } else if (configPageState.hydrated && !configPageState.monarchConnected) {
+      const connNotice = document.createElement("div");
+      connNotice.className = "mw-cfg-notice";
+      connNotice.setAttribute("role", "status");
+      connNotice.textContent = "Monarch session unavailable. Sign in to Monarch or paste a manual API token below.";
+      sections.push(connNotice);
+    }
 
     const makeSwitch = ({ id, key, checked, labelId, ariaLabel, onToggle }) => {
       const sw = document.createElement("button");
@@ -6960,6 +6976,14 @@
         right.appendChild(meta);
       } else if (live?.authenticated) {
         const accountLabel = friendlyIdentity || "Connected";
+        const metaAcct = document.createElement("span");
+        metaAcct.className = "mw-cfg-meta";
+        metaAcct.textContent = accountLabel;
+        right.appendChild(metaAcct);
+        const metaCount = document.createElement("span");
+        metaCount.className = "mw-cfg-meta";
+        metaCount.textContent = `${txCount} ${txCount === 1 ? "transaction" : "transactions"}`;
+        right.appendChild(metaCount);
         const logoutHref = toSafeHttpHref(live?.logoutUrl || conn.logoutUrl || DEFAULT_CONNECTOR_LOGOUT_URLS[conn.id]);
         if (logoutHref) {
           const outA = document.createElement("a");
@@ -6968,19 +6992,22 @@
           outA.setAttribute("target", "_blank");
           outA.setAttribute("rel", "noopener noreferrer");
           outA.setAttribute("aria-label", `Sign out of ${conn.displayName} (${accountLabel})`);
-          outA.title = `Sign out of ${conn.displayName}`;
-          outA.textContent = accountLabel;
+          outA.textContent = "Sign out ↗";
           right.appendChild(outA);
-        } else {
-          const metaAcct = document.createElement("span");
-          metaAcct.className = "mw-cfg-meta";
-          metaAcct.textContent = accountLabel;
-          right.appendChild(metaAcct);
         }
-        const metaCount = document.createElement("span");
-        metaCount.className = "mw-cfg-meta";
-        metaCount.textContent = `${txCount} ${txCount === 1 ? "transaction" : "transactions"}`;
-        right.appendChild(metaCount);
+      } else if (live?.needsPermission) {
+        const grantRowBtn = document.createElement("button");
+        grantRowBtn.type = "button";
+        grantRowBtn.className = "mw-cfg-btn mw-cfg-btn-primary mw-cfg-btn-xs";
+        grantRowBtn.textContent = "Allow access ↗";
+        grantRowBtn.setAttribute("aria-label", `Allow browser access for ${conn.displayName}`);
+        grantRowBtn.addEventListener("click", () => {
+          sendBackgroundBridgeMessage({
+            type: "OPEN_PERMISSIONS_HELPER",
+            grant: conn.id,
+          });
+        });
+        right.appendChild(grantRowBtn);
       } else {
         const meta = document.createElement("span");
         meta.className = "mw-cfg-meta";
@@ -7284,6 +7311,9 @@
         }, 1600);
       } catch (_) {
         copyDiagBtn.textContent = "Clipboard unavailable";
+        setTimeout(() => {
+          if (copyDiagBtn.isConnected) copyDiagBtn.textContent = "Copy debug info";
+        }, 2000);
       }
     });
 
@@ -7313,6 +7343,12 @@
     saveTokenBtn.id = "mw-cfg-save-token";
     saveTokenBtn.className = "mw-cfg-btn mw-cfg-btn-primary mw-cfg-btn-xs";
     saveTokenBtn.textContent = "Save";
+    tokenInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !saveTokenBtn.disabled) {
+        event.preventDefault();
+        saveTokenBtn.click();
+      }
+    });
     saveTokenBtn.addEventListener("click", async () => {
       const val = String(tokenInput.value || "").trim();
       if (!val) return;
@@ -7361,6 +7397,8 @@
     if (configPageState.manualTokenStatus) {
       const tokenStatusEl = document.createElement("div");
       tokenStatusEl.className = `mw-cfg-token-status${configPageState.manualTokenError ? " is-err" : ""}`;
+      tokenStatusEl.setAttribute("role", "status");
+      tokenStatusEl.setAttribute("aria-live", "polite");
       tokenStatusEl.textContent = configPageState.manualTokenStatus;
       tokenDetails.appendChild(tokenStatusEl);
     }
@@ -7381,6 +7419,9 @@
     }
   }
 
+  const MILKWEED_TITLES = new Set(["Milkweed | Monarch", "Map | Monarch"]);
+  const SAVED_TITLE_ATTR = "data-milkweed-saved-title";
+
   function teardownMilkweedConfigPage() {
     document.documentElement?.removeAttribute?.("data-milkweed-config-route");
     document.querySelectorAll?.(`[${HIDDEN_REFERRALS_PANE_ATTR}="1"]`)?.forEach((el) => {
@@ -7392,9 +7433,14 @@
       configPageState.hydrated = false;
       configPageState.permissionNeededFor = null;
     }
-    if (configPageState.savedDocTitle && typeof document.title === "string") {
-      if (document.title === "Milkweed | Monarch") {
-        document.title = configPageState.savedDocTitle;
+    const savedTitle = document.documentElement?.getAttribute?.(SAVED_TITLE_ATTR) || configPageState.savedDocTitle;
+    if (savedTitle && typeof document.title === "string") {
+      if (MILKWEED_TITLES.has(document.title)) {
+        document.title = savedTitle;
+      }
+      if (!document.documentElement?.getAttribute?.("data-milkweed-map-route") &&
+          !document.documentElement?.getAttribute?.("data-milkweed-hub-route")) {
+        document.documentElement?.removeAttribute?.(SAVED_TITLE_ATTR);
       }
       configPageState.savedDocTitle = "";
     }
@@ -7410,10 +7456,12 @@
     document.documentElement?.setAttribute?.("data-milkweed-config-route", "1");
 
     if (typeof document.title === "string" && document.title !== "Milkweed | Monarch") {
-      if (document.title !== "Map | Monarch") {
+      if (!MILKWEED_TITLES.has(document.title)) {
         configPageState.savedDocTitle = document.title;
-      } else if (!configPageState.savedDocTitle) {
+        document.documentElement?.setAttribute?.(SAVED_TITLE_ATTR, document.title);
+      } else if (!document.documentElement?.getAttribute?.(SAVED_TITLE_ATTR)) {
         configPageState.savedDocTitle = "Monarch";
+        document.documentElement?.setAttribute?.(SAVED_TITLE_ATTR, "Monarch");
       }
       document.title = "Milkweed | Monarch";
     }
@@ -7428,16 +7476,21 @@
       }
     });
 
-    // Hide Monarch's native "Invite a friend, get $30" referral pane children while on the config route
-    for (const child of hostPane.children || []) {
-      if (!child || child.id === CONFIG_PAGE_ID || isInsideMilkweedUi(child)) continue;
-      if (child.getAttribute?.(HIDDEN_REFERRALS_PANE_ATTR) !== "1") {
-        child.setAttribute(HIDDEN_REFERRALS_PANE_ATTR, "1");
+    // Never hide top-level body/#root children if Monarch's settings pane hasn't mounted yet
+    const isUnsafeRootHost =
+      hostPane === document.body || String(hostPane.id || "") === "root";
+    if (!isUnsafeRootHost) {
+      // Hide Monarch's native "Invite a friend, get $30" referral pane children while on the config route
+      for (const child of hostPane.children || []) {
+        if (!child || child.id === CONFIG_PAGE_ID || isInsideMilkweedUi(child)) continue;
+        if (child.getAttribute?.(HIDDEN_REFERRALS_PANE_ATTR) !== "1") {
+          child.setAttribute(HIDDEN_REFERRALS_PANE_ATTR, "1");
+        }
+        child.querySelectorAll?.(`[${INVITE_REPLACEMENT_ATTR}="1"]`)?.forEach((el) => el.remove?.());
+        child.querySelectorAll?.(`[${HIDDEN_INVITE_ATTR}="1"]`)?.forEach((el) =>
+          el.removeAttribute?.(HIDDEN_INVITE_ATTR)
+        );
       }
-      child.querySelectorAll?.(`[${INVITE_REPLACEMENT_ATTR}="1"]`)?.forEach((el) => el.remove?.());
-      child.querySelectorAll?.(`[${HIDDEN_INVITE_ATTR}="1"]`)?.forEach((el) =>
-        el.removeAttribute?.(HIDDEN_INVITE_ATTR)
-      );
     }
 
     let page = document.getElementById(CONFIG_PAGE_ID);

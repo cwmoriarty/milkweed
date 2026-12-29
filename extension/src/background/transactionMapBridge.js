@@ -13,14 +13,23 @@ import { classifyMonarchError } from "../utils/monarchRecovery.js";
 import { logDiag, isAbortError } from "../utils/diag.js";
 import { resolveTransactionLocations, searchLocalGazetteer } from "../engine/locationResolver.js";
 import { normalizeAnalyticsTransactions } from "../engine/vendorAnalytics.js";
+import {
+  MAP_TILE_CACHE_TTL_MS,
+  getScanCacheEntry,
+  setScanCacheEntry,
+  listScanCacheEntriesByPrefix,
+} from "../utils/scanCache.js";
 
 const GEOCODE_CACHE_KEY = "milkweed_geocode_cache_v1";
 const LOCATION_OVERRIDES_KEY = "milkweed_merchant_location_overrides_v1";
+const NOMINATIM_COOLDOWN_KEY = "nominatim_rate_limit_until";
 const GEOCODE_CACHE_MAX = 1500;
+const OVERRIDES_CACHE_MAX = 2000;
 const NEGATIVE_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const POSITIVE_GEOCODE_TTL_MS = 180 * 24 * 60 * 60 * 1000;
 const TX_RANGE_CACHE_TTL_MS = 10 * 60 * 1000;
 const TX_RANGE_CACHE_MAX = 6;
-const TILE_CACHE_MAX = 260;
+const TILE_CACHE_MAX = 180;
 const DEFAULT_NOMINATIM_INTERVAL_MS = 1100;
 
 export const MAP_GEOCODE_ORIGINS = Object.freeze(["https://nominatim.openstreetmap.org/*"]);
@@ -35,6 +44,9 @@ const inFlightTiles = new Map();
 const mapClientPool = new Map();
 let activeGeocodeAbort = null;
 let lastNominatimRequestAt = 0;
+let tileBackoffUntil = 0;
+let tileConsecutiveErrors = 0;
+let nominatimConsecutiveErrors = 0;
 
 function formatLocalIsoDate(date) {
   const y = date.getFullYear();
@@ -137,6 +149,7 @@ async function readGeocodeCache(browserAPI) {
     for (const [k, v] of Object.entries(raw)) {
       if (!v || typeof v !== "object") continue;
       if (v.notFound && v.ts && now - Number(v.ts) > NEGATIVE_CACHE_TTL_MS) continue;
+      if (v.found && v.ts && now - Number(v.ts) > POSITIVE_GEOCODE_TTL_MS) continue;
       clean[k] = v;
     }
     return clean;
@@ -294,6 +307,28 @@ async function getAuthenticatedMonarchClient(browserAPI, storedToken = null, pre
 async function fetchTransactionsRangeDeduplicated({ browserAPI, startDate, endDate, maxTransactions, senderTabId, forceRefresh }) {
   const cached = !forceRefresh ? getCachedTransactionsRange(startDate, endDate, maxTransactions) : null;
   if (cached) return cached;
+  const idbRangeKey = `monarch:range:${startDate}:${endDate}:${maxTransactions}`;
+  if (!forceRefresh) {
+    const exactIdb = await getScanCacheEntry(idbRangeKey, { maxAgeMs: TX_RANGE_CACHE_TTL_MS });
+    if (exactIdb?.data && Array.isArray(exactIdb.data.rows)) {
+      setCachedTransactionsRange(startDate, endDate, maxTransactions, exactIdb.data.rows, exactIdb.data.truncated);
+      return exactIdb.data;
+    }
+    const idbCandidates = await listScanCacheEntriesByPrefix("monarch:range:", { maxAgeMs: TX_RANGE_CACHE_TTL_MS });
+    for (const { data: entry } of idbCandidates) {
+      if (!entry || entry.truncated || !Array.isArray(entry.rows) || !entry.startDate || !entry.endDate) continue;
+      if (entry.startDate <= startDate && entry.endDate >= endDate) {
+        const filtered = entry.rows.filter((r) => {
+          const d = String(r?.date || "").slice(0, 10);
+          return d >= startDate && d <= endDate;
+        });
+        const sliced = filtered.length > maxTransactions ? filtered.slice(0, maxTransactions) : filtered;
+        const result = { rows: sliced, truncated: filtered.length > maxTransactions };
+        setCachedTransactionsRange(startDate, endDate, maxTransactions, result.rows, result.truncated);
+        return result;
+      }
+    }
+  }
   const inflightKey = `${startDate}:${endDate}:${maxTransactions}`;
   if (!forceRefresh && inFlightTxRanges.has(inflightKey)) {
     return inFlightTxRanges.get(inflightKey);
@@ -304,6 +339,7 @@ async function fetchTransactionsRangeDeduplicated({ browserAPI, startDate, endDa
     const rows = Array.isArray(fetched?.rows) ? fetched.rows : [];
     const truncated = Boolean(fetched?.truncated);
     setCachedTransactionsRange(startDate, endDate, maxTransactions, rows, truncated);
+    await setScanCacheEntry(idbRangeKey, { startDate, endDate, maxTransactions, rows, truncated }).catch(() => {});
     return { rows, truncated };
   })();
   inFlightTxRanges.set(inflightKey, p);
@@ -476,10 +512,19 @@ export async function handleMonarchMapMessage(message, deps = {}) {
 
     const canonicalProv = reqProvider === "esri" ? "esri-street" : reqProvider;
     const tileKey = `v4:${canonicalProv}:${z}/${x}/${y}`;
+    const idbTileKey = `tile:${tileKey}`;
     if (tileLruCache.has(tileKey)) {
       const cachedRec = tileLruCache.get(tileKey);
       setTileLru(tileKey, cachedRec);
       return { ok: true, dataUrl: cachedRec.dataUrl, cached: true, provider: cachedRec.provider };
+    }
+    const idbTile = await getScanCacheEntry(idbTileKey, { maxAgeMs: MAP_TILE_CACHE_TTL_MS });
+    if (idbTile?.data?.dataUrl) {
+      setTileLru(tileKey, idbTile.data);
+      return { ok: true, dataUrl: idbTile.data.dataUrl, cached: true, provider: idbTile.data.provider };
+    }
+    if (Date.now() < tileBackoffUntil) {
+      return { ok: false, rateLimited: true, error: "Map tile server cooling down" };
     }
 
     const esriService =
@@ -499,12 +544,19 @@ export async function handleMonarchMapMessage(message, deps = {}) {
         try {
           const resp = await fetchFn(url, { method: "GET", signal: ctrl.signal });
           if (resp?.ok) {
+            tileConsecutiveErrors = 0;
             const buf = await resp.arrayBuffer();
             if (buf && buf.byteLength >= 64) {
               const rawCt = String(resp.headers?.get?.("content-type") || "").split(";")[0].trim().toLowerCase();
               const mime = rawCt.startsWith("image/") ? rawCt : "image/png";
               return `data:${mime};base64,${arrayBufferToBase64(buf)}`;
             }
+          } else if (resp?.status === 429 || resp?.status === 403 || resp?.status === 503) {
+            tileConsecutiveErrors += 1;
+            const retrySec = Number.parseFloat(resp.headers?.get?.("retry-after") || "0");
+            const expMs = Math.min(5 * 60_000, 15_000 * Math.pow(2, tileConsecutiveErrors - 1));
+            const jitterMs = Math.floor(Math.random() * 5000);
+            tileBackoffUntil = Date.now() + Math.max(retrySec > 0 ? retrySec * 1000 : 0, expMs + jitterMs);
           }
         } catch (e) {
           logDiag("transactionMapBridge.fetchTile", e);
@@ -521,6 +573,11 @@ export async function handleMonarchMapMessage(message, deps = {}) {
       }
     };
 
+    const saveTile = (key, rec) => {
+      setTileLru(key, rec);
+      setScanCacheEntry(`tile:${key}`, rec).catch(() => {});
+    };
+
     if (reqProvider === "osm") {
       const hasOsmPerm = await hasOriginsPermission(browserAPI, MAP_TILE_ORIGINS);
       if (!hasOsmPerm) {
@@ -528,20 +585,20 @@ export async function handleMonarchMapMessage(message, deps = {}) {
         if (!hasEsriPerm) return { ok: false, needsPermission: true };
         const fallbackDataUrl = await fetchTileDataUrl(buildTileUrl("esri"));
         if (fallbackDataUrl) {
-          setTileLru(`v4:esri-street:${z}/${x}/${y}`, { dataUrl: fallbackDataUrl, provider: "esri" });
+          saveTile(`v4:esri-street:${z}/${x}/${y}`, { dataUrl: fallbackDataUrl, provider: "esri" });
           return { ok: true, dataUrl: fallbackDataUrl, provider: "esri" };
         }
         return { ok: false, error: "Tile unavailable" };
       }
       const osmDataUrl = await fetchTileDataUrl(buildTileUrl("osm"));
       if (osmDataUrl) {
-        setTileLru(tileKey, { dataUrl: osmDataUrl, provider: "osm" });
+        saveTile(tileKey, { dataUrl: osmDataUrl, provider: "osm" });
         return { ok: true, dataUrl: osmDataUrl, provider: "osm" };
       }
-      if (await hasOriginsPermission(browserAPI, MAP_ESRI_TILE_ORIGINS)) {
+      if (Date.now() >= tileBackoffUntil && await hasOriginsPermission(browserAPI, MAP_ESRI_TILE_ORIGINS)) {
         const esriFallbackUrl = await fetchTileDataUrl(buildTileUrl("esri"));
         if (esriFallbackUrl) {
-          setTileLru(`v4:esri-street:${z}/${x}/${y}`, { dataUrl: esriFallbackUrl, provider: "esri" });
+          saveTile(`v4:esri-street:${z}/${x}/${y}`, { dataUrl: esriFallbackUrl, provider: "esri" });
           return { ok: true, dataUrl: esriFallbackUrl, provider: "esri" };
         }
       }
@@ -554,7 +611,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
     }
     const esriDataUrl = await fetchTileDataUrl(buildTileUrl(reqProvider));
     if (esriDataUrl) {
-      setTileLru(tileKey, { dataUrl: esriDataUrl, provider: reqProvider });
+      saveTile(tileKey, { dataUrl: esriDataUrl, provider: reqProvider });
       return { ok: true, dataUrl: esriDataUrl, provider: reqProvider };
     }
     return { ok: false, error: "Tile unavailable" };
@@ -581,10 +638,33 @@ export async function handleMonarchMapMessage(message, deps = {}) {
     const controller = new AbortController();
     activeGeocodeAbort = controller;
 
+    const storedCooldown = await browserAPI?.storage?.local?.get?.(NOMINATIM_COOLDOWN_KEY).catch(() => ({}));
+    const cooldownUntil = Math.max(lastNominatimRequestAt, Number(storedCooldown?.[NOMINATIM_COOLDOWN_KEY] || 0));
+    if (cooldownUntil > Date.now() + 2000) {
+      return {
+        ok: false,
+        rateLimited: true,
+        error: "OpenStreetMap rate limit active; try again shortly.",
+        resolved: {},
+        completed: 0,
+        total: items.length,
+      };
+    }
+
     const cacheObj = await readGeocodeCache(browserAPI);
     const resolvedOut = {};
     let completed = 0;
-    let dirtyCacheWrites = 0;
+    let dirtyCache = false;
+
+    const recordNominatimCooldown = async (retryAfterHeader) => {
+      nominatimConsecutiveErrors += 1;
+      const retrySec = Number.parseFloat(retryAfterHeader || "0");
+      const expMs = Math.min(10 * 60_000, 15_000 * Math.pow(2, nominatimConsecutiveErrors - 1));
+      const jitterMs = Math.floor(Math.random() * 4000);
+      const until = Date.now() + Math.max(retrySec > 0 ? retrySec * 1000 : 0, expMs + jitterMs);
+      lastNominatimRequestAt = until;
+      await browserAPI?.storage?.local?.set?.({ [NOMINATIM_COOLDOWN_KEY]: until }).catch(() => {});
+    };
 
     try {
       for (const item of items) {
@@ -627,6 +707,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
               minIntervalMs,
               fetchFn,
             });
+            nominatimConsecutiveErrors = 0;
             if (rows.length > 0) {
               const hit = rows[0];
               const lat = Number.parseFloat(hit.lat);
@@ -646,13 +727,14 @@ export async function handleMonarchMapMessage(message, deps = {}) {
           } catch (e) {
             if (isAbortError(e)) throw e;
             logDiag("transactionMapBridge.geocodeItem", e);
-            if (e?.status === 429) {
-              const retrySec = Number.parseFloat(e?.retryAfter || "10");
-              lastNominatimRequestAt = Date.now() + (Number.isFinite(retrySec) && retrySec > 0 ? retrySec * 1000 : 10_000);
+            if (e?.status === 429 || e?.status === 403 || e?.status === 503) {
+              await recordNominatimCooldown(e?.retryAfter);
               return {
                 ok: false,
                 rateLimited: true,
-                error: "OpenStreetMap rate limit reached; try again shortly.",
+                error: e?.status === 403
+                  ? "OpenStreetMap temporarily blocked requests; try again later."
+                  : "OpenStreetMap rate limit reached; try again shortly.",
                 resolved: resolvedOut,
                 completed,
                 total: items.length,
@@ -669,11 +751,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
           cacheObj[key] = entry;
           resolvedOut[key] = entry;
           completed += 1;
-          dirtyCacheWrites += 1;
-          if (dirtyCacheWrites >= 4) {
-            await writeGeocodeCache(browserAPI, cacheObj);
-            dirtyCacheWrites = 0;
-          }
+          dirtyCache = true;
           if (senderTabId && browserAPI?.tabs?.sendMessage) {
             browserAPI.tabs
               .sendMessage(senderTabId, {
@@ -701,7 +779,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
       logDiag("transactionMapBridge.geocodeBatch", e);
       return { ok: false, error: e?.message || "Geocode failed", resolved: resolvedOut, completed, total: items.length };
     } finally {
-      if (dirtyCacheWrites > 0) {
+      if (dirtyCache) {
         await writeGeocodeCache(browserAPI, cacheObj);
       }
       if (activeGeocodeAbort === controller) activeGeocodeAbort = null;
@@ -717,6 +795,10 @@ export async function handleMonarchMapMessage(message, deps = {}) {
     if (!hasGeoPerm) {
       return { ok: true, results: localHits, usedExternal: false };
     }
+    const storedCooldown = await browserAPI?.storage?.local?.get?.(NOMINATIM_COOLDOWN_KEY).catch(() => ({}));
+    if (Math.max(lastNominatimRequestAt, Number(storedCooldown?.[NOMINATIM_COOLDOWN_KEY] || 0)) > Date.now() + 2000) {
+      return { ok: true, results: localHits, usedExternal: false, rateLimited: true };
+    }
 
     try {
       const osmRows = await queryNominatimSingle(query, {
@@ -727,6 +809,7 @@ export async function handleMonarchMapMessage(message, deps = {}) {
         minIntervalMs,
         fetchFn,
       });
+      nominatimConsecutiveErrors = 0;
       const osmHits = osmRows
         .map((hit) => ({
           label: formatNominatimLabel(hit, query),
@@ -746,6 +829,13 @@ export async function handleMonarchMapMessage(message, deps = {}) {
       return { ok: true, results: merged.slice(0, 6), usedExternal: true };
     } catch (e) {
       logDiag("transactionMapBridge.searchPlace", e);
+      if (e?.status === 429 || e?.status === 403 || e?.status === 503) {
+        const retrySec = Number.parseFloat(e?.retryAfter || "0");
+        const until = Date.now() + Math.max(retrySec > 0 ? retrySec * 1000 : 0, 30_000);
+        lastNominatimRequestAt = until;
+        await browserAPI?.storage?.local?.set?.({ [NOMINATIM_COOLDOWN_KEY]: until }).catch(() => {});
+        return { ok: true, results: localHits, usedExternal: false, rateLimited: true };
+      }
       return { ok: true, results: localHits, usedExternal: false };
     }
   }
@@ -771,6 +861,18 @@ export async function handleMonarchMapMessage(message, deps = {}) {
         label: String(message?.label || `${lat.toFixed(4)}, ${lng.toFixed(4)}`).slice(0, 120),
         updatedAt: Date.now(),
       };
+      const keys = Object.keys(overrides);
+      if (keys.length > OVERRIDES_CACHE_MAX) {
+        const sorted = keys.sort((a, b) => {
+          const aTx = a.startsWith("tx:") ? 0 : 1;
+          const bTx = b.startsWith("tx:") ? 0 : 1;
+          if (aTx !== bTx) return aTx - bTx;
+          return Number(overrides[a]?.updatedAt || 0) - Number(overrides[b]?.updatedAt || 0);
+        });
+        for (const dropKey of sorted.slice(0, keys.length - OVERRIDES_CACHE_MAX)) {
+          delete overrides[dropKey];
+        }
+      }
     }
 
     try {

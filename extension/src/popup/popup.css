@@ -335,3 +335,9 @@ body {
 [hidden] {
   display: none !important;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .mw-btn {
+    transition: none;
+  }
+}

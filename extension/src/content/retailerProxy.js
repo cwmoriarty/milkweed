@@ -352,11 +352,14 @@
 
   async function fetchCostcoGetTokenFallback() {
     if (typeof fetch !== "function") return null;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const tid = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
     try {
       const resp = await fetch("https://www.costco.com/gettoken", {
         method: "GET",
         credentials: "include",
         headers: { Accept: "application/json, text/plain, */*" },
+        signal: ctrl?.signal,
       });
       if (!resp?.ok) return null;
       const data = await resp.json().catch(() => null);
@@ -365,9 +368,13 @@
         const email =
           (typeof payload?.email === "string" && payload.email.includes("@") && payload.email.trim().toLowerCase()) ||
           null;
-        return { idToken: data.id_token, email, clientId: payload?.clientId || payload?.aud || null };
+        // Never use JWT `aud` (Azure B2C client ID) as `costco-x-wcs-clientid`
+        return { idToken: data.id_token, email, clientId: payload?.clientId || null };
       }
     } catch (_) {}
+    finally {
+      if (tid) clearTimeout(tid);
+    }
     return null;
   }
 
@@ -856,21 +863,22 @@
             const parsedCardDate = new Date(cardDateMatch[1]);
             if (!isNaN(parsedCardDate.getTime()) && parsedCardDate < cutoffDate) continue;
 
-            const cardKeyBase = `${cardDateMatch[1]}-${cardTotalMatch[2]}`;
+            const amt = parseFloat(cardTotalMatch[2].replace(/,/g, ""));
+            const isNeg = cardTotalMatch[1] === "-" || cardTotalMatch[3] === "-";
+            const signedCardTotal = Number.isFinite(amt) ? (isNeg ? -amt : amt) : null;
+            const cardKeyBase = `${cardDateMatch[1]}-${cardTotalMatch[2]}-${warehouseCards}`;
             warehouseCards += 1;
             totalCandidateCards += 1;
             if (seen.has(`wh-modal:${cardKeyBase}`)) continue;
             if (warehouseModalsParsed >= WAREHOUSE_MODAL_LIMIT) {
-              // Fall back to card-level total instead of silently dropping receipts past modal limit
+              // Fall back to card-level total with schema-matching fields so receipts past modal limit are kept
               seen.add(`wh-modal:${cardKeyBase}`);
-              const amt = parseFloat(cardTotalMatch[2].replace(/,/g, ""));
-              const isNeg = cardTotalMatch[1] === "-" || cardTotalMatch[3] === "-";
-              if (Number.isFinite(amt)) {
+              if (signedCardTotal !== null) {
                 orders.push({
-                  orderId: `wh-${cardDateMatch[1].replace(/\//g, "-")}-${cardTotalMatch[2].replace(/[^0-9]/g, "")}`,
-                  orderDate: cardDateMatch[1],
-                  totalAmount: isNeg ? -amt : amt,
-                  inWarehouse: true,
+                  orderNumber: `wh-${cardDateMatch[1].replace(/\//g, "-")}-${cardTotalMatch[2].replace(/[^0-9]/g, "")}-${warehouseCards}`,
+                  receiptType: "In-Warehouse",
+                  orderPlacedDate: cardDateMatch[1],
+                  orderTotal: signedCardTotal,
                   items: [],
                 });
               }
@@ -926,7 +934,7 @@
                 receiptType: "In-Warehouse",
                 warehouseName: modalReceipt.warehouseName || undefined,
                 orderPlacedDate: modalReceipt.date || cardDateMatch[1],
-                orderTotal: modalReceipt.orderTotal ?? parseFloat(cardTotalMatch[1].replace(/,/g, "")),
+                orderTotal: modalReceipt.orderTotal ?? signedCardTotal,
                 subTotal: modalReceipt.subTotal,
                 taxes: modalReceipt.taxes,
                 itemArray: modalReceipt.itemArray,
@@ -940,7 +948,7 @@
                 orderNumber: fallbackId,
                 receiptType: "In-Warehouse",
                 orderPlacedDate: cardDateMatch[1],
-                orderTotal: parseFloat(cardTotalMatch[1].replace(/,/g, "")),
+                orderTotal: signedCardTotal,
                 items: [],
               });
             }
@@ -1253,14 +1261,20 @@
 
   function isTrustedExtensionSender(sender) {
     if (!sender || typeof sender !== "object") return false;
-    if (sender.id && browserAPI.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
+    const runtimeId = browserAPI.runtime?.id;
+    if (runtimeId && sender.id && sender.id !== runtimeId) return false;
     const rawUrl = String(sender.url || sender.origin || sender.tab?.url || "");
     if (rawUrl) {
       if (/^(?:https?|file|about|data|blob|ftp):/i.test(rawUrl)) return false;
-      const extBase = String(browserAPI.runtime?.getURL?.("") || "");
-      if (extBase && !rawUrl.toLowerCase().startsWith(extBase.toLowerCase())) return false;
+      const extBase = String(browserAPI.runtime?.getURL?.("") || "").replace(/\/+$/, "");
+      if (extBase) {
+        const lowerRaw = rawUrl.toLowerCase();
+        const lowerBase = extBase.toLowerCase();
+        if (lowerRaw !== lowerBase && !lowerRaw.startsWith(`${lowerBase}/`)) return false;
+      }
       return true;
     }
+    if (!runtimeId || sender.id !== runtimeId) return false;
     if (sender.tab) return false;
     return true;
   }

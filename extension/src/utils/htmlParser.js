@@ -197,7 +197,27 @@ function matchesSimpleSelector(el, token) {
 }
 
 function matchesChain(el, selector) {
-  const parts = selector.trim().split(/\s+/).filter(Boolean);
+  const parts = [];
+  let buf = "";
+  let quote = null;
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i];
+    if (quote) {
+      buf += ch;
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      buf += ch;
+    } else if (/\s/.test(ch)) {
+      if (buf) {
+        parts.push(buf);
+        buf = "";
+      }
+    } else {
+      buf += ch;
+    }
+  }
+  if (buf) parts.push(buf);
   if (parts.length === 0) return false;
   if (!matchesSimpleSelector(el, parts[parts.length - 1])) return false;
 
@@ -253,6 +273,27 @@ export function parseLightweightHtml(html) {
     } else if (m[6] !== undefined) {
       // Opening tag <tag ...>
       const tag = m[6].toLowerCase();
+      // HTML implicit closing for common unclosed table/list/paragraph tags (classic Amazon invoices)
+      const IMPLICIT_CLOSE_MAP = {
+        tr: ["tr", "td", "th"],
+        td: ["td", "th"],
+        th: ["td", "th"],
+        li: ["li"],
+        p: ["p"],
+        option: ["option"],
+      };
+      const autoCloseSet = IMPLICIT_CLOSE_MAP[tag];
+      if (autoCloseSet && stack.length > 1) {
+        const stopAt = tag === "tr" ? "table" : tag === "td" || tag === "th" ? "tr" : tag === "li" ? "ul" : tag === "option" ? "select" : null;
+        for (let i = stack.length - 1; i >= 1; i--) {
+          const st = stack[i].tagName;
+          if (autoCloseSet.includes(st)) {
+            stack.length = i;
+          } else if (st === stopAt || (stopAt === "ul" && st === "ol") || st === "tbody" || st === "thead") {
+            break;
+          }
+        }
+      }
       const attrs = parseAttributes(m[7]);
       const selfClosing = Boolean(m[8]) || VOID_TAGS.has(tag);
       const node = new LiteNode(tag, attrs, stack[stack.length - 1]);

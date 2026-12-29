@@ -310,6 +310,10 @@ export class BaseConnector {
         if (await validateResponse(wrappedDirect, text)) {
           return wrappedDirect;
         }
+        // Payload validation failed (e.g. HTTP 200 PerimeterX/captcha/login shell or GraphQL errors):
+        // mark response non-ok so callers and proxy fallback logic never treat it as valid orders.
+        wrappedDirect.ok = false;
+        wrappedDirect.validationFailed = true;
       }
     } catch (e) {
       if (e?.name === "AbortError" && signal?.aborted) throw e;
@@ -322,8 +326,8 @@ export class BaseConnector {
       if (proxied) lastTransientProxy = proxied;
     }
 
-    // Preserve retryable 429 / 5xx proxy responses instead of masking them behind a direct 401/0
-    if (lastTransientProxy && (!lastDirectResp || lastDirectResp.status === 0 || lastDirectResp.status === 401 || lastDirectResp.status === 403)) {
+    // Preserve retryable 429 / 5xx proxy responses instead of masking them behind a direct 401/0/validationFailed
+    if (lastTransientProxy && (!lastDirectResp || lastDirectResp.validationFailed || lastDirectResp.status === 0 || lastDirectResp.status === 401 || lastDirectResp.status === 403)) {
       return lastTransientProxy;
     }
 

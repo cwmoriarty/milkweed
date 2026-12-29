@@ -10,8 +10,7 @@ import {
   SET_TRANSACTION_TAGS_MUTATION,
   CREATE_TAG_MUTATION,
   UPDATE_TRANSACTION_SPLIT_MUTATION,
-  GET_CATEGORIES_QUERY,
-  GET_TAGS_QUERY,
+  GET_CATEGORIES_QUERY, GET_CATEGORIES_MINIMAL_QUERY, GET_TAGS_QUERY,
   ALL_TRANSACTIONS_MINIMAL_QUERY,
   INTROSPECT_SCHEMA_QUERY,
   OFFICIAL_RETAIL_ORDERS_QUERY,
@@ -43,11 +42,11 @@ import {
   extractLiveSchemaSummary,
   mergeReceiptNoteWithExisting,
   throwIfMutationErrors,
-  buildDynamicTransactionsSpec,
+  buildDynamicTransactionsSpec, findCoveringMonarchWindow,
 } from "./monarchUtils.js";
 import { sendMonarchTabMessage, buildMonarchHttpError, sortTabsByPreference } from "../utils/monarchRecovery.js";
 import { sharedMonarchPacer, createShortLivedTxWindowCache } from "../utils/monarchRequestQueue.js";
-import { MONARCH_TX_CACHE_TTL_MS, getScanCacheEntry, setScanCacheEntry, deleteScanCacheByPrefix, formatCacheAge } from "../utils/scanCache.js";
+import { MONARCH_TX_CACHE_TTL_MS, getScanCacheEntry, setScanCacheEntry, listScanCacheEntriesByPrefix, deleteScanCacheByPrefix, formatCacheAge } from "../utils/scanCache.js";
 
 const GRAPHQL_URL = "https://api.monarch.com/graphql";
 const MAX_TRANSACTIONS_TO_SCAN = 2000;
@@ -77,8 +76,7 @@ export class MonarchClient {
     this._csrfCache = null;
     this._csrfCachedAt = 0;
     this._mutationEpoch = sharedMutationEpoch;
-    this._autoProxyTabId = null;
-    this._autoProxyCloseTimer = null;
+    this._autoProxyTabId = null; this._autoProxyTabPromise = null; this._autoProxyCloseTimer = null;
     this._workingTxVariant = null;
     this._cachedDynamicTxSpec = null;
     this._pacer = sharedMonarchPacer;
@@ -114,7 +112,7 @@ export class MonarchClient {
     this._tokenFromHttpOnlyCookie = false;
     this._csrfCache = null;
     this._csrfCachedAt = 0;
-    this._clearMetadataCaches();
+    this._txWindowCache.clear(); this.lastReconciledOrders = null; this._clearMetadataCaches();
   }
 
   /**
@@ -208,15 +206,14 @@ export class MonarchClient {
   }
 
   _retryDelayMs(status, attemptIdx, retryAfterHeader = null) {
+    const jitter = (ms) => Math.round(ms * (0.75 + Math.random() * 0.5));
     if (status === 429) {
       if (retryAfterHeader != null && retryAfterHeader !== "") {
         return Math.min(60_000, Math.max(1000, parseRetryAfterSeconds(retryAfterHeader, 2, 60) * 1000));
       }
-      const rateLimitDelays = [1200, 2800, 5500];
-      return rateLimitDelays[Math.min(attemptIdx, rateLimitDelays.length - 1)];
+      return jitter([1200, 2800, 5500][Math.min(attemptIdx, 2)]);
     }
-    const transientDelays = [250, 600];
-    return transientDelays[Math.min(attemptIdx, transientDelays.length - 1)];
+    return jitter([250, 600][Math.min(attemptIdx, 1)]);
   }
 
   _sendTabMessageWithTimeout(browserAPI, tabId, message, signal = null, timeoutMs = 30_000) {
@@ -442,7 +439,8 @@ export class MonarchClient {
       const hasSessionCookie = await detectMonarchSessionCookie(browserAPI);
       if (hasSessionCookie) {
         if (!this._autoProxyTabId) {
-          this._autoProxyTabId = await openSilentMonarchProxyTab(browserAPI, activeSignal);
+          this._autoProxyTabPromise ||= openSilentMonarchProxyTab(browserAPI, activeSignal).finally(() => { this._autoProxyTabPromise = null; });
+          this._autoProxyTabId = await this._autoProxyTabPromise;
         }
         if (this._autoProxyTabId) {
           if (this._autoProxyCloseTimer) clearTimeout(this._autoProxyCloseTimer);
@@ -658,11 +656,13 @@ export class MonarchClient {
     ) {
       return this._categoriesList;
     }
-    const data = await this._gql(GET_CATEGORIES_QUERY);
-    const list = data?.categories || [];
-    if (forceRefresh) this.categoryCache.clear();
+    let data;
+    try { data = await this._gql(GET_CATEGORIES_QUERY); } catch (e) { if (e?.status === 401 || e?.status === 403 || e?.status === 429) throw e; data = await this._gql(GET_CATEGORIES_MINIMAL_QUERY); }
+    const list = (Array.isArray(data?.categories) ? data.categories : []).filter(c => c && !c.isDisabled);
+    this.categoryCache.clear();
     for (const cat of list) {
-      this.categoryCache.set(cat.name.toLowerCase(), cat.id);
+      const k = String(cat.name || "").toLowerCase();
+      if (k && (!this.categoryCache.has(k) || !cat?.group?.type || String(cat.group.type).toLowerCase() === "expense")) this.categoryCache.set(k, cat.id);
     }
     this._categoriesList = list.sort((a, b) => a.name.localeCompare(b.name));
     this._categoriesLoadedAt = Date.now();
@@ -684,7 +684,7 @@ export class MonarchClient {
     try {
       const data = await this._gql(GET_TAGS_QUERY);
       const tags = data?.householdTransactionTags || [];
-      if (forceRefresh) this.tagCache.clear();
+      this.tagCache.clear();
       for (const tag of tags) {
         if (tag.name && tag.id) {
           this.tagCache.set(tag.name.trim().toLowerCase(), tag.id);
@@ -892,10 +892,17 @@ export class MonarchClient {
         cachedWin = idbHit.data;
         this._txWindowCache.set(cacheKey, cachedWin);
         onProgress?.(`Monarch: cached ${cachedWin.rows.length} transaction(s) (${formatCacheAge(idbHit.ageMs)}, 0 GraphQL calls).`);
+      } else {
+        const hit = findCoveringMonarchWindow(await listScanCacheEntriesByPrefix("monarch:", { maxAgeMs: MONARCH_TX_CACHE_TTL_MS, cache }), { startDate, endDate, searchRoots });
+        if (hit) {
+          const sliced = hit.data.rows.filter(r => { const d = String(r?.date || "").slice(0, 10); return d >= startDate && d <= endDate; });
+          cachedWin = { rows: sliced, truncated: false, startDate, endDate, filteredByRoots: hit.data.filteredByRoots || null };
+          this._txWindowCache.set(cacheKey, cachedWin);
+          onProgress?.(`Monarch: reused ${sliced.length} cached transaction(s) from wider window (${formatCacheAge(hit.ageMs)}, 0 GraphQL calls).`);
+        }
       }
     }
-    let allResults = cachedWin ? cachedWin.rows : null;
-    let truncated = cachedWin ? cachedWin.truncated : false;
+    let allResults = cachedWin ? cachedWin.rows : null, truncated = cachedWin ? cachedWin.truncated : false, usedServerSearch = false;
 
     if (!allResults && daysBack > 90 && searchRoots.length > 0) {
       try {
@@ -913,10 +920,7 @@ export class MonarchClient {
             signal,
             onProgress,
           });
-          if (searched) {
-            allResults = searched.rows;
-            truncated = searched.truncated;
-          }
+          if (searched) { allResults = searched.rows; truncated = searched.truncated; usedServerSearch = true; }
         }
       } catch (e) {
         if (
@@ -952,8 +956,9 @@ export class MonarchClient {
     }
 
     if (!cachedWin && Array.isArray(allResults) && sharedMutationEpoch === scanEpoch) {
-      this._txWindowCache.set(cacheKey, { rows: allResults, truncated });
-      await setScanCacheEntry(persistentKey, { rows: allResults, truncated }, { cache });
+      const entry = { rows: allResults, truncated, startDate, endDate, filteredByRoots: usedServerSearch ? searchRoots : null };
+      this._txWindowCache.set(cacheKey, entry);
+      await setScanCacheEntry(persistentKey, entry, { cache });
     }
     this.lastFetchMeta = { fetched: Array.isArray(allResults) ? allResults.length : 0, cap: maxTransactions, truncated, startDate, endDate };
     onProgress?.(`Monarch: fetched ${this.lastFetchMeta.fetched} transaction(s) in window.`);
@@ -994,8 +999,8 @@ export class MonarchClient {
           description: t.plaidName || "",
           accountName: t.account?.displayName || "",
           categoryId: t.category?.id || "",
-          notes: t.notes || "",
-          tags: tagNames,
+          notes: t.notes || "", tags: tagNames,
+          tagObjects: (t.tags || []).map(tag => ({ id: tag?.id || null, name: tag?.name || "" })).filter(tag => tag.id || tag.name),
           hasSplitTransactions: Boolean(t.hasSplitTransactions || t.isSplitTransaction),
         })
       );
@@ -1073,52 +1078,39 @@ export class MonarchClient {
     const result = await this._mutateUpdateTransaction(input, finalCategoryId);
     this._throwIfMutationErrors(result?.updateTransaction, "updateTransaction");
 
-    try {
-      await this.setTransactionTags(transactionId, finalTags);
-    } catch (tagErr) {
-      if (tagErr && typeof tagErr === "object") tagErr.partialMutation = true;
-      throw tagErr;
-    }
-
+    try { await this.setTransactionTags(transactionId, finalTags); } catch (tagErr) { if (tagErr && typeof tagErr === "object") tagErr.partialMutation = true; throw tagErr; }
+    await this._invalidateMonarchWindowCache();
     return result?.updateTransaction?.transaction;
   }
 
-  /**
-   * Split a transaction in Monarch into itemized sub-transactions.
-   * @param {Object} params
-   * @param {string} params.transactionId
-   * @param {Array<{amount: number, categoryId?: string, notes?: string}>} params.splits
-   */
+  /** Split a transaction in Monarch into itemized sub-transactions. */
   async splitTransaction({ transactionId, splits }) {
     await this._invalidateMonarchWindowCache();
     const result = await this._gql(UPDATE_TRANSACTION_SPLIT_MUTATION, { input: { transactionId, splitData: splits } });
     this._throwIfMutationErrors(result?.updateTransactionSplit, "updateTransactionSplit");
+    await this._invalidateMonarchWindowCache();
     return result?.updateTransactionSplit?.transaction;
   }
 
-  /**
-   * Remove splits on a transaction (unsplit).
-   */
-  async unsplitTransaction(transactionId) {
-    return this.splitTransaction({ transactionId, splits: [] });
-  }
+  /** Remove splits on a transaction (unsplit). */
+  async unsplitTransaction(transactionId) { return this.splitTransaction({ transactionId, splits: [] }); }
 
-  /**
-   * Restore a transaction to its previous state (Undo Last Sync).
-   */
-  async restoreTransaction({ transactionId, categoryId = null, notes = "", previousTags = null, wasSplit = false }) {
+  /** Restore a transaction to its previous state (Undo Last Sync). */
+  async restoreTransaction({ transactionId, categoryId = null, notes = "", previousTags = null, previousTagObjects = null, wasSplit = false }) {
     let unsplitCompleted = false;
-    if (wasSplit) {
-      await this.unsplitTransaction(transactionId);
-      unsplitCompleted = true;
-    }
+    if (wasSplit) { await this.unsplitTransaction(transactionId); unsplitCompleted = true; }
     try {
       const input = { id: transactionId, notes };
       const resolvedCatId = categoryId ? await this.resolveCategoryId(categoryId) : null;
       if (resolvedCatId) input.category = resolvedCatId;
       const result = await this._mutateUpdateTransaction(input, resolvedCatId);
       this._throwIfMutationErrors(result?.updateTransaction, "updateTransaction(restore)");
-      if (Array.isArray(previousTags)) await this.setTransactionTags(transactionId, previousTags);
+      if (Array.isArray(previousTagObjects) && previousTagObjects.length > 0) {
+        const tagIds = [];
+        for (const obj of previousTagObjects) { const id = obj?.id || (obj?.name ? await this.resolveOrCreateTagId(obj.name) : null); if (id) tagIds.push(id); }
+        this._throwIfMutationErrors((await this._gql(SET_TRANSACTION_TAGS_MUTATION, { input: { transactionId, tagIds } }))?.setTransactionTags, "setTransactionTags(restore)");
+      } else if (Array.isArray(previousTags)) await this.setTransactionTags(transactionId, previousTags);
+      await this._invalidateMonarchWindowCache();
       return result?.updateTransaction?.transaction;
     } catch (err) {
       if (unsplitCompleted && err && typeof err === "object") err.unsplitCompleted = true;

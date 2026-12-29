@@ -158,6 +158,9 @@ export function cacheConnectorEmail(connectorId, email) {
       } else {
         if (!(connectorId in map)) return;
         delete map[connectorId];
+        // Sign-out: purge cached receipts/invoices so a later sign-in to a different account never mixes data
+        deleteScanCacheByPrefix(`receipts:${connectorId}`).catch(() => {});
+        if (connectorId === "amazon") deleteScanCacheByPrefix("amz_inv_v3:").catch(() => {});
       }
       await browserAPI.storage.local.set({ [STORAGE_KEY]: map });
     } catch (e) {
@@ -217,6 +220,9 @@ export function cacheConnectorLabel(connectorId, label) {
       } else {
         if (!(connectorId in map)) return;
         delete map[connectorId];
+        // Sign-out: purge cached receipts/invoices so a later sign-in to a different account never mixes data
+        deleteScanCacheByPrefix(`receipts:${connectorId}`).catch(() => {});
+        if (connectorId === "amazon") deleteScanCacheByPrefix("amz_inv_v3:").catch(() => {});
       }
       await browserAPI.storage.local.set({ [LABEL_STORAGE_KEY]: map });
     } catch (e) {

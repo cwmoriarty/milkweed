@@ -175,102 +175,115 @@ export async function readReconciledOrdersLedger(browserAPI = null) {
   return {};
 }
 
-export async function recordReconciledMatches(browserAPI, appliedRecords = []) {
-  const api = browserAPI || globalThis.browser || globalThis.chrome;
-  if (!api?.storage?.local?.set || !Array.isArray(appliedRecords) || appliedRecords.length === 0) {
-    return {};
-  }
-  const ledger = await readReconciledOrdersLedger(api);
-  const now = Date.now();
-  let changed = false;
-
-  for (const rec of appliedRecords) {
-    const order = rec?.order;
-    const orderId = String(order?.orderId || rec?.orderId || "").trim().replace(/^#/, "");
-    if (!orderId) continue;
-    const sourcePlatform =
-      String(order?.sourcePlatform || rec?.sourcePlatform || "").trim().toLowerCase() ||
-      mapOfficialVendorToPlatform(order?.merchantName || rec?.merchantName || "").sourcePlatform;
-    const key = makeReconciledLedgerKey(sourcePlatform, orderId);
-    if (!key) continue;
-
-    const txs = Array.isArray(rec?.transactions) ? rec.transactions : [];
-    const txIds = Array.from(
-      new Set([
-        ...(Array.isArray(ledger[key]?.transactionIds) ? ledger[key].transactionIds : []),
-        ...txs.map(t => String(t?.id || "")).filter(Boolean),
-        ...(rec?.transactionId ? [String(rec.transactionId)] : []),
-      ])
-    );
-    const primaryTxId = txIds[0] || ledger[key]?.primaryTransactionId || "";
-    const txAmountSum = txs.reduce((sum, t) => {
-      const amt = Number(t?.absAmount ?? Math.abs(Number(t?.amount || 0)));
-      return sum + (Number.isFinite(amt) ? amt : 0);
-    }, 0);
-    const isRefundTier = String(rec?.tier || "").toLowerCase().includes("refund") || txs.some(t => t?.isCredit || Number(t?.amount) > 0);
-    const prevAmount = Number(ledger[key]?.amount || 0);
-    const nextAmount = isRefundTier
-      ? prevAmount
-      : Math.round(Math.max(prevAmount, txAmountSum || Number(order?.netChargedAmount ?? order?.totalAmount ?? 0)) * 100) / 100;
-
-    ledger[key] = {
-      orderId,
-      sourcePlatform,
-      merchantName: String(order?.merchantName || rec?.merchantName || ledger[key]?.merchantName || "Retail"),
-      primaryTransactionId: primaryTxId,
-      transactionIds: txIds,
-      amount: nextAmount,
-      date:
-        (order?.orderDate instanceof Date && !Number.isNaN(order.orderDate.getTime())
-          ? order.orderDate.toISOString().slice(0, 10)
-          : String(order?.orderDate || txs[0]?.date || ledger[key]?.date || "").slice(0, 10)),
-      syncState: rec?.syncState || ledger[key]?.syncState || "synced",
-      tier: rec?.tier || ledger[key]?.tier || "Direct Match",
-      hasRefund: Boolean(isRefundTier || ledger[key]?.hasRefund),
-      syncedAt: now,
-    };
-    changed = true;
-  }
-
-  const pruned = pruneReconciledLedger(ledger);
-  if (changed) {
-    await api.storage.local.set({ [RECONCILED_ORDERS_STORAGE_KEY]: pruned });
-  }
-  return pruned;
+let ledgerWriteChain = Promise.resolve();
+function enqueueLedgerWrite(task) {
+  const next = ledgerWriteChain.then(task, task);
+  ledgerWriteChain = next.catch(() => {});
+  return next;
 }
 
-export async function removeReconciledTransactions(browserAPI, revertedTxIds = []) {
-  const api = browserAPI || globalThis.browser || globalThis.chrome;
-  const idSet = new Set((revertedTxIds || []).map(id => String(id || "")).filter(Boolean));
-  if (!api?.storage?.local?.set || idSet.size === 0) return {};
+export function recordReconciledMatches(browserAPI, appliedRecords = []) {
+  return enqueueLedgerWrite(async () => {
+    const api = browserAPI || globalThis.browser || globalThis.chrome;
+    if (!api?.storage?.local?.set || !Array.isArray(appliedRecords) || appliedRecords.length === 0) {
+      return {};
+    }
+    const ledger = await readReconciledOrdersLedger(api);
+    const now = Date.now();
+    let changed = false;
 
-  const ledger = await readReconciledOrdersLedger(api);
-  let changed = false;
+    for (const rec of appliedRecords) {
+      const order = rec?.order;
+      const orderId = String(order?.orderId || rec?.orderId || "").trim().replace(/^#/, "");
+      if (!orderId) continue;
+      const sourcePlatform =
+        String(order?.sourcePlatform || rec?.sourcePlatform || "").trim().toLowerCase() ||
+        mapOfficialVendorToPlatform(order?.merchantName || rec?.merchantName || "").sourcePlatform;
+      const key = makeReconciledLedgerKey(sourcePlatform, orderId);
+      if (!key) continue;
 
-  for (const [key, entry] of Object.entries(ledger)) {
-    const txIds = Array.isArray(entry?.transactionIds) ? entry.transactionIds.map(String) : [];
-    const remaining = txIds.filter(id => !idSet.has(id));
-    if (remaining.length !== txIds.length) {
-      changed = true;
-      if (remaining.length === 0) {
-        delete ledger[key];
-      } else {
-        ledger[key] = {
-          ...entry,
-          transactionIds: remaining,
-          primaryTransactionId: remaining[0],
-        };
-      }
-    } else if (entry?.primaryTransactionId && idSet.has(String(entry.primaryTransactionId))) {
-      delete ledger[key];
+      const txs = Array.isArray(rec?.transactions) ? rec.transactions : [];
+      const txIds = Array.from(
+        new Set([
+          ...(Array.isArray(ledger[key]?.transactionIds) ? ledger[key].transactionIds : []),
+          ...txs.map(t => String(t?.id || "")).filter(Boolean),
+          ...(rec?.transactionId ? [String(rec.transactionId)] : []),
+        ])
+      );
+      const primaryTxId = txIds[0] || ledger[key]?.primaryTransactionId || "";
+      const txAmountSum = txs.reduce((sum, t) => {
+        const amt = Number(t?.absAmount ?? Math.abs(Number(t?.amount || 0)));
+        return sum + (Number.isFinite(amt) ? amt : 0);
+      }, 0);
+      const isRefundTier = String(rec?.tier || "").toLowerCase().includes("refund") || txs.some(t => t?.isCredit || Number(t?.amount) > 0);
+      const prevAmount = Number(ledger[key]?.amount || 0);
+      const nextAmount = isRefundTier
+        ? prevAmount
+        : Math.round(Math.max(prevAmount, txAmountSum || Number(order?.netChargedAmount ?? order?.totalAmount ?? 0)) * 100) / 100;
+
+      ledger[key] = {
+        orderId,
+        sourcePlatform,
+        merchantName: String(order?.merchantName || rec?.merchantName || ledger[key]?.merchantName || "Retail"),
+        primaryTransactionId: primaryTxId,
+        transactionIds: txIds,
+        amount: nextAmount,
+        date:
+          (order?.orderDate instanceof Date && !Number.isNaN(order.orderDate.getTime())
+            ? order.orderDate.toISOString().slice(0, 10)
+            : String(order?.orderDate || txs[0]?.date || ledger[key]?.date || "").slice(0, 10)),
+        syncState: rec?.syncState || ledger[key]?.syncState || "synced",
+        tier: rec?.tier || ledger[key]?.tier || "Direct Match",
+        hasRefund: Boolean(isRefundTier || ledger[key]?.hasRefund),
+        syncedAt: now,
+      };
       changed = true;
     }
-  }
 
-  if (changed) {
-    await api.storage.local.set({ [RECONCILED_ORDERS_STORAGE_KEY]: ledger });
-  }
-  return ledger;
+    const pruned = pruneReconciledLedger(ledger);
+    if (changed) {
+      await api.storage.local.set({ [RECONCILED_ORDERS_STORAGE_KEY]: pruned });
+    }
+    return pruned;
+  });
+}
+
+export function removeReconciledTransactions(browserAPI, revertedTxIds = []) {
+  return enqueueLedgerWrite(async () => {
+    const api = browserAPI || globalThis.browser || globalThis.chrome;
+    const idSet = new Set((revertedTxIds || []).map(id => String(id || "")).filter(Boolean));
+    if (!api?.storage?.local?.set || idSet.size === 0) return {};
+
+    const ledger = await readReconciledOrdersLedger(api);
+    let changed = false;
+
+    for (const [key, entry] of Object.entries(ledger)) {
+      const txIds = Array.isArray(entry?.transactionIds) ? entry.transactionIds.map(String) : [];
+      const remaining = txIds.filter(id => !idSet.has(id));
+      if (remaining.length !== txIds.length) {
+        changed = true;
+        if (remaining.length === 0) {
+          delete ledger[key];
+        } else {
+          const ratio = txIds.length > 0 ? remaining.length / txIds.length : 1;
+          ledger[key] = {
+            ...entry,
+            transactionIds: remaining,
+            primaryTransactionId: remaining[0],
+            amount: Math.round(Number(entry.amount || 0) * ratio * 100) / 100,
+          };
+        }
+      } else if (entry?.primaryTransactionId && idSet.has(String(entry.primaryTransactionId))) {
+        delete ledger[key];
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await api.storage.local.set({ [RECONCILED_ORDERS_STORAGE_KEY]: ledger });
+    }
+    return ledger;
+  });
 }
 
 export async function syncReconciledLedgerFromMonarchTransactions(rawTransactions = [], browserAPI = null) {
@@ -397,7 +410,11 @@ export function isReceiptAlreadyReconciled(receipt, ledger) {
       ? Number(receipt.netChargedAmount)
       : Number(receipt.totalAmount || 0);
   const recorded = Number(entry.amount || 0);
-  if (expected > 0 && recorded > 0 && recorded + 0.5 < expected) {
+  // Only re-open for remaining balance if the receipt explicitly has multiple shipments
+  // or the shortfall is larger than typical RedCard 5% / weighted grocery variance.
+  const hasMultiShipments = Array.isArray(receipt.shipments) && receipt.shipments.length > 1;
+  const allowedVariance = Math.max(0.5, expected * 0.08);
+  if (expected > 0 && recorded > 0 && (hasMultiShipments ? recorded + 0.5 < expected : recorded + allowedVariance < expected)) {
     return false;
   }
   return true;
@@ -485,7 +502,7 @@ export function normalizeOfficialRetailOrder(orderNode) {
     const title = String(li.title || "Item").trim();
     const rawQty = Number(li.quantity ?? 1);
     if (Number.isFinite(rawQty) && rawQty <= 0) continue;
-    const quantity = Math.max(1, Number.isFinite(rawQty) ? rawQty : 1);
+    const quantity = Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 1;
 
     const hasTotal = li.total !== null && li.total !== undefined && Number.isFinite(Number(li.total));
     const hasPrice = li.price !== null && li.price !== undefined && Number.isFinite(Number(li.price));
@@ -616,7 +633,19 @@ export function mergeAndDeduplicateReceipts(directReceipts = [], officialReceipt
     }
     if ((target.giftCardAmount === null || target.giftCardAmount <= 0) && official.giftCardAmount > 0) {
       target.giftCardAmount = official.giftCardAmount;
+      if (target.totalAmount !== null && target.totalAmount > 0) {
+        const computedNet = Math.max(0, Math.round((Number(target.totalAmount) - Number(official.giftCardAmount)) * 100) / 100);
+        if (target.netChargedAmount === null || Math.abs(Number(target.netChargedAmount) - Number(target.totalAmount)) < 0.01) {
+          target.netChargedAmount = computedNet;
+        }
+      }
     }
+    if ((!Array.isArray(target.shipments) || target.shipments.length === 0) && Array.isArray(official.shipments) && official.shipments.length > 0) {
+      target.shipments = official.shipments;
+    }
+    if (target.subtotal === null && official.subtotal !== null) target.subtotal = official.subtotal;
+    if (target.tax === null && official.tax !== null) target.tax = official.tax;
+    if (target.shipping === null && official.shipping !== null) target.shipping = official.shipping;
   };
 
   for (const r of directReceipts || []) {

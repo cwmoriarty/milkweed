@@ -602,7 +602,7 @@ test("0-receipt & scan-hang root-cause fixes: LiteNode.previousElementSibling da
   rpCtx.globalThis = rpCtx;
   vm.runInContext(retailerProxySrc, rpCtx);
 
-  const sessionRes = await costcoListener({ type: "COSTCO_SESSION_SYNC" }, {}, () => {});
+  const sessionRes = await costcoListener({ type: "COSTCO_SESSION_SYNC" }, { id: "mw-id" }, () => {});
   assert.equal(msalRefreshCalls, 1, "Expired Costco IdToken must trigger MSAL refresh instead of using opaque token");
   assert.equal(sessionRes?.idToken, mintedFreshJwt);
 

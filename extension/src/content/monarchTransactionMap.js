@@ -193,6 +193,8 @@
   let dragState = null;
   let dataVersion = 0;
   let derivedCache = { key: "", data: null };
+  let calendarScrolledOnce = false;
+  let lastCalendarScrollLeft = 0;
   const sampledNavStyleByTheme = { dark: null, light: null };
 
   // --- Utilities ---
@@ -1556,7 +1558,8 @@
     const key = `${provider}/${style}/${z}/${x}/${y}`;
     if (state.tiles.has(key)) return state.tiles.get(key);
     if (!state.hasTilePermission) return null;
-    if (state.activeTileFetches >= 10) return null;
+    const maxConcurrent = provider === "osm" ? 2 : 6;
+    if (state.activeTileFetches >= maxConcurrent) return null;
 
     const record = { img: null, status: "loading" };
     state.tiles.set(key, record);
@@ -1568,10 +1571,12 @@
         if (res?.needsPermission) {
           state.hasTilePermission = false;
           state.tiles.delete(key);
+          scheduleCanvasPaint();
           return;
         }
         if (!res?.ok || !res.dataUrl || typeof Image !== "function") {
           record.status = "error";
+          scheduleCanvasPaint();
           return;
         }
         const img = new Image();
@@ -1584,17 +1589,27 @@
         };
         img.onerror = () => {
           record.status = "error";
+          scheduleCanvasPaint();
         };
         img.src = res.dataUrl;
       })
       .catch(() => {
         state.activeTileFetches = Math.max(0, state.activeTileFetches - 1);
         record.status = "error";
+        scheduleCanvasPaint();
       });
 
     // Keep client-side tile map bounded
     if (state.tiles.size > 260) {
       const oldest = state.tiles.keys().next().value;
+      const oldRec = state.tiles.get(oldest);
+      if (oldRec?.img) {
+        try {
+          oldRec.img.onload = null;
+          oldRec.img.onerror = null;
+          oldRec.img.src = "";
+        } catch (_) {}
+      }
       state.tiles.delete(oldest);
     }
     return record;
@@ -2052,7 +2067,11 @@
       lng,
       label,
     });
-    if (!res?.ok) return;
+    if (!res?.ok) {
+      state.error = res?.error || "Could not save location override.";
+      renderMapPageContents();
+      return;
+    }
 
     for (const tx of state.transactions) {
       if ((scope === "tx" && tx.id === ed.id) || (scope === "merchant" && tx.merchantKey === ed.merchantKey)) {
@@ -2181,10 +2200,17 @@
     }
 
     scrollWrap.appendChild(grid);
+    scrollWrap.addEventListener("scroll", () => {
+      lastCalendarScrollLeft = scrollWrap.scrollLeft || 0;
+    });
     card.appendChild(scrollWrap);
     requestAnimationFrame(() => {
-      if (scrollWrap.scrollWidth > scrollWrap.clientWidth) {
+      if (!calendarScrolledOnce && scrollWrap.scrollWidth > scrollWrap.clientWidth) {
         scrollWrap.scrollLeft = scrollWrap.scrollWidth;
+        lastCalendarScrollLeft = scrollWrap.scrollLeft;
+        calendarScrolledOnce = true;
+      } else if (lastCalendarScrollLeft > 0) {
+        scrollWrap.scrollLeft = lastCalendarScrollLeft;
       }
     });
     return card;
@@ -2440,6 +2466,9 @@
     inp.setAttribute("aria-label", "Search place or enter latitude, longitude");
     inp.placeholder = "City, address, or lat, lng…";
     inp.value = ed.query || "";
+    inp.addEventListener("input", () => {
+      ed.query = inp.value;
+    });
 
     const doSearch = async () => {
       const q = inp.value.trim();
@@ -2460,6 +2489,9 @@
         biasLng: state.homeCenter?.lng ?? null,
       });
       ed.searching = false;
+      if (res && !res.ok && !res.needsPermission) {
+        state.error = res.error || "Place search failed.";
+      }
       ed.results = Array.isArray(res?.results) ? res.results : [];
       renderMapPageContents();
     };
@@ -2991,7 +3023,23 @@
 
       const credit = document.createElement("div");
       credit.className = "mw-map-credit";
-      credit.textContent = !state.hasTilePermission || state.provider === "vector" ? "Offline basemap" : state.provider === "osm" ? "© OpenStreetMap" : "© Esri";
+      const setCreditNode = (el) => {
+        el.replaceChildren();
+        if (!state.hasTilePermission || state.provider === "vector") {
+          el.textContent = "Offline basemap";
+        } else if (state.provider === "osm") {
+          const a = document.createElement("a");
+          a.href = "https://www.openstreetmap.org/copyright";
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = "© OpenStreetMap contributors";
+          a.style.color = "inherit";
+          el.appendChild(a);
+        } else {
+          el.textContent = "Tiles © Esri";
+        }
+      };
+      setCreditNode(credit);
 
       const coords = document.createElement("div");
       coords.className = "mw-map-coords";
@@ -3017,7 +3065,20 @@
     }
     const creditEl = stage.querySelector?.(".mw-map-credit");
     if (creditEl) {
-      creditEl.textContent = !state.hasTilePermission || state.provider === "vector" ? "Offline basemap" : state.provider === "osm" ? "© OpenStreetMap" : "© Esri";
+      creditEl.replaceChildren();
+      if (!state.hasTilePermission || state.provider === "vector") {
+        creditEl.textContent = "Offline basemap";
+      } else if (state.provider === "osm") {
+        const a = document.createElement("a");
+        a.href = "https://www.openstreetmap.org/copyright";
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = "© OpenStreetMap contributors";
+        a.style.color = "inherit";
+        creditEl.appendChild(a);
+      } else {
+        creditEl.textContent = "Tiles © Esri";
+      }
     }
     const existingPickBanner = stage.querySelector?.(".mw-map-pick-banner");
     if (existingPickBanner) existingPickBanner.remove?.();
@@ -3109,6 +3170,8 @@
 
     const listScroll = document.createElement("div");
     listScroll.className = "mw-map-list-scroll";
+    listScroll.setAttribute("role", "tabpanel");
+    listScroll.setAttribute("aria-labelledby", `mw-map-tab-${state.sidebarTab}`);
     const ul = document.createElement("ul");
     ul.className = "mw-map-list";
     ul.setAttribute("role", "list");
@@ -3318,6 +3381,20 @@
         renderMapPageContents();
       });
       emptyLi.append(emptyMsg, clearBtn);
+      ul.appendChild(emptyLi);
+    } else if (activeCount === 0 && !state.loading) {
+      const emptyLi = document.createElement("li");
+      emptyLi.className = "mw-map-loc-card";
+      emptyLi.style.alignItems = "flex-start";
+      const emptyMsg = document.createElement("span");
+      emptyMsg.style.color = "var(--mw-map-muted)";
+      emptyMsg.textContent =
+        state.transactions.length === 0
+          ? "No transactions found in this range."
+          : state.sidebarTab === "locations"
+            ? "No in-person places located yet."
+            : "Nothing in this view.";
+      emptyLi.appendChild(emptyMsg);
       ul.appendChild(emptyLi);
     }
 
@@ -3533,6 +3610,9 @@
     }
   }
 
+  const MILKWEED_TITLES = new Set(["Milkweed | Monarch", "Map | Monarch"]);
+  const SAVED_TITLE_ATTR = "data-milkweed-saved-title";
+
   function teardownMapPage() {
     if (renderRafId) {
       if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(renderRafId);
@@ -3543,11 +3623,13 @@
       geocodeProgressTimer = null;
     }
     dragState = null;
+    calendarScrolledOnce = false;
+    lastCalendarScrollLeft = 0;
     document.documentElement?.removeAttribute?.("data-milkweed-map-route");
     document.querySelectorAll?.(`[${HIDDEN_NATIVE_MAP_ATTR}="1"]`)?.forEach((el) => {
       el.removeAttribute?.(HIDDEN_NATIVE_MAP_ATTR);
-      const prev = el.getAttribute?.("data-milkweed-prev-display");
-      el.removeAttribute?.("data-milkweed-prev-display");
+      const prev = el.getAttribute?.("data-milkweed-map-prev-display");
+      el.removeAttribute?.("data-milkweed-map-prev-display");
       if (prev) el.style?.setProperty?.("display", prev);
       else el.style?.removeProperty?.("display");
     });
@@ -3587,9 +3669,14 @@
       state.editingTx = null;
       state.pickOnMapMode = false;
     }
-    if (state.savedDocTitle && typeof document.title === "string") {
-      if (document.title === "Map | Monarch") {
-        document.title = state.savedDocTitle;
+    const savedTitle = document.documentElement?.getAttribute?.(SAVED_TITLE_ATTR) || state.savedDocTitle;
+    if (savedTitle && typeof document.title === "string") {
+      if (MILKWEED_TITLES.has(document.title)) {
+        document.title = savedTitle;
+      }
+      if (!document.documentElement?.getAttribute?.("data-milkweed-hub-route") &&
+          !document.documentElement?.getAttribute?.("data-milkweed-config-route")) {
+        document.documentElement?.removeAttribute?.(SAVED_TITLE_ATTR);
       }
       state.savedDocTitle = "";
     }
@@ -3605,10 +3692,12 @@
     document.documentElement?.setAttribute?.("data-milkweed-map-route", "1");
 
     if (typeof document.title === "string" && document.title !== "Map | Monarch") {
-      if (document.title !== "Milkweed | Monarch") {
+      if (!MILKWEED_TITLES.has(document.title)) {
         state.savedDocTitle = document.title;
-      } else if (!state.savedDocTitle) {
+        document.documentElement?.setAttribute?.(SAVED_TITLE_ATTR, document.title);
+      } else if (!document.documentElement?.getAttribute?.(SAVED_TITLE_ATTR)) {
         state.savedDocTitle = "Transactions | Monarch";
+        document.documentElement?.setAttribute?.(SAVED_TITLE_ATTR, "Transactions | Monarch");
       }
       document.title = "Map | Monarch";
     }
@@ -3621,10 +3710,10 @@
         host.setAttribute?.(MAP_HOST_ATTR, "1");
       }
       for (const child of host.children || []) {
-        if (!child || child.id === MAP_PAGE_ID || child.id === "milkweed-analytics-page") continue;
+        if (!child || child.id === MAP_PAGE_ID || child.id === "milkweed-analytics-page" || child.id === "milkweed-monarch-config-page") continue;
         if (child.getAttribute?.(HIDDEN_NATIVE_MAP_ATTR) !== "1") {
           const prevDisp = child.style?.getPropertyValue?.("display") || "";
-          if (prevDisp) child.setAttribute?.("data-milkweed-prev-display", prevDisp);
+          if (prevDisp) child.setAttribute?.("data-milkweed-map-prev-display", prevDisp);
           child.setAttribute(HIDDEN_NATIVE_MAP_ATTR, "1");
           child.style?.setProperty?.("display", "none", "important");
         }
@@ -3684,6 +3773,18 @@
 
   window.addEventListener("milkweed:location-change", () => scheduleSync());
   window.addEventListener("popstate", () => scheduleSync());
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !isOnMapRoute()) return;
+    if (state.pickOnMapMode) {
+      e.preventDefault();
+      state.pickOnMapMode = false;
+      renderMapPageContents();
+    } else if (state.editingTx) {
+      e.preventDefault();
+      state.editingTx = null;
+      renderMapPageContents();
+    }
+  });
 
   browserAPI?.runtime?.onMessage?.addListener?.((msg, sender) => {
     if (sender?.id && browserAPI?.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
