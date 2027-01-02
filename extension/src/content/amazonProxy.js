@@ -617,13 +617,13 @@
     "/wholefoods/",
   ];
 
-  function isAllowedAmazonTargetUrl(rawUrl) {
+  function parseAllowedAmazonTargetUrl(rawUrl) {
     try {
       const u = new URL(rawUrl);
-      if (u.protocol !== "https:" || u.hostname !== "www.amazon.com") return false;
-      return ALLOWED_AMAZON_PATH_PREFIXES.some((prefix) => u.pathname.startsWith(prefix));
+      if (u.protocol !== "https:" || u.hostname !== "www.amazon.com") return null;
+      return ALLOWED_AMAZON_PATH_PREFIXES.some((prefix) => u.pathname.startsWith(prefix)) ? u : null;
     } catch (_) {
-      return false;
+      return null;
     }
   }
 
@@ -704,15 +704,17 @@
       const timeoutId = controller ? setTimeout(() => controller.abort(), 20_000) : null;
       try {
         const targetUrl = String(message.url || "");
-        if (!isAllowedAmazonTargetUrl(targetUrl)) {
+        const parsedTargetUrl = parseAllowedAmazonTargetUrl(targetUrl);
+        if (!parsedTargetUrl) {
           return { ok: false, status: 400, error: "Invalid Amazon URL" };
         }
+        const targetPath = parsedTargetUrl.pathname;
 
         const method = String(message.method || "GET").toUpperCase();
         if (method !== "GET" && method !== "POST") {
           return { ok: false, status: 405, error: "Invalid method" };
         }
-        if (method === "POST" && !targetUrl.includes("/cpe/yourpayments/")) {
+        if (method === "POST" && !targetPath.startsWith("/cpe/yourpayments/")) {
           return { ok: false, status: 405, error: "POST only allowed on payments feed" };
         }
 
@@ -752,7 +754,8 @@
         let explicitZeroOrders = false;
         const isOrdersListTarget =
           method === "GET" &&
-          (targetUrl.includes("/your-orders/orders") || targetUrl.includes("/order-history"));
+          (targetPath.startsWith("/your-orders/orders") ||
+            targetPath.startsWith("/gp/your-account/order-history"));
 
         if (isOrdersListTarget) {
           parsedOrders = extractOrdersFromDom(doc);
@@ -817,7 +820,7 @@
 
         // Preserve embedded JSON transactionList on /cpe/yourpayments/transactions before stripping scripts
         let paymentsJsonSnippet = "";
-        if (targetUrl.includes("/cpe/yourpayments/transactions")) {
+        if (targetPath.startsWith("/cpe/yourpayments/transactions")) {
           const jm = rawHtml.match(/"transactionList":\[[\s\S]*?\],"commonOrderDisplayStrings"/);
           if (jm) paymentsJsonSnippet = `<script type="application/json">${jm[0]}</script>`;
         }
@@ -826,7 +829,7 @@
         const rawOrderIdHits = (rawHtml.match(ORDER_ID_GLOBAL_RE) || []).length;
         // Only extract account email from Communication Preferences (`/gp/cpc/homepage`),
         // never from order-history pages where scripts/widgets/vendors can contain unrelated addresses.
-        const accountEmail = targetUrl.includes("/gp/cpc/homepage")
+        const accountEmail = targetPath.startsWith("/gp/cpc/homepage")
           ? extractSafeAmazonEmail(doc)
           : null;
 
