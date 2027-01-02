@@ -4507,8 +4507,23 @@
   window.addEventListener("milkweed:location-change", () => scheduleRender());
   window.addEventListener("popstate", () => scheduleRender());
 
+  function isTrustedExtensionSender(sender) {
+    if (!sender || typeof sender !== "object") return false;
+    const myId = browserAPI?.runtime?.id;
+    if (myId && sender.id && sender.id !== myId) return false;
+    const rawUrl = String(sender.url || sender.origin || sender.tab?.url || "");
+    if (rawUrl) {
+      if (/^(?:https?|file|about|data|blob|ftp):/i.test(rawUrl)) return false;
+      const extBase = String(browserAPI?.runtime?.getURL?.("") || "");
+      if (extBase && !rawUrl.toLowerCase().startsWith(extBase.toLowerCase())) return false;
+      return true;
+    }
+    if (sender.tab) return false;
+    return true;
+  }
+
   browserAPI?.runtime?.onMessage?.addListener?.((msg, sender) => {
-    if (sender?.id && browserAPI?.runtime?.id && sender.id !== browserAPI.runtime.id) {
+    if (!isTrustedExtensionSender(sender)) {
       return false;
     }
     if (msg?.type === "MILKWEED_RS_SCAN_PROGRESS") {

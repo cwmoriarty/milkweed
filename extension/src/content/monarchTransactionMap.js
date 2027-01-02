@@ -3786,8 +3786,23 @@
     }
   });
 
+  function isTrustedExtensionSender(sender) {
+    if (!sender || typeof sender !== "object") return false;
+    const myId = browserAPI?.runtime?.id;
+    if (myId && sender.id && sender.id !== myId) return false;
+    const rawUrl = String(sender.url || sender.origin || sender.tab?.url || "");
+    if (rawUrl) {
+      if (/^(?:https?|file|about|data|blob|ftp):/i.test(rawUrl)) return false;
+      const extBase = String(browserAPI?.runtime?.getURL?.("") || "");
+      if (extBase && !rawUrl.toLowerCase().startsWith(extBase.toLowerCase())) return false;
+      return true;
+    }
+    if (sender.tab) return false;
+    return true;
+  }
+
   browserAPI?.runtime?.onMessage?.addListener?.((msg, sender) => {
-    if (sender?.id && browserAPI?.runtime?.id && sender.id !== browserAPI.runtime.id) return false;
+    if (!isTrustedExtensionSender(sender)) return false;
     if (msg?.type === "MILKWEED_MAP_GEOCODE_PROGRESS") {
       state.geocodeDone = Number(msg.completed || state.geocodeDone);
       state.geocodeTotal = Number(msg.total || state.geocodeTotal);
